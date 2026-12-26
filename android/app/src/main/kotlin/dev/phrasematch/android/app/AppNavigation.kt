@@ -33,6 +33,9 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.phrasematch.android.R
+import dev.phrasematch.android.account.AccountSessionManager
+import dev.phrasematch.android.community.CommentThreadViewModel
+import dev.phrasematch.android.community.OkHttpCommunityClient
 import dev.phrasematch.android.configuration.BackendEndpoint
 import dev.phrasematch.android.configuration.BackendSession
 import dev.phrasematch.android.configuration.NetworkMonitor
@@ -653,16 +656,73 @@ private fun SenseDestination(
             LaunchedEffect(viewModel) { viewModel.open() }
 
             val state by viewModel.state.collectAsStateWithLifecycle()
-            SenseScreen(
-                state = state,
-                onOpen = { openedSenseId, openedLanguage ->
-                    navController.navigate(AppRoutes.sense(openedSenseId, openedLanguage))
-                },
-                onRetry = viewModel::retry,
-                onBack = { navController.popBackStack() },
-            )
+
+            // The sense's comment thread (#263): one thread view model per
+            // session and sense, over the session's own community routes and
+            // the session owner that decides who may write. A session without
+            // an owner (a container built with no account factory) carries no
+            // thread section.
+            val account = active.account
+            if (account == null) {
+                SenseScreen(
+                    state = state,
+                    onOpen = { openedSenseId, openedLanguage ->
+                        navController.navigate(AppRoutes.sense(openedSenseId, openedLanguage))
+                    },
+                    onRetry = viewModel::retry,
+                    onBack = { navController.popBackStack() },
+                )
+            } else {
+                val threadViewModel: CommentThreadViewModel = viewModel(
+                    key = "comments-${active.id}-$senseId",
+                    factory = CommentThreadViewModelFactory(
+                        endpoint = active.endpoint,
+                        account = account,
+                        senseId = senseId,
+                    ),
+                )
+
+                LaunchedEffect(threadViewModel) { threadViewModel.open() }
+
+                val threadState by threadViewModel.state.collectAsStateWithLifecycle()
+                SenseScreen(
+                    state = state,
+                    onOpen = { openedSenseId, openedLanguage ->
+                        navController.navigate(AppRoutes.sense(openedSenseId, openedLanguage))
+                    },
+                    onRetry = viewModel::retry,
+                    onBack = { navController.popBackStack() },
+                    thread = threadState,
+                    onDraftChange = threadViewModel::draftChanged,
+                    onSendComment = threadViewModel::send,
+                    onAcceptTerms = threadViewModel::acceptTerms,
+                    onDismissTerms = threadViewModel::dismissTerms,
+                    onRetryThread = threadViewModel::retry,
+                )
+            }
         }
     }
+}
+
+/** Builds the [CommentThreadViewModel] of one opened sense (#263): the #160
+ *  community routes on one backend answer it, over the session's own
+ *  [AccountSessionManager] that decides who may write. One factory instance
+ *  belongs to one backend, one session and one opened sense, so the thread
+ *  survives rotation and a re-created destination while a replaced backend
+ *  gets a fresh one. */
+class CommentThreadViewModelFactory(
+    private val endpoint: BackendEndpoint,
+    private val account: AccountSessionManager,
+    private val senseId: String,
+) : ViewModelProvider.Factory {
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T =
+        CommentThreadViewModel(
+            senseId = senseId,
+            client = OkHttpCommunityClient(ClientConfiguration(endpoint), account),
+            account = account,
+        ) as T
 }
 
 /** The `cardId` destination argument, as a string. */

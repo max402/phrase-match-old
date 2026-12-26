@@ -24,6 +24,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
+import dev.phrasematch.android.community.CommentThreadSection
+import dev.phrasematch.android.community.CommentThreadState
 import dev.phrasematch.android.ui.FailureMessage
 import dev.phrasematch.android.ui.OpenableCounterpart
 import dev.phrasematch.android.ui.VariantCard
@@ -52,6 +54,13 @@ import dev.phrasematch.android.ui.VariantCard
  *    Retry appears exactly when that failure said a retry is a real option, as
  *    [FailureMessage] decides everywhere else in the app.
  *
+ *  Below the counterparts sits the sense's comment thread (#263): a
+ *  [CommentThreadSection] over [CommentThreadState] when the host supplies
+ *  one, with its own loading, empty, list and failure states and the
+ *  writer's row — and nothing at all when the host has no thread state, so a
+ *  host that has not moved to the thread shows exactly the screen it showed
+ *  before.
+ *
  *  The screen scrolls, so five wrapped counterparts and their glosses stay
  *  readable on a phone-sized viewport at a large font scale, and Back is the
  *  destination's own control rather than only the system gesture. Stateless: it
@@ -62,6 +71,12 @@ fun SenseScreen(
     onOpen: (senseId: String, targetLanguage: String) -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    thread: CommentThreadState? = null,
+    onDraftChange: (String) -> Unit = {},
+    onSendComment: (String) -> Unit = {},
+    onAcceptTerms: () -> Unit = {},
+    onDismissTerms: () -> Unit = {},
+    onRetryThread: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -122,6 +137,21 @@ fun SenseScreen(
                     }
                 }
             }
+        }
+
+        // The sense's comment thread (#263): the discussion under the
+        // counterparts, rendered by the community section itself. Its lazy
+        // list is bounded so it scrolls on its own inside this scrolling
+        // screen; a host without thread state shows no section at all.
+        thread?.let { threadState ->
+            CommentThreadSection(
+                state = threadState,
+                onSend = onSendComment,
+                onAcceptTerms = onAcceptTerms,
+                onRetry = onRetryThread,
+                onDraftChange = onDraftChange,
+                onDismissTerms = onDismissTerms,
+            )
         }
     }
 }

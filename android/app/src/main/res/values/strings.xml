@@ -132,6 +132,20 @@
          row states what and where before its meaning follows. -->
     <string name="a11y_counterpart_announcement">%1$s, counterpart %2$d, %3$s</string>
 
+    <!-- The sense's comment thread (GH-263): the discussion a writer reads
+         and, signed in, contributes to. Anonymous readers may read; the
+         account-required note stands in for the input while signed out, and
+         terms_development_text is the owner-approved placeholder shown in
+         the terms dialog — real terms replace it before any release. -->
+    <string name="comment_thread_title">Comments</string>
+    <string name="comment_thread_loading">Loading comments…</string>
+    <string name="comment_thread_empty">No comments yet</string>
+    <string name="comment_send">Send</string>
+    <string name="comment_account_required">Sign in to join the discussion.</string>
+    <string name="terms_development_text">Development terms (placeholder): post only content you have the right to share. These terms will be replaced before any release.</string>
+    <string name="terms_accept">Accept</string>
+    <string name="terms_cancel">Not now</string>
+
     <!-- The card-correction editor (GH-128, part of #58). The source and the
          list structure are readonly; the form binds every approved editable
          field of the draft, and the failure wording is shared with the lookup
