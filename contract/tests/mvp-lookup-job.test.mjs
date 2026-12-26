@@ -203,24 +203,6 @@ describe("job stream fixtures (AC1)", () => {
       );
     });
 
-    it(`${rel}: carries exactly the event order and consecutive ids 1..${spec.events.length}`, () => {
-      assert.equal(frames.length, spec.events.length, `${rel}: one frame per listed event`);
-      frames.forEach((frame, index) => {
-        const where = `${rel} frame ${index + 1}`;
-        assert.equal(frame.ids.length, 1, `${where}: exactly one id: line`);
-        assert.equal(frame.ids[0], String(index + 1), `${where}: id must be ${index + 1}, no gap`);
-        assert.equal(frame.events.length, 1, `${where}: exactly one event: line`);
-        assert.equal(frame.dataLines.length, 1, `${where}: exactly one data: line`);
-        assert.deepEqual(frame.otherFieldNames, [], `${where}: no fields beyond id, event and data`);
-        assert.equal(frame.terminated, true, `${where}: closed by a blank line`);
-      });
-      assert.deepEqual(
-        frames.map((frame) => frame.events[0]),
-        spec.events,
-        `${rel}: event order`,
-      );
-    });
-
     it(`${rel}: has exactly one terminal event and it is last`, () => {
       const names = frames.map((frame) => frame.events[0]);
       const terminals = names.filter((name) => TERMINAL_EVENTS.has(name));
@@ -279,6 +261,27 @@ describe("job stream fixtures (AC1)", () => {
     });
   }
 
+  it("job stream fixtures keep the event order and numbering", () => {
+    for (const [rel, stream] of Object.entries(streams)) {
+      const { frames, spec } = stream;
+      assert.equal(frames.length, spec.events.length, `${rel}: one frame per listed event`);
+      frames.forEach((frame, index) => {
+        const where = `${rel} frame ${index + 1}`;
+        assert.equal(frame.ids.length, 1, `${where}: exactly one id: line`);
+        assert.equal(frame.ids[0], String(index + 1), `${where}: id must be ${index + 1}, no gap`);
+        assert.equal(frame.events.length, 1, `${where}: exactly one event: line`);
+        assert.equal(frame.dataLines.length, 1, `${where}: exactly one data: line`);
+        assert.deepEqual(frame.otherFieldNames, [], `${where}: no fields beyond id, event and data`);
+        assert.equal(frame.terminated, true, `${where}: closed by a blank line`);
+      });
+      assert.deepEqual(
+        frames.map((frame) => frame.events[0]),
+        spec.events,
+        `${rel}: event order`,
+      );
+    }
+  });
+
   it("the three streams share one jobId and it differs from the wire streams' requestIds", () => {
     for (const stream of Object.values(streams)) {
       const payload = JSON.parse(stream.frames[0].dataLines[0]);
@@ -296,7 +299,7 @@ describe("job-submit.json (AC2)", () => {
   const UTC_RE =
     /^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?Z$/;
 
-  it("is the queued status document whose jobId equals the accepted jobId of all three streams", () => {
+  it("job submit fixture is the queued status document of the streamed job", () => {
     assert.deepEqual(Object.keys(jobSubmit).sort(), [
       "attempt",
       "createdAt",
@@ -307,6 +310,14 @@ describe("job-submit.json (AC2)", () => {
       "terminalAt",
       "updatedAt",
     ]);
+    assert.equal(jobSubmit.status, "queued");
+    assert.ok(["queued", "running", "completed", "failed"].includes(jobSubmit.status));
+    assert.equal(jobSubmit.attempt, 0, "a freshly submitted job has not been claimed yet");
+    assert.match(jobSubmit.createdAt, UTC_RE, "createdAt is canonical UTC");
+    assert.match(jobSubmit.updatedAt, UTC_RE, "updatedAt is canonical UTC");
+    assert.equal(jobSubmit.terminalAt, null, "a queued job has no terminal instant");
+    assert.equal(jobSubmit.result, null, "a queued job has no result yet");
+    assert.equal(jobSubmit.error, null, "a queued job has no error yet");
     assert.equal(jobSubmit.jobId, JOB_ID);
     for (const stream of Object.values(streams)) {
       const payload = JSON.parse(stream.frames[0].dataLines[0]);
@@ -317,17 +328,6 @@ describe("job-submit.json (AC2)", () => {
       );
     }
   });
-
-  it("is a queued, non-terminal document with canonical UTC timestamps", () => {
-    assert.equal(jobSubmit.status, "queued");
-    assert.ok(["queued", "running", "completed", "failed"].includes(jobSubmit.status));
-    assert.equal(jobSubmit.attempt, 0, "a freshly submitted job has not been claimed yet");
-    assert.match(jobSubmit.createdAt, UTC_RE, "createdAt is canonical UTC");
-    assert.match(jobSubmit.updatedAt, UTC_RE, "updatedAt is canonical UTC");
-    assert.equal(jobSubmit.terminalAt, null, "a queued job has no terminal instant");
-    assert.equal(jobSubmit.result, null, "a queued job has no result yet");
-    assert.equal(jobSubmit.error, null, "a queued job has no error yet");
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -337,12 +337,9 @@ describe("job-submit.json (AC2)", () => {
 describe("accepted: exactly one of requestId and jobId (AC3)", () => {
   const validate = validateWire.accepted;
 
-  it("validates with requestId alone (the old request stream) or jobId alone (a job stream)", () => {
+  it("accepted takes exactly one of requestId and jobId", () => {
     expectValid(validate, { requestId: REQUEST_ID }, "the old request stream's accepted payload");
     expectValid(validate, { jobId: JOB_ID }, "the job stream's accepted payload");
-  });
-
-  it("is rejected with both keys or with neither", () => {
     expectInvalid(validate, { requestId: REQUEST_ID, jobId: JOB_ID }, "both requestId and jobId");
     expectInvalid(validate, {}, "neither requestId nor jobId");
   });
@@ -396,7 +393,7 @@ describe("envelopeError takes lookup_in_progress with an optional jobId (AC5)", 
     retryable: true,
   };
 
-  it("validates with the ticket's example and without a jobId", () => {
+  it("error envelope takes lookup_in_progress with an optional jobId", () => {
     expectValid(validate, { ...base, jobId: JOB_ID }, "the ticket's §3 example with jobId");
     expectValid(validate, { ...base }, "the other-device-token §3 example without jobId");
   });
@@ -407,6 +404,6 @@ describe("envelopeError takes lookup_in_progress with an optional jobId (AC5)", 
   });
 
   it("still rejects an unknown code, so the added code is not an open enum", () => {
-    expectInvalid(validate, { ...base, code: "job_expired" }, "a code outside the enum");
+    expectInvalid(validate, { ...base, code: "unknown_wire_error" }, "a code outside the enum");
   });
 });
