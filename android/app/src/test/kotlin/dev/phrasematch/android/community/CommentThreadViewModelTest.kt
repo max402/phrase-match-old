@@ -8,11 +8,13 @@ import dev.phrasematch.android.account.IssuedNonce
 import dev.phrasematch.android.account.IssuedSession
 import dev.phrasematch.android.account.SessionCredentialStore
 import dev.phrasematch.android.account.StoredSession
+import dev.phrasematch.android.contract.ApiError
 import dev.phrasematch.android.lookup.MobileFailure
 import dev.phrasematch.android.network.ClientFailure
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -148,12 +150,105 @@ class CommentThreadViewModelTest {
         assertEquals(listOf(OLDER_COMMENT), harness.state.thread!!.items)
     }
 
+    @Test
+    fun forbiddenOriginKeepsDraftWithoutOfferingTerms() = commentTest { harness ->
+        harness.store.seed(accountSession())
+        harness.client.enqueueThread(ThreadAnswer.Of(thread()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        val error = ApiError("forbidden_origin", "Origin forbidden", retryable = false)
+        harness.client.enqueueComment(CommentAnswer.Err(ClientFailure.Http(403, error)))
+        harness.viewModel.send(DRAFT)
+        advanceUntilIdle()
+
+        assertEquals(listOf(DRAFT), harness.client.addCommentTexts)
+        assertEquals(DRAFT, harness.state.draft)
+        assertEquals(MobileFailure.Http("forbidden_origin", retryable = false), harness.state.sendFailure)
+        assertFalse(harness.state.sending)
+        assertFalse(harness.state.termsDialog)
+    }
+
+    @Test
+    fun failedTermsAcceptanceKeepsDialogAndDraftWithoutPostingAgain() = commentTest { harness ->
+        harness.store.seed(accountSession())
+        harness.client.enqueueThread(ThreadAnswer.Of(thread()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+        harness.client.enqueueComment(CommentAnswer.Err(ClientFailure.Http(403, null)))
+        harness.viewModel.send(DRAFT)
+        advanceUntilIdle()
+
+        harness.client.acceptTermsFailure = ClientFailure.Unreachable
+        harness.viewModel.acceptTerms()
+        advanceUntilIdle()
+
+        assertEquals(1, harness.client.acceptTermsCalls)
+        assertEquals(listOf(DRAFT), harness.client.addCommentTexts)
+        assertTrue(harness.state.termsDialog)
+        assertFalse(harness.state.sending)
+        assertEquals(DRAFT, harness.state.draft)
+        assertEquals(MobileFailure.Unreachable, harness.state.sendFailure)
+    }
+
+    @Test
+    fun successfulAcceptanceClosesDialogBeforePostingAndFailedPostLeavesDraftEditable() = commentTest { harness ->
+        harness.store.seed(accountSession())
+        harness.client.enqueueThread(ThreadAnswer.Of(thread()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+        harness.client.enqueueComment(CommentAnswer.Err(ClientFailure.Http(403, null)))
+        harness.viewModel.send(DRAFT)
+        advanceUntilIdle()
+        assertTrue(harness.state.termsDialog)
+
+        val postGate = CompletableDeferred<Unit>()
+        harness.client.commentGate = postGate
+        harness.client.enqueueComment(CommentAnswer.Err(ClientFailure.Unreachable))
+        harness.viewModel.acceptTerms()
+        advanceUntilIdle()
+
+        assertTrue(harness.state.sending)
+        assertFalse(harness.state.termsDialog)
+        assertEquals(listOf(DRAFT, DRAFT), harness.client.addCommentTexts)
+
+        postGate.complete(Unit)
+        advanceUntilIdle()
+
+        assertFalse(harness.state.termsDialog)
+        assertFalse(harness.state.sending)
+        assertEquals(DRAFT, harness.state.draft)
+        assertEquals(MobileFailure.Unreachable, harness.state.sendFailure)
+
+        harness.viewModel.acceptTerms()
+        advanceUntilIdle()
+        assertEquals(1, harness.client.acceptTermsCalls)
+        assertEquals(listOf(DRAFT, DRAFT), harness.client.addCommentTexts)
+
+        harness.viewModel.draftChanged("$DRAFT, edited")
+        assertEquals("$DRAFT, edited", harness.state.draft)
+        assertNull(harness.state.sendFailure)
+    }
+
     // ---- AC4: Retry reloads the thread ---------------------------------------
 
     @Test
     fun retryReloadsThread() = commentTest { harness ->
+        harness.store.seed(accountSession())
+        val readGate = CompletableDeferred<Unit>()
+        harness.client.threadGate = readGate
         harness.client.enqueueThread(ThreadAnswer.Err(ClientFailure.Unreachable))
         harness.viewModel.open()
+        advanceUntilIdle()
+
+        assertTrue(harness.state.loading)
+        assertTrue(harness.state.signedIn)
+        harness.viewModel.draftChanged(DRAFT)
+        harness.viewModel.send(DRAFT)
+        advanceUntilIdle()
+        assertTrue(harness.client.addCommentTexts.isEmpty())
+
+        readGate.complete(Unit)
         advanceUntilIdle()
 
         // The verdict is the one the rest of the app gives for the same way
@@ -164,6 +259,10 @@ class CommentThreadViewModelTest {
         assertTrue(requireNotNull(harness.state.failure).retryable)
         assertFalse(harness.state.loading)
         assertNull(harness.state.thread)
+        harness.viewModel.send(DRAFT)
+        advanceUntilIdle()
+        assertTrue(harness.client.addCommentTexts.isEmpty())
+        assertEquals(DRAFT, harness.state.draft)
 
         harness.client.enqueueThread(ThreadAnswer.Of(thread()))
         harness.viewModel.retry()
@@ -183,6 +282,12 @@ class CommentThreadViewModelTest {
         assertEquals(thread(), harness.state.thread)
         assertNull(harness.state.failure)
         assertFalse(harness.state.loading)
+
+        harness.client.enqueueComment(CommentAnswer.Of(NEW_COMMENT))
+        harness.viewModel.send(harness.state.draft)
+        advanceUntilIdle()
+        assertEquals(listOf(DRAFT), harness.client.addCommentTexts)
+        assertEquals(listOf(NEW_COMMENT, OLDER_COMMENT), harness.state.thread!!.items)
     }
 
     // ---- the opening rule the read runs under ---------------------------------
@@ -326,6 +431,10 @@ class CommentThreadViewModelTest {
         var acceptTermsCalls = 0
             private set
 
+        var acceptTermsFailure: ClientFailure? = null
+        var threadGate: CompletableDeferred<Unit>? = null
+        var commentGate: CompletableDeferred<Unit>? = null
+
         private val threadReplies = ArrayDeque<ThreadAnswer>()
         private val commentReplies = ArrayDeque<CommentAnswer>()
 
@@ -340,6 +449,7 @@ class CommentThreadViewModelTest {
         override suspend fun acceptTerms() {
             trace += "client acceptTerms"
             acceptTermsCalls += 1
+            acceptTermsFailure?.let { throw it }
         }
 
         override suspend fun setLike(variantId: String, liked: Boolean): LikeState =
@@ -348,6 +458,7 @@ class CommentThreadViewModelTest {
         override suspend fun thread(senseId: String): CommentThread {
             trace += "client thread $senseId"
             calls += senseId
+            threadGate?.await()
             return when (val answer = threadReplies.removeFirstOrNull()) {
                 is ThreadAnswer.Of -> answer.thread
                 is ThreadAnswer.Err -> throw answer.failure
@@ -358,6 +469,7 @@ class CommentThreadViewModelTest {
         override suspend fun addComment(senseId: String, text: String): Comment {
             trace += "client addComment $senseId $text"
             addCommentTexts += text
+            commentGate?.await()
             return when (val answer = commentReplies.removeFirstOrNull()) {
                 is CommentAnswer.Of -> answer.comment
                 is CommentAnswer.Err -> throw answer.failure

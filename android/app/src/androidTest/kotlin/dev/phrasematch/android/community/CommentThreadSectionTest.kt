@@ -4,7 +4,11 @@ import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -124,7 +128,7 @@ class CommentThreadSectionTest {
     fun termsDialogShowsTheDevelopmentTerms() {
         val callbacks = Callbacks()
         showSection(
-            CommentThreadState(signedIn = true, draft = DRAFT, termsDialog = true),
+            CommentThreadState(thread = EMPTY_THREAD, signedIn = true, draft = DRAFT, termsDialog = true),
             callbacks,
         )
 
@@ -144,12 +148,32 @@ class CommentThreadSectionTest {
         assertEquals(0, callbacks.retries.get())
     }
 
+    @Test
+    fun termsAcceptanceFailureAppearsInsideTheDialog() {
+        showSection(
+            CommentThreadState(
+                thread = EMPTY_THREAD,
+                signedIn = true,
+                draft = DRAFT,
+                termsDialog = true,
+                sendFailure = MobileFailure.Unreachable,
+            ),
+            Callbacks(),
+        )
+
+        composeRule.onNode(
+            hasTestTag("failure.message") and hasAnyAncestor(isDialog()),
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        composeRule.onNodeWithTag("terms.accept").assertIsEnabled()
+    }
+
     // ---- The read in progress ---------------------------------------------------
 
     @Test
     fun aReadInProgressShowsProgressAndNoCommentsYet() {
         val callbacks = Callbacks()
-        showSection(CommentThreadState(loading = true), callbacks)
+        showSection(CommentThreadState(loading = true, signedIn = true, draft = DRAFT), callbacks)
 
         composeRule.onNodeWithTag("comment.loading").assertIsDisplayed()
         composeRule.onNodeWithText("Loading comments…").assertIsDisplayed()
@@ -159,6 +183,8 @@ class CommentThreadSectionTest {
         assertEquals(0, commentCount())
         composeRule.onNodeWithTag("comment.empty").assertDoesNotExist()
         composeRule.onNodeWithTag("failure.message").assertDoesNotExist()
+        composeRule.onNodeWithTag("comment.input").assertIsEnabled()
+        composeRule.onNodeWithTag("comment.send").assertIsNotEnabled()
     }
 
     // ---- The empty answer --------------------------------------------------------
@@ -167,7 +193,7 @@ class CommentThreadSectionTest {
     fun anEmptyThreadSaysNoCommentsYet() {
         val callbacks = Callbacks()
         showSection(
-            CommentThreadState(thread = CommentThread(items = emptyList(), nextBefore = null)),
+            CommentThreadState(thread = EMPTY_THREAD),
             callbacks,
         )
 
@@ -185,9 +211,14 @@ class CommentThreadSectionTest {
     @Test
     fun aFailedReadOffersRetryThatAsksForTheThreadAgain() {
         val callbacks = Callbacks()
-        showSection(CommentThreadState(failure = MobileFailure.Unreachable), callbacks)
+        showSection(
+            CommentThreadState(failure = MobileFailure.Unreachable, signedIn = true, draft = DRAFT),
+            callbacks,
+        )
 
         composeRule.onNodeWithTag("failure.message").assertIsDisplayed()
+        composeRule.onNodeWithTag("comment.input").assertIsEnabled()
+        composeRule.onNodeWithTag("comment.send").assertIsNotEnabled()
 
         // The failure said a retry is a real option, so Retry is there, and
         // pressing it is the host's action: the read that follows names the
@@ -232,11 +263,21 @@ class CommentThreadSectionTest {
     @Test
     fun aSignedInWriterSeesTheInputWithTheKeptDraftAndSendsIt() {
         val callbacks = Callbacks()
-        showSection(CommentThreadState(signedIn = true, draft = DRAFT), callbacks)
+        showSection(
+            CommentThreadState(
+                thread = EMPTY_THREAD,
+                signedIn = true,
+                draft = DRAFT,
+                sendFailure = MobileFailure.Unreachable,
+            ),
+            callbacks,
+        )
 
         // The input belongs to the signed-in writer and shows the kept draft
         // the state holds; Send posts exactly what the field holds.
-        composeRule.onNodeWithTag("comment.input").assertIsDisplayed()
+        composeRule.onNodeWithTag("comment.input").assertIsDisplayed().assertIsEnabled()
+        composeRule.onNodeWithTag("failure.message").assertIsDisplayed()
+        composeRule.onNodeWithTag("terms.dialog").assertDoesNotExist()
         composeRule.onNodeWithTag("account.required").assertDoesNotExist()
         composeRule.onNodeWithTag("comment.send").assertIsDisplayed()
         composeRule.onNodeWithTag("comment.send").performClick()
@@ -247,7 +288,7 @@ class CommentThreadSectionTest {
     @Test
     fun aBlankDraftCannotBeSent() {
         val callbacks = Callbacks()
-        showSection(CommentThreadState(signedIn = true, draft = "   "), callbacks)
+        showSection(CommentThreadState(thread = EMPTY_THREAD, signedIn = true, draft = "   "), callbacks)
 
         // The server's bound is 1 to 2000 code points, so a blank draft is
         // refused before it ever leaves: Send is there and disabled.
@@ -260,6 +301,8 @@ class CommentThreadSectionTest {
         const val TAG_BODY = "comment.body"
 
         const val DRAFT = "A note on the Kette sense"
+
+        val EMPTY_THREAD = CommentThread(items = emptyList(), nextBefore = null)
 
         const val NEWER_BODY = "Use it for the chain, not the path."
         const val OLDER_BODY = "The older note on this sense."

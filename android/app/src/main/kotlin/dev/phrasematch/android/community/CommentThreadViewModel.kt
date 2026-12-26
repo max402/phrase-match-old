@@ -36,8 +36,8 @@ import kotlinx.coroutines.launch
 // - [draft] is the writer's kept comment text. It survives every failure —
 //   the writer never retypes what the server refused — and is what the
 //   terms flow sends once the acceptance lands.
-// - [sending] is one comment post in flight; [sendFailure] is what to tell
-//   the writer about a post that did not land, shown beside the kept draft.
+// - [sending] is a comment post or terms acceptance in flight.
+//   [sendFailure] is shown in the terms dialog or beside the kept draft.
 // - [termsDialog] is the backend's missing-terms refusal (HTTP 403): the
 //   dialog is up, and accepting it runs acceptTerms and then sends the kept
 //   draft exactly once.
@@ -61,11 +61,10 @@ data class CommentThreadState(
     /** The writer's kept comment text. */
     val draft: String = "",
 
-    /** Whether one comment post is in flight. */
+    /** Whether a comment post or terms acceptance is in flight. */
     val sending: Boolean = false,
 
-    /** What to tell the writer about a post that did not land. The draft it
-     *  belongs to stays on screen. */
+    /** The failure from posting a comment or accepting the terms. */
     val sendFailure: MobileFailure? = null,
 
     /** Whether the terms dialog is up after a missing-terms refusal. */
@@ -92,10 +91,9 @@ private const val COMMENT_LOG_TAG = "PhraseMatchComments"
  * # The write path
  *
  * [send] takes the writer's text, keeps it as [CommentThreadState.draft]
- * before the request leaves, and posts it once. A refusal for missing terms
- * — HTTP 403, the status the merged route answers `terms_required` with,
- * because that code is not in the Android envelopeError set — raises
- * [CommentThreadState.termsDialog] with the draft kept; [acceptTerms] then
+ * before the request leaves, and posts it once. An HTTP 403 without a decoded
+ * envelope raises [CommentThreadState.termsDialog] with the draft kept because
+ * the Android envelopeError set omits `terms_required`. [acceptTerms] then
  * runs `client.acceptTerms()` and posts the kept draft exactly once. Every
  * other failure is [FailureMapper]'s verdict beside the kept draft: the
  * writer never retypes what the server refused.
@@ -185,9 +183,11 @@ class CommentThreadViewModel(
     /** Post [text] as the caller's comment, keeping it as the draft from the
      *  first moment: every failure — the missing-terms refusal included —
      *  leaves it on screen, and the writer never retypes what the server
-     *  refused. While a post is in flight a second press sends nothing. */
+     *  refused. Sending requires a loaded page to display the new comment.
+     *  While a post is in flight a second press sends nothing. */
     fun send(text: String) {
-        if (_state.value.sending) return
+        val current = _state.value
+        if (current.thread == null || current.sending) return
         publish { it.copy(draft = text, sendFailure = null, sending = true) }
         workScope.launch { runSend(text) }
     }
@@ -201,9 +201,10 @@ class CommentThreadViewModel(
      *  acceptance is in flight this sends nothing, so a double press cannot
      *  file the draft twice. */
     fun acceptTerms() {
-        if (_state.value.sending) return
-        val draft = _state.value.draft
-        publish { it.copy(sending = true) }
+        val current = _state.value
+        if (!current.termsDialog || current.sending) return
+        val draft = current.draft
+        publish { it.copy(sending = true, sendFailure = null) }
         workScope.launch {
             try {
                 client.acceptTerms()
@@ -215,6 +216,7 @@ class CommentThreadViewModel(
                 emitLog("terms accept -> failed${mapped.logTokenSuffix()}")
                 return@launch
             }
+            publish { it.copy(termsDialog = false) }
             emitLog("terms accept -> ok")
             runSend(draft)
         }
@@ -284,25 +286,19 @@ class CommentThreadViewModel(
      *  it: a success clears it once the comment is on the thread, a refusal
      *  raises the terms dialog, and any other failure lands beside it.
      *
-     *  The missing-terms refusal is the HTTP 403 the merged route answers
-     *  `terms_required` with; that code is not in the Android envelopeError
-     *  set, so the status is the verdict, exactly as the ticket states it. */
+     *  Use HTTP 403 as the missing-terms fallback when no envelope was
+     *  decoded. The Android envelopeError set omits `terms_required`. */
     private suspend fun runSend(text: String) {
         val comment = try {
             client.addComment(senseId, text)
         } catch (cancellation: CancellationException) {
             throw cancellation
-        } catch (failure: ClientFailure.Http) {
-            if (failure.status == HTTP_FORBIDDEN) {
+        } catch (failure: ClientFailure) {
+            if (failure is ClientFailure.Http && failure.status == HTTP_FORBIDDEN && failure.error == null) {
                 publish { it.copy(sending = false, termsDialog = true) }
                 emitLog("comment send -> refused terms required")
                 return
             }
-            val mapped = FailureMapper.from(failure)
-            publish { it.copy(sending = false, sendFailure = mapped) }
-            emitLog("comment send -> failed${mapped.logTokenSuffix()}")
-            return
-        } catch (failure: ClientFailure) {
             val mapped = FailureMapper.from(failure)
             publish { it.copy(sending = false, sendFailure = mapped) }
             emitLog("comment send -> failed${mapped.logTokenSuffix()}")

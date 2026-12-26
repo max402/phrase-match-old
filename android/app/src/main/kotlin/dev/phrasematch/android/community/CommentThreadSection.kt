@@ -88,8 +88,8 @@ fun CommentThreadSection(
 
         // A post that did not land says so beside the kept draft; the writer
         // resends with Send, so no second Retry control is offered here.
-        state.sendFailure?.let { failure ->
-            FailureMessage(failure = failure, onRetry = null)
+        if (!state.termsDialog && state.sendFailure != null) {
+            FailureMessage(failure = state.sendFailure, onRetry = null)
         }
 
         val comments = state.thread?.items.orEmpty()
@@ -147,7 +147,7 @@ fun CommentThreadSection(
                 )
                 Button(
                     onClick = { onSend(state.draft) },
-                    enabled = !state.sending && state.draft.isNotBlank(),
+                    enabled = state.thread != null && !state.sending && state.draft.isNotBlank(),
                     // GH-58/13: the 48 × 48 dp minimum interactive target.
                     modifier = Modifier
                         .heightIn(min = 48.dp)
@@ -176,14 +176,20 @@ fun CommentThreadSection(
             AlertDialog(
                 onDismissRequest = onDismissTerms,
                 text = {
-                    Text(
-                        text = stringResource(R.string.terms_development_text),
-                        modifier = Modifier.testTag("terms.text"),
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = stringResource(R.string.terms_development_text),
+                            modifier = Modifier.testTag("terms.text"),
+                        )
+                        state.sendFailure?.let { failure ->
+                            FailureMessage(failure = failure, onRetry = null)
+                        }
+                    }
                 },
                 confirmButton = {
                     Button(
                         onClick = onAcceptTerms,
+                        enabled = !state.sending,
                         modifier = Modifier
                             .heightIn(min = 48.dp)
                             .testTag("terms.accept"),
