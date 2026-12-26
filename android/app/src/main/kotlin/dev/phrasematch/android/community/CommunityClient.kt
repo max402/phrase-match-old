@@ -104,3 +104,25 @@ interface CommunityClient {
      *  401 — without sending any request — when there is no live account. */
     suspend fun report(target: ReportTarget, reason: ReportReason)
 }
+
+/** #380: the account's existing counterpart likes on one sense — the read
+ *  that shows an existing like and offers to remove it when a sense reopens.
+ *
+ *  Deliberately a separate interface from [CommunityClient]: comment-only
+ *  fakes keep their current interface, and the read joins the client that
+ *  also writes the likes only where a caller needs both. */
+interface CounterpartLikeReader {
+
+    /** GET /api/v1/senses/{senseId}/counterpart-likes: the caller's like
+     *  state for every eligible outgoing variant of the sense, keyed by the
+     *  directed variant (assertion) id the like writes carry — the same ids
+     *  [CommunityClient.setLike] takes. The route is account-only: a signed-in
+     *  caller refreshes account state before calling, and the implementation
+     *  sends the account bearer with the existing invalidate-on-401 behavior.
+     *
+     *  The map holds one [LikeState] per variant the server returned; a
+     *  visible sense with no eligible variants answers an empty map. A
+     *  missing `liked` field, a duplicate variant id, or a negative count in
+     *  a 200 body is [dev.phrasematch.android.network.ClientFailure.InvalidResponse]. */
+    suspend fun readCounterpartLikes(senseId: String): Map<String, LikeState>
+}

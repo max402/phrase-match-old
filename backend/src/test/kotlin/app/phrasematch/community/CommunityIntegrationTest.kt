@@ -82,6 +82,27 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * retryable 503 storage_failure envelope, and a storage failure while
  * resolving the session answers the same envelope
  * (`sessionResolutionStorageFailureAnswers503`).
+ *
+ * #380 adds the counterpart-like read's cases:
+ *
+ * - `counterpartLikeReadIsScopedToTheCaller`: two accounts like two outgoing
+ *   variants of one sense; each read answers its own membership and the
+ *   other's with the same aggregate counts, and the stored likes are
+ *   identical before and after both GETs;
+ * - `counterpartLikeReadReturnsOnlyVisibleOutgoingVariants`: the accepted
+ *   outgoing variants come back across both approved languages, an eligible
+ *   unliked variant answers liked false and count 0, and the reverse
+ *   assertion, a non-accepted assertion and a removed target are excluded;
+ * - `counterpartLikeReadAllowsAnAccountWithoutAcceptedTerms`: a visible
+ *   sense with no eligible variants answers 200 with an empty items array
+ *   and Cache-Control no-store, with no terms acceptance required;
+ * - `counterpartLikeReadRejectsUnauthenticatedCallers`: missing, unknown,
+ *   expired and anonymous credentials are the 401 unauthorized;
+ * - `counterpartLikeReadDistinguishesMalformedAndHiddenSenses`: a malformed
+ *   id is 400 invalid_request and absent and removed senses are 404
+ *   not_found with an account credential;
+ * - `counterpartLikeReadReportsStorageFailure`: the route's 503
+ *   storage_failure with retryable true when its storage read fails.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -594,6 +615,204 @@ class CommunityIntegrationTest {
         }
     }
 
+    // ── #380: the account's existing counterpart likes ───────────────────────
+
+    @Test
+    fun counterpartLikeReadIsScopedToTheCaller() {
+        val accountA = signInAccount("synthetic:reader-a")
+        val accountB = signInAccount("synthetic:reader-b")
+        acceptTerms(accountA.credential)
+        acceptTerms(accountB.credential)
+
+        // A second outgoing variant of the same sense, so one read carries
+        // both variants and the two memberships are checkable against each
+        // other in a single response.
+        val germanAlpha = insertSense("de", "Alpha", "alpha", "the first letter, in German")
+        val variantGerman = insertAssertion(threadedSense, germanAlpha)
+
+        // A likes the seeded A->B variant; B likes the German one.
+        like(accountA.credential, variantAB, liked = true)
+        like(accountB.credential, variantGerman, liked = true)
+
+        val storedBefore = storedLikes()
+
+        val fromA = counterpartLikes(accountA.credential, threadedSense)
+        val fromB = counterpartLikes(accountB.credential, threadedSense)
+
+        // Each caller's own like reads true and the other's reads false, with
+        // the same aggregate count of one on both variants.
+        assertEquals(
+            mapOf(
+                variantAB.toString() to (true to 1L),
+                variantGerman.toString() to (false to 1L),
+            ),
+            likeReads(fromA),
+            "account A reads its own like and account B's, with the aggregate counts",
+        )
+        assertEquals(
+            mapOf(
+                variantAB.toString() to (false to 1L),
+                variantGerman.toString() to (true to 1L),
+            ),
+            likeReads(fromB),
+            "account B sees the inverse membership with the same counts",
+        )
+
+        assertEquals(storedBefore, storedLikes(), "the two GETs stored and removed nothing")
+    }
+
+    @Test
+    fun counterpartLikeReadReturnsOnlyVisibleOutgoingVariants() {
+        val account = signInAccount("synthetic:reader-visibility")
+
+        // An accepted German variant: eligible, unliked, count 0 — and the
+        // proof the read spans both approved target languages.
+        val germanBeta = insertSense("de", "Beta", "beta", "the second letter, in German")
+        val variantGerman = insertAssertion(threadedSense, germanBeta)
+
+        // A non-accepted assertion out of the same sense: excluded.
+        val rejectedTarget = insertSense("en", "Gamma", "gamma", "the third letter")
+        val variantRejected = insertAssertion(threadedSense, rejectedTarget, reviewStatus = "rejected")
+
+        // An accepted assertion whose target sense is removed: excluded with
+        // the removed target.
+        val removedTarget = insertSense("en", "Delta", "delta", "the fourth letter")
+        val variantRemovedTarget = insertAssertion(threadedSense, removedTarget)
+        jdbc.update("UPDATE senses SET removed_at = now() WHERE id = ?", removedTarget)
+
+        val body = counterpartLikes(account.credential, threadedSense)
+        val items = body.path("items")
+        val ids = (0 until items.size()).map { items[it].path("variantId").asText() }
+
+        // The two eligible outgoing variants — the seeded accepted A->B edge
+        // and the accepted German edge — come back, and nothing else: not the
+        // reverse B->A assertion (it is outgoing from the other sense), not
+        // the rejected assertion, and not the removed target's assertion.
+        assertEquals(
+            listOf(variantAB.toString(), variantGerman.toString()).sorted(),
+            ids,
+            "only the accepted outgoing variants of a visible sense are returned",
+        )
+        assertTrue(ids.none { it == variantBA.toString() }, "the reverse assertion is excluded")
+        assertTrue(ids.none { it == variantRejected.toString() }, "the non-accepted assertion is excluded")
+        assertTrue(ids.none { it == variantRemovedTarget.toString() }, "the removed target is excluded")
+
+        // The eligible unliked variant answers its explicit false and zero.
+        assertEquals(
+            mapOf(
+                variantAB.toString() to (false to 0L),
+                variantGerman.toString() to (false to 0L),
+            ),
+            likeReads(body),
+            "both returned variants are unliked with count 0",
+        )
+
+        // The response is sorted by variant id for a deterministic read.
+        assertEquals(ids.sorted(), ids, "the items are sorted by variant id")
+    }
+
+    @Test
+    fun counterpartLikeReadAllowsAnAccountWithoutAcceptedTerms() {
+        // An account that never accepted the development terms.
+        val account = signInAccount("synthetic:reader-no-terms")
+
+        // A visible sense with no eligible variants at all.
+        val quietSense = insertSense("en", "Gamma", "gamma", "the third letter")
+
+        val response = mockMvc.perform(
+            get("/api/v1/senses/$quietSense/counterpart-likes")
+                .header("Authorization", "Bearer ${account.credential}"),
+        ).andExpect(status().isOk).andReturn().response
+
+        assertEquals("no-store", response.getHeader("Cache-Control"), "the read is marked Cache-Control: no-store")
+        val body = mapper.readTree(response.contentAsByteArray)
+        assertEquals(0, body.path("items").size(), "the visible sense with no variants reads as an empty items array")
+        assertEquals(0, countRows("terms_acceptances"), "the read required no terms acceptance")
+    }
+
+    @Test
+    fun counterpartLikeReadRejectsUnauthenticatedCallers() {
+        val path = "/api/v1/senses/$threadedSense/counterpart-likes"
+
+        // An absent credential.
+        val absent = mockMvc.perform(get(path))
+            .andExpect(status().isUnauthorized).andReturn().response
+        assertEnvelopeCode(absent, "unauthorized")
+
+        // An unknown credential.
+        val unknown = mockMvc.perform(get(path).header("Authorization", "Bearer unknown-credential"))
+            .andExpect(status().isUnauthorized).andReturn().response
+        assertEnvelopeCode(unknown, "unauthorized")
+
+        // An expired credential: every session's expiry moves into the past.
+        val expiring = anonymousSession()
+        jdbc.execute(
+            "UPDATE anonymous_sessions SET created_at = now() - interval '2 days', " +
+                "expires_at = now() - interval '1 day'",
+        )
+        val expired = mockMvc.perform(get(path).header("Authorization", "Bearer $expiring"))
+            .andExpect(status().isUnauthorized).andReturn().response
+        assertEnvelopeCode(expired, "unauthorized")
+
+        // An anonymous session: the read is account-only.
+        val anonymous = anonymousSession()
+        val anonymousRefused = mockMvc.perform(get(path).header("Authorization", "Bearer $anonymous"))
+            .andExpect(status().isUnauthorized).andReturn().response
+        assertEnvelopeCode(anonymousRefused, "unauthorized")
+    }
+
+    @Test
+    fun counterpartLikeReadDistinguishesMalformedAndHiddenSenses() {
+        val account = signInAccount("synthetic:reader-hidden")
+
+        // A malformed id is the 400 the path binding answers.
+        val malformed = mockMvc.perform(
+            get("/api/v1/senses/not-a-uuid/counterpart-likes")
+                .header("Authorization", "Bearer ${account.credential}"),
+        ).andExpect(status().isBadRequest).andReturn().response
+        assertEnvelopeCode(malformed, "invalid_request")
+
+        // An absent sense is the 404 after the account check.
+        val absent = mockMvc.perform(
+            get("/api/v1/senses/$UNKNOWN_ID/counterpart-likes")
+                .header("Authorization", "Bearer ${account.credential}"),
+        ).andExpect(status().isNotFound).andReturn().response
+        assertEnvelopeCode(absent, "not_found")
+
+        // A removed sense is hidden the same way.
+        val removedSense = insertSense("en", "Gamma", "gamma", "the third letter")
+        jdbc.update("UPDATE senses SET removed_at = now() WHERE id = ?", removedSense)
+        val removed = mockMvc.perform(
+            get("/api/v1/senses/$removedSense/counterpart-likes")
+                .header("Authorization", "Bearer ${account.credential}"),
+        ).andExpect(status().isNotFound).andReturn().response
+        assertEnvelopeCode(removed, "not_found")
+    }
+
+    @Test
+    fun counterpartLikeReadReportsStorageFailure() {
+        val account = signInAccount("synthetic:reader-storage")
+
+        // The like table is renamed away so the read's membership and count
+        // subqueries fail, then restored so later tests see clean tables.
+        jdbc.execute("ALTER TABLE variant_likes RENAME TO variant_likes_away")
+        try {
+            val response = mockMvc.perform(
+                get("/api/v1/senses/$threadedSense/counterpart-likes")
+                    .header("Authorization", "Bearer ${account.credential}"),
+            ).andExpect(status().isServiceUnavailable).andReturn().response
+            val envelope = mapper.readTree(response.contentAsByteArray)
+            assertEquals("storage_failure", envelope.path("code").asText())
+            assertEquals(true, envelope.path("retryable").asBoolean())
+            assertEquals(
+                "the storage layer failed; the request can be retried",
+                envelope.path("message").asText(),
+            )
+        } finally {
+            jdbc.execute("ALTER TABLE variant_likes_away RENAME TO variant_likes")
+        }
+    }
+
     // ── the suite's helpers ──────────────────────────────────────────────────
 
     /** One anonymous session credential — a principal `google_accounts` does not carry. */
@@ -670,6 +889,69 @@ class CommunityIntegrationTest {
             .andReturn().response
         return mapper.readTree(response.contentAsByteArray)
     }
+
+    // ── the #380 read's helpers ───────────────────────────────────────────────
+
+    /**
+     * Files one expression and its single sense directly by SQL — the test's
+     * own fixture rows outside the shared seed — and answers the sense's id.
+     */
+    private fun insertSense(language: String, displayText: String, normalized: String, gloss: String): UUID {
+        val expressionId = UUID.nameUUIDFromBytes("expression-$language-$normalized".toByteArray(Charsets.UTF_8))
+        val senseId = UUID.nameUUIDFromBytes("sense-$expressionId-s1".toByteArray(Charsets.UTF_8))
+        jdbc.update(
+            "INSERT INTO expressions (id, language, display_text, normalized_text) VALUES (?, ?, ?, ?)",
+            expressionId,
+            language,
+            displayText,
+            normalized,
+        )
+        jdbc.update(
+            "INSERT INTO senses (id, expression_id, sense_key, gloss) VALUES (?, ?, 's1', ?)",
+            senseId,
+            expressionId,
+            gloss,
+        )
+        return senseId
+    }
+
+    /** Files one directed variant assertion between two senses and answers its id. */
+    private fun insertAssertion(source: UUID, target: UUID, reviewStatus: String = "accepted"): UUID {
+        val id = UUID.nameUUIDFromBytes("assertion-$source-$target".toByteArray(Charsets.UTF_8))
+        jdbc.update(
+            "INSERT INTO directed_assertions (id, source_sense_id, target_sense_id, kind, review_status, rank) " +
+                "VALUES (?, ?, ?, 'variant', ?, 1)",
+            id,
+            source,
+            target,
+            reviewStatus,
+        )
+        return id
+    }
+
+    /** One GET of the counterpart-like read; 200 with the items document is
+     *  the only answer accepted, and every success carries Cache-Control: no-store. */
+    private fun counterpartLikes(credential: String, senseId: UUID): JsonNode {
+        val response = mockMvc.perform(
+            get("/api/v1/senses/$senseId/counterpart-likes")
+                .header("Authorization", "Bearer $credential"),
+        ).andExpect(status().isOk).andReturn().response
+        assertEquals("no-store", response.getHeader("Cache-Control"), "the read is marked Cache-Control: no-store")
+        return mapper.readTree(response.contentAsByteArray)
+    }
+
+    /** The items document as a map keyed by variant id, each value the
+     *  (liked, count) pair the route answered for it. */
+    private fun likeReads(body: JsonNode): Map<String, Pair<Boolean, Long>> =
+        body.path("items").associate { item ->
+            item.path("variantId").asText() to (item.path("liked").asBoolean() to item.path("count").asLong())
+        }
+
+    /** Every stored like as (principal, variant) pairs, in a stable order —
+     *  the before-and-after snapshot of the like table. */
+    private fun storedLikes(): List<Pair<UUID, UUID>> =
+        jdbc.queryForList("SELECT principal_id, variant_id FROM variant_likes ORDER BY principal_id, variant_id")
+            .map { row -> row["principal_id"] as UUID to row["variant_id"] as UUID }
 
     private fun countRows(table: String): Int =
         jdbc.queryForObject("SELECT COUNT(*) FROM $table", Int::class.java) ?: error("no count for $table")

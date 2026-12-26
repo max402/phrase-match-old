@@ -23,13 +23,16 @@ import okhttp3.Response
 // The writes authenticate as the caller's session: the credential comes from
 // [AccountSessionManager.session], and a 401 answer invalidates exactly that
 // credential through [AccountSessionManager.invalidate] — the backend no
-// longer knows it — with no second request of any kind. The report (#265) is
-// the one write that resolves its credential through
-// [AccountSessionManager.accountCredential] instead: the route is account-
+// longer knows it — with no second request of any kind. The report (#265) and
+// the counterpart-like read (#380) resolve their credential through
+// [AccountSessionManager.accountCredential] instead: those routes are account-
 // only, so an expired account fails locally as a 401 before any request is
 // built, rather than minting an anonymous session the route refuses. The
 // thread read carries no credential at all: the merged route takes none, and
-// anonymous readers may read.
+// anonymous readers may read. The counterpart-like read (#380) is
+// account-only like the report: it resolves the live account credential with
+// no anonymous fallback, keeps the same invalidate-on-401 rule, and decodes
+// the {items} document strictly into an ID-keyed map of [LikeState] values.
 //
 // Verdicts, on the identity client's ladder:
 // - a non-success status (4xx, 5xx, or a 3xx the shared client never follows)
@@ -54,7 +57,8 @@ class OkHttpCommunityClient(
     configuration: ClientConfiguration,
     private val sessions: AccountSessionManager,
     httpClient: OkHttpClient = newHttpClient(configuration),
-) : CommunityClient {
+) : CommunityClient,
+    CounterpartLikeReader {
 
     // The deadline, cancellation tie, failure ladder and response
     // verification live in the shared exchange (GH-354).
@@ -182,6 +186,42 @@ class OkHttpCommunityClient(
         }
     }
 
+    // ---- #380: the account's existing counterpart likes --------------------------
+
+    override suspend fun readCounterpartLikes(senseId: String): Map<String, LikeState> {
+        // The route is account-only and answers the caller's own like states,
+        // so this read resolves a live account credential with no anonymous
+        // fallback — the same rule the report above follows: an expired
+        // account fails locally as a 401 before any request is built, rather
+        // than minting an anonymous session the route refuses. A signed-in
+        // caller has already refreshed its account state before calling.
+        val credential = sessions.accountCredential()
+            ?: throw ClientFailure.Http(HTTP_UNAUTHORIZED, null)
+        val request = Request.Builder()
+            .url(exchange.pathUrl("$SENSES_PATH/$senseId/counterpart-likes"))
+            .header("Accept", "application/json")
+            .header("Authorization", bearer(credential))
+            .get()
+            .build()
+        return sendWithInvalidation(credential, request) { response ->
+            response.use {
+                val body = exchange.successBody(it, HTTP_OK)
+                val page = WIRE_JSON.decodeFromString(CounterpartLikePageWire.serializer(), body)
+                val states = LinkedHashMap<String, LikeState>(page.items.size)
+                for (item in page.items) {
+                    // A duplicate variant id cannot name two like states, and
+                    // a count below zero is not a like count: both are bodies
+                    // that do not carry the route's exact shape.
+                    if (item.count < 0) throw ClientFailure.InvalidResponse
+                    if (states.put(item.variantId, LikeState(item.liked, item.count)) != null) {
+                        throw ClientFailure.InvalidResponse
+                    }
+                }
+                states
+            }
+        }
+    }
+
     // ---- the 401 rule ---------------------------------------------------------
 
     /** Runs one authenticated request and, when the backend answers 401,
@@ -222,6 +262,15 @@ class OkHttpCommunityClient(
 
     @Serializable
     private data class LikeStateWire(val liked: Boolean, val count: Long)
+
+    // #380's counterpart-like read: `liked` has no default, so a missing
+    // value is a decode failure like any other strict miss, and a negative
+    // count or a duplicate variant id is refused by the read itself.
+    @Serializable
+    private data class CounterpartLikeWire(val variantId: String, val liked: Boolean, val count: Long)
+
+    @Serializable
+    private data class CounterpartLikePageWire(val items: List<CounterpartLikeWire>)
 
     @Serializable
     private data class CommentWire(

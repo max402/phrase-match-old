@@ -4,6 +4,7 @@ import app.phrasematch.audit.AuditEntry
 import app.phrasematch.community.Comment
 import app.phrasematch.community.CommentPage
 import app.phrasematch.community.CommunityStore
+import app.phrasematch.community.CounterpartLike
 import app.phrasematch.community.LikeState
 import app.phrasematch.community.Report
 import app.phrasematch.community.ReportReason
@@ -23,6 +24,7 @@ import app.phrasematch.moderation.ReportDecisionCommand
 import app.phrasematch.moderation.ReportDecisionKind
 import app.phrasematch.moderation.ReportModerationStore
 import app.phrasematch.storage.jooq.tables.DirectedAssertions
+import app.phrasematch.storage.jooq.tables.Expressions
 import app.phrasematch.storage.jooq.tables.GoogleAccounts
 import app.phrasematch.storage.jooq.tables.Reports
 import app.phrasematch.storage.jooq.tables.SenseComments
@@ -113,6 +115,8 @@ class JooqCommunityStore(dataSource: DataSource) :
     private val assertions = DirectedAssertions.DIRECTED_ASSERTIONS
 
     private val senses = Senses.SENSES
+
+    private val expressions = Expressions.EXPRESSIONS
 
     private val comments = SenseComments.SENSE_COMMENTS
 
@@ -257,6 +261,87 @@ class JooqCommunityStore(dataSource: DataSource) :
                 items = items,
                 nextBefore = if (rows.size > CommentPage.PAGE_SIZE) items.last().id else null,
             )
+        }
+
+    /**
+     * #380: the account's existing counterpart likes on one sense, in one
+     * SQL statement — the source sense's visibility, the eligible variants,
+     * the caller's membership and the total count share one snapshot under
+     * the default isolation level, which is what makes the read consistent
+     * for every toggle the app offers.
+     *
+     * The eligibility predicates are the ones [JooqKnowledgeStore.find]
+     * stores by: a `variant`-kind, `accepted` outgoing assertion whose
+     * target sense is not removed and whose target expression speaks one of
+     * the two approved languages. The source sense is left-joined so its
+     * row — and its `removed_at` — answers even when no variant is
+     * eligible: an absent sense returns no row (`null`), a removed sense
+     * returns its tombstone (`null`), and a visible sense with no eligible
+     * variants returns one row with no variant (an empty list).
+     */
+    override fun readCounterpartLikes(principalId: UUID, senseId: UUID): List<CounterpartLike>? =
+        translatingFailures("the counterpart like read failed") {
+            // The target's eligibility, spelled exactly as the projection's
+            // find() spells it: an accepted variant edge may only point at a
+            // non-removed sense whose expression speaks an approved language.
+            val targetEligible = DSL.exists(
+                DSL.select(DSL.inline(1))
+                    .from(senses)
+                    .join(expressions).on(expressions.ID.eq(senses.EXPRESSION_ID))
+                    .where(
+                        senses.ID.eq(assertions.TARGET_SENSE_ID)
+                            .and(senses.REMOVED_AT.isNull)
+                            .and(expressions.LANGUAGE.`in`(APPROVED_TARGET_LANGUAGES)),
+                    ),
+            )
+
+            // The caller's membership and the variant's whole like set, each
+            // a correlated subquery on the variant's own row, so every
+            // eligible variant answers its own liked value and count. The
+            // membership subquery reads at most one row — the like primary
+            // key is (principal_id, variant_id) — and answers false when it
+            // finds none, so every entry carries an explicit liked value.
+            val likedField = DSL.coalesce(
+                DSL.field(
+                    DSL.select(DSL.inline(true))
+                        .from(likes)
+                        .where(likes.VARIANT_ID.eq(assertions.ID).and(likes.PRINCIPAL_ID.eq(principalId)))
+                        .limit(1),
+                ),
+                DSL.inline(false),
+            )
+            val countField = DSL.field(
+                DSL.select(DSL.count(likes.VARIANT_ID))
+                    .from(likes)
+                    .where(likes.VARIANT_ID.eq(assertions.ID)),
+            )
+
+            val rows = dsl
+                .select(senses.REMOVED_AT, assertions.ID, likedField, countField)
+                .from(senses)
+                .leftJoin(assertions)
+                .on(
+                    assertions.SOURCE_SENSE_ID.eq(senses.ID)
+                        .and(assertions.KIND.eq("variant"))
+                        .and(assertions.REVIEW_STATUS.eq("accepted"))
+                        .and(targetEligible),
+                )
+                .where(senses.ID.eq(senseId))
+                .orderBy(assertions.ID.asc())
+                .fetch()
+
+            val source = rows.firstOrNull() ?: return@translatingFailures null
+            if (source.get(senses.REMOVED_AT) != null) return@translatingFailures null
+            if (source.get(assertions.ID) == null) return@translatingFailures emptyList()
+
+            rows.map { record ->
+                CounterpartLike(
+                    variantId = record.get(assertions.ID),
+                    liked = record.get(likedField),
+                    // jOOQ counts in Int; the wire count is a signed 64-bit integer.
+                    count = record.get(countField).toLong(),
+                )
+            }
         }
 
     override fun submit(
@@ -647,4 +732,10 @@ class JooqCommunityStore(dataSource: DataSource) :
                 ?: SQLException(failure.message, failure.sqlState(), failure)
             throw UncategorizedSQLException(task, "", sql)
         }
+
+    private companion object {
+        /** The MVP's fixed target pair — the two approved languages the
+         *  projection's eligibility read spans (#380). */
+        val APPROVED_TARGET_LANGUAGES = listOf("de", "en")
+    }
 }

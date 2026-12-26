@@ -35,6 +35,9 @@ import org.springframework.stereotype.Service
  *   [TermsRequiredException] — the route's 403 `terms_required`. Accepting
  *   the terms is required for likes, unlikes, and comments alike. Anonymous
  *   readers may read: [readThread] takes no credential at all.
+ * - #380's counterpart-like read is the account-only exception to the terms
+ *   gate: [readCounterpartLikes] requires an account but no accepted terms,
+ *   so an account that never contributed can still read its like states.
  *
  * Every stored instant is taken from the injected [Clock] and truncated to
  * the microseconds `timestamptz` keeps, the same rule [app.phrasematch.storage.JooqKnowledgeStore]'s
@@ -52,6 +55,14 @@ import org.springframework.stereotype.Service
  * likes the directed variant now carries in total.
  */
 data class LikeState(val liked: Boolean, val count: Long)
+
+/**
+ * #380: one existing counterpart like on the account's read of a sense —
+ * whether the caller's like is stored on the directed variant [variantId]
+ * and how many likes the variant carries in total, read together from one
+ * database snapshot.
+ */
+data class CounterpartLike(val variantId: UUID, val liked: Boolean, val count: Long)
 
 /**
  * One stored comment. [id] is the thread's increasing numeric cursor; the
@@ -133,6 +144,16 @@ interface CommunityStore {
      * `null` when no sense is filed under [senseId].
      */
     fun readThread(senseId: UUID, before: Long?): CommentPage?
+
+    /**
+     * #380: the accepted outgoing variant assertions of the non-removed
+     * source sense [senseId], excluding removed targets, each with
+     * [principalId]'s membership and the variant's total like count read
+     * from one database snapshot, sorted by variant id. `null` when the
+     * sense is absent or removed; an empty list when the sense is visible
+     * and carries no eligible variants.
+     */
+    fun readCounterpartLikes(principalId: UUID, senseId: UUID): List<CounterpartLike>?
 }
 
 /**
@@ -199,6 +220,18 @@ class CommunityService(
      */
     fun readThread(senseId: UUID, before: Long?): CommentPage =
         store.readThread(senseId, before) ?: throw UnknownSenseException()
+
+    /**
+     * #380: the caller's existing counterpart likes on the sense [senseId] —
+     * every accepted outgoing variant across both approved target languages
+     * with an explicit [CounterpartLike.liked] and total count. The account
+     * gate runs first and an absent or removed sense is
+     * [UnknownSenseException]; no terms acceptance is required for this read.
+     */
+    fun readCounterpartLikes(actor: SessionPrincipal, senseId: UUID): List<CounterpartLike> {
+        requireAccount(actor)
+        return store.readCounterpartLikes(actor.principalId, senseId) ?: throw UnknownSenseException()
+    }
 
     /**
      * The write gate: [actor] must be an account `google_accounts` carries.
