@@ -34,9 +34,10 @@ import okhttp3.Response
 // Verdicts, on the identity client's ladder:
 // - a non-success status (4xx, 5xx, or a 3xx the shared client never follows)
 //   is [ClientFailure.Http] with the status and the decoded envelope error
-//   when the body carries one. The `unauthorized` and `terms_required` codes
-//   are not in the Android envelopeError set, so those refusals are
-//   classified by their HTTP status, never by the envelope code;
+//   when the body carries one. The `unauthorized` code is not in the Android
+//   envelopeError set, so that refusal is classified by its HTTP status,
+//   never by the envelope code; `terms_required` is in the set (GH-381), so
+//   a terms refusal arrives with its decoded envelope beside the 403;
 // - a success that is not the route's exact status (204 for the acceptance,
 //   200 for the like and the thread read, 201 for the comment POST, and 200
 //   or 201 for the report, whose new and repeat answers are both success), a
@@ -61,7 +62,17 @@ class OkHttpCommunityClient(
     private val exchange = JsonExchange(configuration, httpClient)
 
     override suspend fun acceptTerms() {
-        val credential = sessions.session().credential
+        acceptTerms(sessions.session().credential)
+    }
+
+    /** The acceptance over a credential the caller already holds, instead of
+     *  one resolved from [AccountSessionManager.session] at call time (GH-381
+     *  's [LikeTermsFlow], which must accept as the credential that started
+     *  the operation even if the live account has since changed). Everything
+     *  below the credential — the one-shot body, the route, the 204 check and
+     *  the 401 invalidation of exactly that credential — is the public
+     *  method's, unchanged. */
+    internal suspend fun acceptTerms(credential: String) {
         // The body is exactly {"termsId":"dev-1"} — the development terms id
         // the merged route offers, one property and a [OneShotJsonBody] so it
         // travels once under the concrete application/json content type.
@@ -80,8 +91,14 @@ class OkHttpCommunityClient(
         }
     }
 
-    override suspend fun setLike(variantId: String, liked: Boolean): LikeState {
-        val credential = sessions.session().credential
+    override suspend fun setLike(variantId: String, liked: Boolean): LikeState =
+        setLike(sessions.session().credential, variantId, liked)
+
+    /** The like over a credential the caller already holds, for the same
+     *  reason as [acceptTerms]: [LikeTermsFlow] replays the refused like as
+     *  the credential that started it. The request, the status check and the
+     *  401 invalidation are the public method's, unchanged. */
+    internal suspend fun setLike(credential: String, variantId: String, liked: Boolean): LikeState {
         val builder = Request.Builder()
             .url(exchange.pathUrl("$VARIANTS_PATH/$variantId/like"))
             .header("Accept", "application/json")

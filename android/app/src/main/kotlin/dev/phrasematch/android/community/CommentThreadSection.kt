@@ -279,41 +279,16 @@ fun CommentThreadSection(
         }
 
         if (state.termsDialog) {
-            // The backend refused the post for missing terms: the dialog shows
-            // the owner's development-terms placeholder, and the accept button
-            // runs the host's flow — acceptTerms, then the kept draft once.
-            // Cancelling answers nothing and keeps the draft.
-            AlertDialog(
-                onDismissRequest = onDismissTerms,
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = stringResource(R.string.terms_development_text),
-                            modifier = Modifier.testTag("terms.text"),
-                        )
-                        state.sendFailure?.let { failure ->
-                            FailureMessage(failure = failure, onRetry = null)
-                        }
-                    }
-                },
-                confirmButton = {
-                    Button(
-                        onClick = onAcceptTerms,
-                        enabled = !state.sending,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("terms.accept"),
-                    ) { Text(stringResource(R.string.terms_accept)) }
-                },
-                dismissButton = {
-                    TextButton(
-                        onClick = onDismissTerms,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("terms.cancel"),
-                    ) { Text(stringResource(R.string.terms_cancel)) }
-                },
-                modifier = Modifier.testTag("terms.dialog"),
+            // The backend refused the post for missing terms: the shared
+            // [DevelopmentTermsDialog] (#381) shows the owner's
+            // development-terms placeholder, and its accept button runs the
+            // host's flow — acceptTerms, then the kept draft once. Cancelling
+            // answers nothing and keeps the draft.
+            DevelopmentTermsDialog(
+                sending = state.sending,
+                failure = state.sendFailure,
+                onAccept = onAcceptTerms,
+                onDismiss = onDismissTerms,
             )
         }
     }

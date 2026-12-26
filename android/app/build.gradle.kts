@@ -241,6 +241,10 @@ dependencies {
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.espresso.core)
+    // The like's terms dialog test (#381) drives the production client
+    // against MockWebServer on the device, the same dependency the JVM unit
+    // tests already use.
+    androidTestImplementation(libs.mockwebserver)
     // The persistence tests run on-device: Room's migration test helpers and
     // runTest/UnconfinedTestDispatcher for the Flow-shaped CardStore reads.
     androidTestImplementation(libs.room.testing)

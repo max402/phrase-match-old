@@ -31,7 +31,10 @@ import org.junit.Test
 // #263's comment thread view model: the one thread read the section is opened
 // with, the explicit Retry that is the only thing that repeats it, and the
 // write path — the kept draft, the missing-terms refusal, and the
-// accept-terms-then-send-once flow behind it.
+// accept-terms-then-send-once flow behind it. The missing-terms refusal is
+// the HTTP 403 whose decoded envelope says `terms_required` (GH-381) or that
+// carried no decoded envelope; decodedTermsRefusalKeepsAndResendsCommentDraft
+// proves the decoded case keeps the draft and resends it once.
 //
 // The client is a fake the test feeds and the session owner is the production
 // AccountSessionManager over fakes, so every ordering is a step the test
@@ -126,6 +129,70 @@ class CommentThreadViewModelTest {
 
         // The stored comment appears at the head of the newest-first thread,
         // the draft is spent, and the dialog is answered.
+        assertFalse(harness.state.termsDialog)
+        assertEquals("", harness.state.draft)
+        assertFalse(harness.state.sending)
+        assertNull(harness.state.sendFailure)
+        assertEquals(listOf(NEW_COMMENT, OLDER_COMMENT), harness.state.thread!!.items)
+    }
+
+    // ---- GH-381: the decoded terms_required refusal keeps and resends ------
+
+    @Test
+    fun decodedTermsRefusalKeepsAndResendsCommentDraft() = commentTest { harness ->
+        harness.store.seed(accountSession())
+        harness.client.enqueueThread(ThreadAnswer.Of(thread()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+        assertTrue(harness.state.signedIn)
+
+        // The post meets the backend's decoded missing-terms refusal: HTTP 403
+        // with the `terms_required` envelope the contract now decodes. The
+        // dialog is up and the draft is kept, not sent anywhere — the same
+        // answer the undecodable 403 gives.
+        harness.client.enqueueComment(
+            CommentAnswer.Err(
+                ClientFailure.Http(
+                    403,
+                    ApiError("terms_required", "contributing to the community requires accepting the terms first", false),
+                )
+            )
+        )
+        harness.viewModel.send(DRAFT)
+        advanceUntilIdle()
+
+        assertTrue(harness.state.termsDialog)
+        assertEquals(DRAFT, harness.state.draft)
+        assertFalse(harness.state.sending)
+        assertNull(harness.state.sendFailure)
+        assertEquals(
+            listOf(
+                "store read $BACKEND_KEY",
+                "client thread $SENSE_ID",
+                "client addComment $SENSE_ID $DRAFT",
+            ),
+            harness.trace,
+        )
+
+        // Accepting runs the acceptance, and only then the kept draft — once.
+        harness.client.enqueueComment(CommentAnswer.Of(NEW_COMMENT))
+        harness.viewModel.acceptTerms()
+        advanceUntilIdle()
+
+        assertEquals(
+            "the acceptance, then one post of the kept draft — and nothing more",
+            listOf(
+                "store read $BACKEND_KEY",
+                "client thread $SENSE_ID",
+                "client addComment $SENSE_ID $DRAFT",
+                "client acceptTerms",
+                "client addComment $SENSE_ID $DRAFT",
+            ),
+            harness.trace,
+        )
+        assertEquals(1, harness.client.acceptTermsCalls)
+        assertEquals(listOf(DRAFT, DRAFT), harness.client.addCommentTexts)
+
         assertFalse(harness.state.termsDialog)
         assertEquals("", harness.state.draft)
         assertFalse(harness.state.sending)
