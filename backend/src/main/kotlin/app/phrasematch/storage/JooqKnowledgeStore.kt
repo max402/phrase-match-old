@@ -89,7 +89,8 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
      * previous import already filed under the same name-derived ids.
      *
      * @throws IllegalStateException when [KnowledgeSeed.problems] is not
-     * empty; nothing is written in that case.
+     * empty, or when an already-stored assertion is re-imported under
+     * another kind; nothing is written in either case.
      */
     internal fun importSeed(seed: KnowledgeSeed) {
         val problems = seed.problems()
@@ -97,7 +98,6 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
             "the knowledge seed failed validation, importing nothing: ${problems.joinToString("; ")}"
         }
 
-        val knotLabels = seed.meaningKnots.associate { it.key to it.label }
         val expressionByKey = seed.expressions.associateBy { it.key }
 
         dsl.transactionResult { configuration ->
@@ -105,8 +105,9 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
 
             for (knot in seed.meaningKnots) {
                 tx.insertInto(meaningKnots)
-                    .set(meaningKnots.ID, seedMeaningKnotId(knot.label))
+                    .set(meaningKnots.ID, seedMeaningKnotId(knot.key))
                     .set(meaningKnots.LABEL, knot.label)
+                    .set(meaningKnots.KNOT_KEY, knot.key)
                     .onConflictDoNothing()
                     .execute()
             }
@@ -128,7 +129,7 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
                         .set(senses.EXPRESSION_ID, seedExpressionId(expression.language, expression.normalizedText))
                         .set(senses.SENSE_KEY, sense.key)
                         .set(senses.GLOSS, sense.gloss)
-                        .set(senses.MEANING_KNOT_ID, seedMeaningKnotId(knotLabels.getValue(sense.meaningKnot)))
+                        .set(senses.MEANING_KNOT_ID, seedMeaningKnotId(sense.meaningKnot))
                         .onConflictDoNothing()
                         .execute()
                 }
@@ -150,6 +151,25 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
                     .set(assertions.RANK, assertion.rank)
                     .onConflictDoNothing()
                     .execute()
+
+                // #352: the assertion id covers only the directed pair, so a
+                // re-import under another kind skips on the conflict instead
+                // of overwriting — the stored kind is the one meaning the
+                // pair keeps, and a contradicting claim must fail the import
+                // rather than leave its evidence silently linked to the
+                // opposite claim. The stored review_status and rank are not
+                // compared: they are review's, not the seed's, to change.
+                val storedKind = tx
+                    .select(assertions.KIND)
+                    .from(assertions)
+                    .where(assertions.ID.eq(assertionId))
+                    .fetchOne(assertions.KIND)
+                check(storedKind == assertion.kind) {
+                    "the directed assertion " +
+                        "${assertion.source.expression}#${assertion.source.sense} -> " +
+                        "${assertion.target.expression}#${assertion.target.sense} " +
+                        "is stored as kind \"$storedKind\" but the seed imports it as kind \"${assertion.kind}\""
+                }
 
                 for (reference in assertion.evidence) {
                     val evidenceId = seedEvidenceId(reference.source, reference.locator)

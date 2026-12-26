@@ -1,6 +1,7 @@
 package app.phrasematch.storage
 
 import app.phrasematch.knowledge.KnowledgeSeed
+import app.phrasematch.knowledge.SeedEvidence
 import app.phrasematch.knowledge.SeedSenseRef
 import app.phrasematch.knowledge.seedAssertionId
 import app.phrasematch.knowledge.seedExpressionId
@@ -147,7 +148,7 @@ class KnowledgeStoreIntegrationTest {
             "SELECT id, label FROM meaning_knots ORDER BY label",
         ) { rs, _ -> rs.getObject("id", UUID::class.java) to rs.getString("label") }
         assertEquals(
-            directedSeed().meaningKnots.map { seedMeaningKnotId(it.label) to it.label }.sortedBy { it.second },
+            directedSeed().meaningKnots.map { seedMeaningKnotId(it.key) to it.label }.sortedBy { it.second },
             knots,
         )
         assertEquals(
@@ -339,6 +340,101 @@ class KnowledgeStoreIntegrationTest {
         )
 
         assertThrows<IllegalStateException> { knowledgeStore.importSeed(broken) }
+
+        for (table in listOf("expressions", "senses", "meaning_knots", "directed_assertions", "evidence", "assertion_evidence")) {
+            assertEquals(0, countOf(table)) { "a rejected seed must leave $table empty" }
+        }
+    }
+
+    /**
+     * #352's AC2: a meaning knot's stored id is derived from its own key,
+     * not its label, so re-importing the fixture with one knot's label
+     * changed files no second row — the conflict skip keeps one meaning per
+     * knot, and the stored row keeps the key and label the first import
+     * filed.
+     */
+    @Test
+    fun relabelledKnotKeepsOneRow() {
+        knowledgeStore.importSeed(directedSeed())
+
+        val relabelled = directedSeed().let { seed ->
+            seed.copy(
+                meaningKnots = seed.meaningKnots.map {
+                    if (it.key == "synthetic:knot-guiding-along-a-path") {
+                        it.copy(label = "a corrected label for the same knot")
+                    } else {
+                        it
+                    }
+                },
+            )
+        }
+        knowledgeStore.importSeed(relabelled)
+
+        assertEquals(2, countOf("meaning_knots")) { "a changed label files no second knot row" }
+
+        val knots = jdbc.query(
+            "SELECT knot_key, label FROM meaning_knots ORDER BY knot_key",
+        ) { rs, _ -> rs.getString("knot_key") to rs.getString("label") }
+        assertEquals(
+            listOf(
+                "synthetic:knot-guiding-along-a-path" to "guiding someone or something along a physical path",
+                "synthetic:knot-trivial-busywork" to "keeping someone occupied with trivial tasks",
+            ),
+            knots,
+        ) { "the stored knot keeps its key and the label the first import filed" }
+    }
+
+    /**
+     * #352's AC3: the assertion id covers only the directed pair, so
+     * re-importing the same pair as another kind conflicts on the pair
+     * instead of overwriting it. The import fails, the stored kind stays
+     * the first import's, and the contradicting import's new evidence never
+     * lands — the evidence table keeps the two locators the first import
+     * filed.
+     */
+    @Test
+    fun changedKindFailsTheWholeImport() {
+        knowledgeStore.importSeed(directedSeed())
+
+        val contradicting = directedSeed().let { seed ->
+            seed.copy(
+                directedAssertions = seed.directedAssertions.map {
+                    it.copy(
+                        kind = "warning",
+                        evidence = it.evidence + SeedEvidence("synthetic-corpus", "synthetic-evidence:E3"),
+                    )
+                },
+            )
+        }
+
+        assertThrows<IllegalStateException> { knowledgeStore.importSeed(contradicting) }
+
+        val stored = jdbc.queryForList(
+            "SELECT kind, review_status FROM directed_assertions",
+        )
+        assertEquals(1, stored.size) { "the contradicting import files no second assertion" }
+        @Suppress("UNCHECKED_CAST")
+        val row = stored.single() as Map<String, Any?>
+        assertEquals("variant", row["kind"]) { "the stored kind stays the first import's" }
+        assertEquals("unreviewed", row["review_status"]) { "the review status is not overwritten either" }
+        assertEquals(2, countOf("evidence")) { "the new evidence of a failed import rolls back" }
+        assertEquals(2, countOf("assertion_evidence")) { "no link joins the contradicting claim's evidence" }
+    }
+
+    /**
+     * #352's AC4: one claim per directed pair is validated before any
+     * insert, so a seed carrying the same source-and-target assertion
+     * twice is rejected and writes nothing — the second claim can neither
+     * overwrite the first nor link its evidence to it.
+     */
+    @Test
+    fun duplicateAssertionIsRejected() {
+        val seed = directedSeed()
+        val duplicated = seed.copy(
+            directedAssertions = seed.directedAssertions + seed.directedAssertions.single(),
+        )
+
+        assertThrows<IllegalStateException> { knowledgeStore.importSeed(duplicated) }
 
         for (table in listOf("expressions", "senses", "meaning_knots", "directed_assertions", "evidence", "assertion_evidence")) {
             assertEquals(0, countOf(table)) { "a rejected seed must leave $table empty" }

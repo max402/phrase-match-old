@@ -11,10 +11,10 @@ import kotlin.test.assertTrue
 /**
  * Enforces the package-boundary policy for the production code (#144).
  *
- * The nine package trees — http, domain, identity, lookup, provider, storage,
- * community, moderation, audit — may depend on each other only along the
- * edges in [ALLOWED_CROSS_TREE_EDGES]; same-tree dependencies are always
- * allowed. GH-164 adds the moderation and audit trees: the administration
+ * The ten package trees — http, domain, identity, lookup, provider, storage,
+ * community, moderation, audit, knowledge — may depend on each other only
+ * along the edges in [ALLOWED_CROSS_TREE_EDGES]; same-tree dependencies are
+ * always allowed. GH-164 adds the moderation and audit trees: the administration
  * controller routes to the moderation service, the moderation service is
  * typed with the identity admin principal and the community proposal value,
  * storage implements the moderation seam and touches only it and the values
@@ -49,7 +49,13 @@ import kotlin.test.assertTrue
  * because it is one database transaction, while the seam and the outcome values it
  * is typed with stay on the caller's side — so storage reaches JobResultCommit,
  * ValidatedLookupResult and CommittedLookup and nothing else in lookup beyond the
- * job-ledger types #153 already named. lookup's own edge towards storage still
+ * job-ledger types #153 already named. GH-352 adds the knowledge tree to the
+ * matrix: the http tree routes to the knowledge lookup service, the storage
+ * tree implements the knowledge seams and touches only them and the values
+ * they are typed with, the provider tree reaches the knowledge embedding
+ * value its port is typed with (restricted, the only knowledge edge #167
+ * added), and the knowledge tree's only outgoing cross-tree edge is towards
+ * domain. lookup's own edge towards storage still
  * carries only the card-store ports, one of which (#4's validated-generation
  * value) is what the completed case of that seam's input arrives as. The identity
  * tree's only outgoing cross-tree edge is towards domain (GH-156: the
@@ -73,7 +79,7 @@ class ModuleDependenciesTest {
             .importPackages(ROOT_PACKAGE)
 
         private val TREES =
-            listOf("http", "domain", "identity", "lookup", "provider", "storage", "community", "moderation", "audit")
+            listOf("http", "domain", "identity", "lookup", "provider", "storage", "community", "moderation", "audit", "knowledge")
 
         /**
          * The allowed cross-tree edges. Any edge not listed here — including
@@ -83,14 +89,18 @@ class ModuleDependenciesTest {
             // GH-160: http routes to the community service the same way it
             // routes to the identity services it already reaches. GH-164:
             // the administration controller routes to the moderation service
-            // the same way.
-            "http" to setOf("domain", "lookup", "storage", "identity", "community", "moderation"),
+            // the same way. GH-352: the knowledge controller routes to the
+            // stored lookup service the same way.
+            "http" to setOf("domain", "lookup", "storage", "identity", "community", "moderation", "knowledge"),
             // GH-153: lookup gains the identity owner identifier its job seam is
             // typed with, restricted to that identifier alone. Its edge towards
             // storage already carried the card-store ports; the seam declared here
             // is what the storage edge below implements.
             "lookup" to setOf("domain", "identity", "provider", "storage"),
-            "provider" to setOf("domain"),
+            // GH-352: the provider tree reaches the knowledge embedding value
+            // its port is typed with — the only knowledge edge #167 added,
+            // restricted below to that value.
+            "provider" to setOf("domain", "knowledge"),
             // GH-153: storage implements the lookup-job ledger seam the same way
             // it implements the session, principal-data and account seams — the
             // interface lives on the caller's side and the implementation reaches
@@ -104,7 +114,11 @@ class ModuleDependenciesTest {
             // transaction. GH-351: the audit-write seam is gone — the audit
             // tree keeps only the AuditEntry value, and storage's
             // insertAuditEntry writes it on the audited action's transaction.
-            "storage" to setOf("domain", "identity", "lookup", "community", "moderation", "audit"),
+            // GH-352: storage implements the knowledge stored-lookup and
+            // sense-candidate seams the same way — JooqKnowledgeStore and
+            // JooqSenseCandidateSearch reach only the seams and the values
+            // they are typed with.
+            "storage" to setOf("domain", "identity", "lookup", "community", "moderation", "audit", "knowledge"),
             // GH-156: the identity tree's principal-data value types
             // (UserPreferences and the PrincipalDataStore seam) are typed
             // with the contract's own domain types; identity still has no
@@ -126,6 +140,11 @@ class ModuleDependenciesTest {
             // GH-164: the audit tree is the seam's own types and JDK values;
             // it has no outgoing cross-tree edge at all.
             "audit" to emptySet(),
+            // GH-352: the knowledge tree is the seed shapes, the stored
+            // lookup port and its service, and the retrieval seam's own
+            // types; its only outgoing cross-tree edge is towards domain
+            // (the text rules and the JSON reader the seed parses with).
+            "knowledge" to setOf("domain"),
             "domain" to emptySet(),
         )
 
@@ -234,6 +253,12 @@ class ModuleDependenciesTest {
                 "app.phrasematch.lookup.JobResultCommit",
                 "app.phrasematch.lookup.ValidatedLookupResult",
                 "app.phrasematch.lookup.CommittedLookup",
+            ),
+            // GH-352: the embedding adapter is typed with the knowledge
+            // tree's versioned vector value alone — the retrieval port and
+            // the seed shapes never enter provider through this edge.
+            ("provider" to "knowledge") to listOf(
+                "app.phrasematch.knowledge.EmbeddingVector",
             ),
             // GH-160: the community service is typed with the identity tree's
             // session principal alone — how a credential resolves stays the
@@ -971,6 +996,40 @@ class ModuleDependenciesTest {
                     "audit's outgoing cross-tree edges are still none at all",
                 "app.phrasematch.audit.AuditEntry",
                 "app.phrasematch.moderation.ModerationTarget",
+                allowed = false,
+            ),
+            Example(
+                "GH-352: KnowledgeController may depend on the StoredLookupService it routes to",
+                "app.phrasematch.http.KnowledgeController",
+                "app.phrasematch.knowledge.StoredLookupService",
+                allowed = true,
+            ),
+            Example(
+                "GH-352: JooqKnowledgeStore may depend on the StoredLookupPort seam it implements",
+                "app.phrasematch.storage.JooqKnowledgeStore",
+                "app.phrasematch.knowledge.StoredLookupPort",
+                allowed = true,
+            ),
+            Example(
+                "GH-352: StoredLookupService may not depend on the JooqKnowledgeStore that " +
+                    "implements its port: knowledge's only outgoing cross-tree edge is towards domain",
+                "app.phrasematch.knowledge.StoredLookupService",
+                "app.phrasematch.storage.JooqKnowledgeStore",
+                allowed = false,
+            ),
+            Example(
+                "GH-352: FixtureEmbeddingProvider may depend on the EmbeddingVector value its " +
+                    "port's result is typed with",
+                "app.phrasematch.provider.FixtureEmbeddingProvider",
+                "app.phrasematch.knowledge.EmbeddingVector",
+                allowed = true,
+            ),
+            Example(
+                "GH-352: FixtureEmbeddingProvider may not depend on the StoredLookupPort: " +
+                    "provider-to-knowledge stays restricted to the embedding value, so no " +
+                    "lookup or seed type enters provider through it",
+                "app.phrasematch.provider.FixtureEmbeddingProvider",
+                "app.phrasematch.knowledge.StoredLookupPort",
                 allowed = false,
             ),
         )
