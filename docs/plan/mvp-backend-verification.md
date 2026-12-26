@@ -8,11 +8,12 @@ the reviewed-only instructions of #34 live beside them in [`backend/README.md`](
 
 ## Preconditions
 
-- **JDK 21.** The Gradle toolchain targets Java 21 (`backend/build.gradle.kts`), and a newer
-  default `java` fails the build before the project compiles. Point `JAVA_HOME` and the `PATH`
-  at a Temurin 21 for the build and the launch.
+- **JDK 21.** The Gradle toolchain targets Java 21 (`backend/build.gradle.kts`), and a newer,
+  unsupported default `java` can fail the build before the project compiles. Point `JAVA_HOME`
+  and the `PATH` at a Temurin 21 for the build and the launch.
 - **Docker.** Three things need it: the integration suites (PostgreSQL through Testcontainers),
   `generateJooq` (its disposable database), and the smoke below (its Compose project).
+- **Smoke tools.** The smoke also needs `docker compose`, `curl`, `lsof`, `python3` and `unzip`.
 
 ## Clean-checkout commands
 

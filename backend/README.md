@@ -10,10 +10,11 @@ bare checkout (#173); the verification record with the commands CI checks
 lives in `docs/plan/mvp-backend-verification.md`.
 
 **Prerequisites.** A Temurin JDK 21 — the JVM Gradle runs on targets 21, and
-a newer `java` on the `PATH` fails the build before the project compiles —
-and a running Docker daemon: the integration suites start PostgreSQL through
-Testcontainers, `generateJooq` starts a disposable PostgreSQL, and the
-disposable smoke below starts its own Compose project.
+a newer, unsupported `java` on the `PATH` can fail the build before the project
+compiles — and a running Docker daemon: the integration suites start PostgreSQL
+through Testcontainers, `generateJooq` starts a disposable PostgreSQL, and the
+disposable smoke below starts its own Compose project. The smoke also needs
+`docker compose`, `curl`, `lsof`, `python3` and `unzip`.
 
 **Build and test.** From this directory, on a clean checkout:
 
@@ -60,7 +61,7 @@ curated fixtures with no inference credential.
 | --- | --- | --- |
 | Default PoC — what `bootRun`, the smoke and every client run | unset; `PHRASEMATCH_DEVELOPMENT_MODE=poc` and `PHRASEMATCH_LOOKUP_MODE=poc` are the defaults, and all five `PHRASEMATCH_LIVE_*` settings unset selects the deterministic fixture provider | the seed fixtures `contract/fixtures/seed/tighten-screws.json` (`Закручивание гаек`) and `contract/fixtures/seed/dirty-laundry.json` (`копаться в грязном белье`), loaded at startup by `SeedCards`, plus the fake-only cold fixture `contract/fixtures/fake/make-mountain.json` (`делать из мухи слона`). A demonstrated lookup is one `POST /api/v1/lookups` request such as `{"phrase":"Закручивание гаек","sourceLanguage":"ru","targetLanguages":["de","en"]}` |
 | Reviewed-only (the web slice, #34) | `PHRASEMATCH_LOOKUP_MODE=reviewed-only` | the same seed fixtures: a lookup is answered only from an authored reference card, anything else ends in the coverage error, and the provider is never invoked |
-| Shared development deployment (#163) | `PHRASEMATCH_DEVELOPMENT_MODE=shared`, plus a comma-separated `PHRASEMATCH_ADMIN_PRINCIPAL_IDS` list of account principal ids a sign-in returned | the same fixtures; the direct-correction and unscoped-history routes require an administrator |
+| Shared development deployment (#163) | `PHRASEMATCH_DEVELOPMENT_MODE=shared`, plus a comma-separated `PHRASEMATCH_ADMIN_PRINCIPAL_IDS` list of account principal ids a sign-in returned (Google sign-in needs `PHRASEMATCH_GOOGLE_CLIENT_IDS` configured) | the same fixtures; the direct-correction and unscoped-history routes require an administrator |
 
 ## Running
 
