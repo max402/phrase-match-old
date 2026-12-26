@@ -19,6 +19,8 @@ import app.phrasematch.provider.EmbeddingProvider
 import app.phrasematch.provider.EmbeddingRequest
 import app.phrasematch.provider.EmbeddingResult
 import app.phrasematch.provider.FixtureEmbeddingProvider
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -76,10 +78,11 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * - AC4: an exact usable hit invokes the embedding provider zero times,
  *   while a stored miss consults it once — the spy is on the live path.
  *
- * Plus the scope filters the approved policy names: a below-cutoff vector
- * and an unapproved-language row are not candidates, the schema pins the
- * agreed dimension, and the deterministic fixture answers the same request
- * with the same vector.
+ * Plus the scope filters the approved policy names: a below-cutoff vector,
+ * an unapproved-language row and a tombstoned sense (GH-165 — a removed
+ * top scorer leaves its slot to the next live candidate) are not candidates,
+ * the schema pins the agreed dimension, and the deterministic fixture
+ * answers the same request with the same vector.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 @Testcontainers
@@ -456,6 +459,42 @@ class SenseCandidateSearchIntegrationTest {
                 candidateSearch.findCandidates(query, limit)
             }
         }
+    }
+
+    /**
+     * GH-165: the tombstone is a retrieval filter. The near sense carries
+     * the query's own vector and would take the top slot; once it is
+     * tombstoned it leaves the bounded results entirely — even a limit of
+     * one admits the next live candidate instead of the removed one.
+     */
+    @Test
+    fun aTombstonedTopScoringSenseLeavesRoomForTheNextLiveCandidate() {
+        val query = EmbeddingVector(FixtureEmbeddingProvider.FIXTURE_MODEL_ID, queryVector())
+
+        // The near sense takes the top slot while it is live.
+        assertEquals(nearSenseId, candidateSearch.findCandidates(query, 1).first().senseId)
+
+        jdbc.update(
+            "UPDATE senses SET removed_at = ? WHERE id = ?",
+            Instant.parse("2026-12-26T08:00:00Z").atOffset(ZoneOffset.UTC),
+            nearSenseId,
+        )
+
+        // The tightest bound proves the slot: the removed top scorer no
+        // longer consumes it, and the next live candidate fills it.
+        val one = candidateSearch.findCandidates(query, 1)
+        assertEquals(
+            listOf(farSenseId),
+            one.map { it.senseId },
+            "the tombstoned near sense leaves its slot to the next live candidate",
+        )
+
+        val all = candidateSearch.findCandidates(query, CANDIDATE_LIMIT)
+        assertEquals(
+            listOf(farSenseId),
+            all.map { it.senseId },
+            "the tombstoned near sense leaves the retrieval entirely",
+        )
     }
 
     /**

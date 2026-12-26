@@ -1,5 +1,6 @@
 package app.phrasematch.storage
 
+import app.phrasematch.audit.AuditEntry
 import app.phrasematch.knowledge.CounterpartCandidate
 import app.phrasematch.knowledge.CounterpartProjection
 import app.phrasematch.knowledge.CounterpartRanker
@@ -12,14 +13,21 @@ import app.phrasematch.knowledge.seedEvidenceId
 import app.phrasematch.knowledge.seedExpressionId
 import app.phrasematch.knowledge.seedMeaningKnotId
 import app.phrasematch.knowledge.seedSenseId
+import app.phrasematch.moderation.ContentActionKind
+import app.phrasematch.moderation.ModerateSenseOutcome
+import app.phrasematch.moderation.SenseModerationCommand
+import app.phrasematch.moderation.SenseModerationStore
 import app.phrasematch.storage.jooq.tables.AssertionEvidence
 import app.phrasematch.storage.jooq.tables.DirectedAssertions
 import app.phrasematch.storage.jooq.tables.Evidence
 import app.phrasematch.storage.jooq.tables.Expressions
 import app.phrasematch.storage.jooq.tables.MeaningKnots
+import app.phrasematch.storage.jooq.tables.ModerationAudit
 import app.phrasematch.storage.jooq.tables.Senses
 import java.sql.SQLException
+import java.time.ZoneOffset
 import javax.sql.DataSource
+import org.jooq.DSLContext
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.jooq.exception.DataAccessException as JooqDataAccessException
@@ -47,9 +55,20 @@ import org.springframework.stereotype.Repository
  * one `directed_assertions` row from source to target. The reverse direction
  * exists only if a seed says so, which is the modeling invariant the UNIQUE
  * pair constraint on `(source_sense_id, target_sense_id)` makes structural.
+ *
+ * #165 adds the [SenseModerationStore] seam to this class — the store that
+ * owns the sense table writes the sense edits and removals, in the same
+ * style: one moderation is one jOOQ-managed transaction of the sense row
+ * lock, the edit or tombstone, and the audit insert, so a failed audit
+ * insert rolls both back with it. A removal is a tombstone (V15's
+ * `removed_at`): the row survives, a repeat removal writes nothing and
+ * records no duplicate audit entry, and [find] hides a removed sense like
+ * any removed content — its navigation read answers [StoredLookupResult.NotFound]
+ * and a removed sense leaves every counterpart projection. The verdicts
+ * (the route's envelopes) stay the moderation service's.
  */
 @Repository
-class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort {
+class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModerationStore {
 
     private val dsl = DSL.using(dataSource, SQLDialect.POSTGRES)
 
@@ -64,6 +83,8 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort {
     private val assertions = DirectedAssertions.DIRECTED_ASSERTIONS
 
     private val assertionEvidence = AssertionEvidence.ASSERTION_EVIDENCE
+
+    private val audits = ModerationAudit.MODERATION_AUDIT
 
     /**
      * Imports one approved seed in a single transaction: meaning knots,
@@ -174,7 +195,12 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort {
      */
     override fun find(request: StoredLookupRequest): StoredLookupResult =
         translatingFailures("stored sense lookup") {
-            val senseStored = dsl.fetchCount(senses.where(senses.ID.eq(request.senseId))) > 0
+            // GH-165: a removed sense is hidden like any removed content —
+            // its navigation read answers the same NotFound an unknown id
+            // answers, and the audit entry is what records the removal.
+            val senseStored = dsl.fetchCount(
+                senses.where(senses.ID.eq(request.senseId).and(senses.REMOVED_AT.isNull)),
+            ) > 0
             if (!senseStored) {
                 return@translatingFailures StoredLookupResult.NotFound
             }
@@ -194,6 +220,9 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort {
                 .where(assertions.SOURCE_SENSE_ID.eq(request.senseId))
                 .and(assertions.KIND.eq("variant"))
                 .and(assertions.REVIEW_STATUS.eq("accepted"))
+                // GH-165: a removed target sense leaves every projection —
+                // public reads hide removed content.
+                .and(senses.REMOVED_AT.isNull)
                 .and(expressions.LANGUAGE.eq(request.targetLanguage))
                 .fetch { record ->
                     CounterpartCandidate(
@@ -215,6 +244,95 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort {
                 ),
             )
         }
+
+    // ── #165: standalone sense moderation ────────────────────────────────────
+
+    override fun moderate(command: SenseModerationCommand): ModerateSenseOutcome =
+        translatingFailures("the sense moderation was not stored") {
+            dsl.transactionResult { configuration ->
+                val tx = DSL.using(configuration)
+
+                // The row lock and the tombstone read in one locked select,
+                // so two overlapping moderations serialize.
+                val row = tx
+                    .select(senses.REVISION, senses.REMOVED_AT)
+                    .from(senses)
+                    .where(senses.ID.eq(command.senseId))
+                    .forUpdate()
+                    .fetchOne()
+                    ?: return@transactionResult ModerateSenseOutcome.SenseMissing
+
+                when (command.action.kind) {
+                    ContentActionKind.EDIT -> {
+                        val gloss = command.action.text ?: error("an edit carries no text")
+                        val revision = row.get(senses.REVISION)
+                        // An edit is a published change: the stored gloss is
+                        // the sense's published label (#161's reading) and
+                        // the revision advances by one, the way #164's
+                        // approval does.
+                        tx.update(senses)
+                            .set(senses.GLOSS, gloss)
+                            .set(senses.REVISION, revision + 1)
+                            .where(senses.ID.eq(command.senseId))
+                            .execute()
+                        insertAudit(
+                            tx,
+                            AuditEntry(
+                                actorPrincipalId = command.actorPrincipalId,
+                                action = AuditEntry.ACTION_EDIT,
+                                targetKind = AuditEntry.TARGET_KIND_SENSE,
+                                targetUuid = command.senseId,
+                                reason = null,
+                                createdAt = command.actedAt,
+                            ),
+                        )
+                        ModerateSenseOutcome.Edited(gloss, revision + 1)
+                    }
+                    ContentActionKind.REMOVE -> {
+                        if (row.get(senses.REMOVED_AT) != null) {
+                            // The recorded status the repeat answers: the
+                            // row already carries a tombstone, so nothing is
+                            // written and no duplicate audit entry joins.
+                            ModerateSenseOutcome.Removed(alreadyRemoved = true)
+                        } else {
+                            tx.update(senses)
+                                .set(senses.REMOVED_AT, command.actedAt.atOffset(ZoneOffset.UTC))
+                                .where(senses.ID.eq(command.senseId))
+                                .execute()
+                            insertAudit(
+                                tx,
+                                AuditEntry(
+                                    actorPrincipalId = command.actorPrincipalId,
+                                    action = AuditEntry.ACTION_REMOVE,
+                                    targetKind = AuditEntry.TARGET_KIND_SENSE,
+                                    targetUuid = command.senseId,
+                                    reason = null,
+                                    createdAt = command.actedAt,
+                                ),
+                            )
+                            ModerateSenseOutcome.Removed(alreadyRemoved = false)
+                        }
+                    }
+                }
+            }
+        }
+
+    /**
+     * One audit row on [context], the V14 shape's writer this class shares
+     * with `JooqAuditStore` and `JooqCommunityStore`: exactly one of the
+     * bigint and uuid target names is set, and V15's shape CHECK pins it.
+     */
+    private fun insertAudit(context: DSLContext, entry: AuditEntry) {
+        context.insertInto(audits)
+            .set(audits.ACTOR_PRINCIPAL_ID, entry.actorPrincipalId)
+            .set(audits.ACTION, entry.action)
+            .set(audits.TARGET_KIND, entry.targetKind)
+            .set(audits.TARGET_ID, entry.targetId)
+            .set(audits.TARGET_UUID, entry.targetUuid)
+            .set(audits.REASON, entry.reason)
+            .set(audits.CREATED_AT, entry.createdAt.atOffset(ZoneOffset.UTC))
+            .execute()
+    }
 
     /**
      * jOOQ reports a failed statement as its own `DataAccessException`,

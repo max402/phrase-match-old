@@ -115,7 +115,9 @@ class ModuleDependenciesTest {
             // value its queue and verdicts carry; it has no edge towards
             // http, lookup, provider, storage, or audit — the audit append
             // happens inside the store's transaction, not the service's.
-            "moderation" to setOf("identity", "community"),
+            // GH-165: and the domain text rules — the admin edit bounds are
+            // counted in code points with the same rule #160 and #161 use.
+            "moderation" to setOf("identity", "community", "domain"),
             // GH-164: the audit tree is the seam's own types and JDK values;
             // it has no outgoing cross-tree edge at all.
             "audit" to emptySet(),
@@ -268,12 +270,31 @@ class ModuleDependenciesTest {
             // verdicts, and the action vocabulary the audit action and the
             // status transition are spelled with. The moderation service and
             // its route verdicts (ModerationResult, ProposalDecision) never
-            // enter storage through this edge.
+            // enter storage through this edge. GH-165 extends the same edge
+            // by exactly the report-moderation and content-moderation seams
+            // JooqCommunityStore and JooqKnowledgeStore implement, and the
+            // decision, command, outcome, target and action values they are
+            // typed with.
             ("storage" to "moderation") to listOf(
                 "app.phrasematch.moderation.ProposalModerationStore",
                 "app.phrasematch.moderation.ModerationDecision",
                 "app.phrasematch.moderation.DecideProposalOutcome",
                 "app.phrasematch.moderation.ModerationAction",
+                "app.phrasematch.moderation.ReportModerationStore",
+                "app.phrasematch.moderation.CommentModerationStore",
+                "app.phrasematch.moderation.SenseModerationStore",
+                "app.phrasematch.moderation.ReportDecisionCommand",
+                "app.phrasematch.moderation.DecideReportOutcome",
+                "app.phrasematch.moderation.CommentModerationCommand",
+                "app.phrasematch.moderation.ModerateCommentOutcome",
+                "app.phrasematch.moderation.SenseModerationCommand",
+                "app.phrasematch.moderation.ModerateSenseOutcome",
+                "app.phrasematch.moderation.ContentDecision",
+                "app.phrasematch.moderation.ContentAction",
+                "app.phrasematch.moderation.ContentActionKind",
+                "app.phrasematch.moderation.ReportDecisionKind",
+                "app.phrasematch.moderation.ModerationTarget",
+                "app.phrasematch.moderation.ModerationTargetType",
             ),
             // GH-164: JooqAuditStore implements the audit-write seam and
             // touches only the seam and the entry it is typed with.
@@ -291,9 +312,12 @@ class ModuleDependenciesTest {
             ),
             // GH-164: the moderation tree is typed with the community tree's
             // stored proposal value alone — the submission service and its
-            // seam never enter moderation.
+            // seam never enter moderation. GH-165 extends it by exactly the
+            // stored report value the report queue and decision verdicts
+            // carry — the reporting service and its seam still never enter.
             ("moderation" to "community") to listOf(
                 "app.phrasematch.community.Proposal",
+                "app.phrasematch.community.Report",
             ),
         )
 
@@ -885,6 +909,63 @@ class ModuleDependenciesTest {
                     "request, result and failure values",
                 "app.phrasematch.lookup.GenerationPipeline",
                 "app.phrasematch.provider.FixtureKnowledgeGenerationProvider",
+                allowed = false,
+            ),
+            Example(
+                "GH-165: AdminReportController may depend on the ContentModerationService " +
+                    "it routes to",
+                "app.phrasematch.http.AdminReportController",
+                "app.phrasematch.moderation.ContentModerationService",
+                allowed = true,
+            ),
+            Example(
+                "GH-165: JooqCommunityStore may depend on the ReportModerationStore and " +
+                    "CommentModerationStore seams it implements and the values it is typed with",
+                "app.phrasematch.storage.JooqCommunityStore",
+                "app.phrasematch.moderation.ReportDecisionCommand",
+                allowed = true,
+            ),
+            Example(
+                "GH-165: JooqKnowledgeStore may depend on the SenseModerationStore seam it implements",
+                "app.phrasematch.storage.JooqKnowledgeStore",
+                "app.phrasematch.moderation.SenseModerationCommand",
+                allowed = true,
+            ),
+            Example(
+                "GH-165: JooqCommunityStore may not depend on ContentModerationService: " +
+                    "storage-to-moderation stays restricted to the seams and their values, so no " +
+                    "route verdict type enters storage",
+                "app.phrasematch.storage.JooqCommunityStore",
+                "app.phrasematch.moderation.ContentModerationService",
+                allowed = false,
+            ),
+            Example(
+                "GH-165: ContentModerationService may depend on the stored Report value its " +
+                    "queue and verdicts carry",
+                "app.phrasematch.moderation.ContentModerationService",
+                "app.phrasematch.community.Report",
+                allowed = true,
+            ),
+            Example(
+                "GH-165: ContentModerationService may not depend on ReportingService: the " +
+                    "reporting submission service never enters moderation, so moderation-to-community " +
+                    "stays restricted to the stored values",
+                "app.phrasematch.moderation.ContentModerationService",
+                "app.phrasematch.community.ReportingService",
+                allowed = false,
+            ),
+            Example(
+                "GH-165: ContentModerationService may depend on the domain code-point rule its " +
+                    "edit bounds are counted with",
+                "app.phrasematch.moderation.ContentModerationService",
+                "app.phrasematch.domain.PhraseNormalization",
+                allowed = true,
+            ),
+            Example(
+                "GH-165: the audit tree may not depend on the moderation target types: " +
+                    "audit's outgoing cross-tree edges are still none at all",
+                "app.phrasematch.audit.AuditStore",
+                "app.phrasematch.moderation.ModerationTarget",
                 allowed = false,
             ),
         )

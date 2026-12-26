@@ -105,7 +105,7 @@ class JooqAuditStore(dataSource: DataSource) : AuditStore, ProposalModerationSto
                 var publishedRevision = proposal.baseRevision
                 if (decision.action == ModerationAction.APPROVE) {
                     val senseRow = tx
-                        .select(senses.REVISION)
+                        .select(senses.REVISION, senses.REMOVED_AT)
                         .from(senses)
                         .where(senses.ID.eq(proposal.senseId))
                         .forUpdate()
@@ -114,6 +114,14 @@ class JooqAuditStore(dataSource: DataSource) : AuditStore, ProposalModerationSto
                         // proposal under it with an on-delete cascade, so the
                         // row lock above proved the sense exists.
                         ?: error("no sense row for proposal ${decision.proposalId} after the row lock")
+                    if (senseRow.get(senses.REMOVED_AT) != null) {
+                        // GH-165: the sense is tombstoned, so an approval
+                        // would publish to a row every read path hides. The
+                        // conflict answers before any write — the proposal
+                        // remains pending and the projection is untouched.
+                        // A rejection publishes nothing and stays available.
+                        return@transactionResult DecideProposalOutcome.SenseRemoved
+                    }
                     val currentRevision = senseRow.get(senses.REVISION)
                     if (currentRevision != proposal.baseRevision) {
                         // The stale base: a conflict that stays unpublished —
@@ -174,7 +182,11 @@ class JooqAuditStore(dataSource: DataSource) : AuditStore, ProposalModerationSto
             .set(audits.ACTOR_PRINCIPAL_ID, entry.actorPrincipalId)
             .set(audits.ACTION, entry.action)
             .set(audits.TARGET_KIND, entry.targetKind)
+            // GH-165: exactly one of the two target names is set — the
+            // bigint identity a comment or report carries, or the dashed
+            // UUID a sense carries — and V15's shape CHECK pins it.
             .set(audits.TARGET_ID, entry.targetId)
+            .set(audits.TARGET_UUID, entry.targetUuid)
             .set(audits.REASON, entry.reason)
             .set(audits.CREATED_AT, entry.createdAt.atOffset(ZoneOffset.UTC))
             .execute()

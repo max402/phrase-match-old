@@ -57,14 +57,19 @@ class JooqProposalStore(dataSource: DataSource) : ProposalStore {
 
                 // The sense's row is the ticket's 404 and 409 fact source:
                 // an id no row carries stores nothing, and the row's revision
-                // is the base the draft is compared against. The lock holds
-                // that row through the duplicate check and the insert, so two
-                // overlapping identical submits cannot both miss the pending
-                // row: the second waits, then answers the first.
+                // is the base the draft is compared against. A removed sense
+                // (#165's tombstone) is no longer proposeable: its published
+                // content leaves the public read path with it, so the queue
+                // takes no changes to hidden content — the store's null is
+                // the route's 404, the same one an unknown sense answers. The
+                // lock holds that row through the duplicate check and the
+                // insert, so two overlapping identical submits cannot both
+                // miss the pending row: the second waits, then answers the
+                // first.
                 val senseRow = tx
                     .select(senses.REVISION)
                     .from(senses)
-                    .where(senses.ID.eq(draft.senseId))
+                    .where(senses.ID.eq(draft.senseId).and(senses.REMOVED_AT.isNull))
                     .forUpdate()
                     .fetchOne()
                     ?: return@transactionResult null

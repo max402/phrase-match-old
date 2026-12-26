@@ -44,7 +44,10 @@ import org.springframework.stereotype.Repository
  *   [APPROVED_CANDIDATE_LANGUAGES] are candidates;
  * - **cutoff** — cosine similarity `1 - (embedding <=> query)` must be at
  *   least [SIMILARITY_CUTOFF]; pgvector's `<=>` is cosine distance, the
- *   distance #167 Default A approves.
+ *   distance #167 Default A approves;
+ * - **not removed** (GH-165) — `senses.removed_at` must be null, so a
+ *   tombstoned sense with a stored vector cannot take a bounded result's
+ *   slots ahead of the visibility filter in projection.
  *
  * The order is the retrieval rule: similarity descending, then the sense id
  * ascending as the deterministic tie-break — the #151 default's ordering
@@ -91,10 +94,10 @@ class JooqSenseCandidateSearch(dataSource: DataSource) : SenseCandidateSearch {
     }
 
     /**
-     * The retrieval: compatible-model, approved-scope, above-cutoff senses
-     * ordered by similarity descending with the stable sense-id tie-break,
-     * truncated to [limit], which must be within `1..CANDIDATE_LIMIT`. One
-     * statement, no ranking, no projection.
+     * The retrieval: compatible-model, approved-scope, above-cutoff,
+     * not-tombstoned senses ordered by similarity descending with the
+     * stable sense-id tie-break, truncated to [limit], which must be within
+     * `1..CANDIDATE_LIMIT`. One statement, no ranking, no projection.
      */
     override fun findCandidates(query: EmbeddingVector, limit: Int): List<SenseCandidate> {
         require(limit in 1..CANDIDATE_LIMIT) { "candidate limit $limit is outside 1..$CANDIDATE_LIMIT" }
@@ -117,6 +120,11 @@ class JooqSenseCandidateSearch(dataSource: DataSource) : SenseCandidateSearch {
                 .where(senseEmbeddings.MODEL_VERSION.eq(query.modelVersion))
                 .and(expressions.LANGUAGE.`in`(APPROVED_CANDIDATE_LANGUAGES))
                 .and(similarity.ge(SIMILARITY_CUTOFF))
+                // GH-165: a tombstoned sense leaves the bounded results
+                // here too — before ordering and limiting — so a removed
+                // sense with a stored vector cannot crowd out live
+                // candidates ahead of the visibility filter in projection.
+                .and(senses.REMOVED_AT.isNull)
                 .orderBy(similarity.desc(), senseEmbeddings.SENSE_ID.asc())
                 .limit(limit)
                 .fetch { record ->

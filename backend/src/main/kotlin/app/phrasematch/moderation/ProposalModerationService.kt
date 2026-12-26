@@ -95,9 +95,11 @@ data class ModerationDecision(
  * writes. [ProposalMissing] is an id no proposal row carries;
  * [AlreadyDecided] carries the status the row already holds;
  * [StaleBase] carries the sense's current revision when the proposal's base
- * is not it; [Applied] carries the decided proposal as it is stored after
- * the transition and the published revision the sense now holds (the base
- * revision for a rejection, which publishes nothing).
+ * is not it; [SenseRemoved] is an approval against a tombstoned sense,
+ * which publishes nothing and leaves the proposal pending; [Applied] carries
+ * the decided proposal as it is stored after the transition and the
+ * published revision the sense now holds (the base revision for a rejection,
+ * which publishes nothing).
  */
 sealed interface DecideProposalOutcome {
     /** No proposal is filed under the id. Nothing was written. */
@@ -109,6 +111,13 @@ sealed interface DecideProposalOutcome {
     /** The sense has moved on: its current [currentRevision], nothing published. */
     data class StaleBase(val currentRevision: Long) : DecideProposalOutcome
 
+    /**
+     * The proposed sense already carries a tombstone (GH-165): an approval
+     * would publish to a row every read path hides, so the conflict answers
+     * before any write and the proposal remains pending.
+     */
+    data object SenseRemoved : DecideProposalOutcome
+
     /** The decision was stored: [proposal] as stored after the transition, [publishedRevision] the sense holds. */
     data class Applied(val proposal: Proposal, val publishedRevision: Long) : DecideProposalOutcome
 }
@@ -117,11 +126,11 @@ sealed interface DecideProposalOutcome {
  * The decision verdict the route turns into its answer: [Approved] and
  * [Rejected] carry the stored proposal as it stands after the transition —
  * an approval has published the proposed label and advanced the sense's
- * revision, a rejection has published nothing. [StaleBase] and
- * [AlreadyDecided] are the two conflicts: a stale base leaves the proposal
- * pending and the projection untouched, and a repeated decision leaves the
- * recorded verdict and its single audit entry untouched. [UnknownProposal]
- * is the id no row carries.
+ * revision, a rejection has published nothing. [StaleBase], [SenseRemoved]
+ * and [AlreadyDecided] are the conflicts: a stale base and a tombstoned
+ * sense each leave the proposal pending and the projection untouched, and a
+ * repeated decision leaves the recorded verdict and its single audit entry
+ * untouched. [UnknownProposal] is the id no row carries.
  */
 sealed interface ModerationResult {
     /** The proposal was approved and its label published: the route's 200. */
@@ -132,6 +141,13 @@ sealed interface ModerationResult {
 
     /** The sense is not at the proposal's base revision: the route's 409. */
     data class StaleBase(val currentRevision: Long) : ModerationResult
+
+    /**
+     * The proposed sense is tombstoned (GH-165): the approval would publish
+     * to hidden content, so the route's 409 leaves the proposal pending. A
+     * rejection is not affected and still succeeds.
+     */
+    data object SenseRemoved : ModerationResult
 
     /** The proposal already carries this or another verdict: the route's 409. */
     data class AlreadyDecided(val status: String) : ModerationResult
@@ -158,10 +174,12 @@ interface ProposalModerationStore {
     /**
      * Decides [decision]: `null` never arises — an id no proposal carries
      * is [DecideProposalOutcome.ProposalMissing], a row that is not pending
-     * is [DecideProposalOutcome.AlreadyDecided], and an approval whose base
-     * revision is not the sense's current revision is
-     * [DecideProposalOutcome.StaleBase] with nothing written; otherwise the
-     * writes land and [DecideProposalOutcome.Applied] answers.
+     * is [DecideProposalOutcome.AlreadyDecided], an approval whose sense
+     * already carries a tombstone is [DecideProposalOutcome.SenseRemoved],
+     * and an approval whose base revision is not the sense's current
+     * revision is [DecideProposalOutcome.StaleBase], both with nothing
+     * written; otherwise the writes land and
+     * [DecideProposalOutcome.Applied] answers.
      */
     fun decide(decision: ModerationDecision): DecideProposalOutcome
 }
@@ -221,6 +239,7 @@ class ProposalModerationService(
                     ModerationResult.Rejected(outcome.proposal)
             }
             is DecideProposalOutcome.StaleBase -> ModerationResult.StaleBase(outcome.currentRevision)
+            DecideProposalOutcome.SenseRemoved -> ModerationResult.SenseRemoved
             is DecideProposalOutcome.AlreadyDecided -> ModerationResult.AlreadyDecided(outcome.status)
             DecideProposalOutcome.ProposalMissing -> ModerationResult.UnknownProposal(proposalId)
         }

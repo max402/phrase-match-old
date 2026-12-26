@@ -90,6 +90,11 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   untouched — the approved transitions;
  * - the rejection verdict (`rejectionRecordsTheDecisionAndPublishesNothing`):
  *   a rejection is 200, publishes nothing, and records its own audit entry;
+ * - the tombstoned sense (GH-165,
+ *   `approvalAgainstATombstonedSenseConflictsAndRejectionStillSucceeds`):
+ *   an approval against a proposal whose sense was removed is the 409
+ *   `sense_removed` with the proposal still pending and the projection
+ *   untouched, while the rejection of the same proposal still succeeds;
  * - the queue order (`queueIsPendingOldestFirstAndDecidedRowsLeave`): the
  *   queue is the pending rows oldest first, and a decided row leaves it;
  * - an id no proposal carries is the route's 404
@@ -468,6 +473,56 @@ class ProposalModerationIntegrationTest {
         assertEquals(200, decide(moderator.credential, proposalId2, "reject", reason = null).status)
         val reasons = jdbc.queryForList("SELECT reason FROM moderation_audit ORDER BY id").map { it["reason"] }
         assertEquals(listOf<String?>("too vague", null), reasons)
+    }
+
+    // ── the tombstoned sense: approval conflicts, rejection stays ─────────────
+
+    @Test
+    fun approvalAgainstATombstonedSenseConflictsAndRejectionStillSucceeds() {
+        val proposer = signInAccount("synthetic:writer-moderation-sense-removed")
+        acceptTerms(proposer.credential)
+        val moderator = signInModerator()
+
+        // The proposal is filed while the sense is live.
+        val proposalId = submitProposal(proposer.credential, baseRevision = 1, label = "the opening character")
+        val glossBefore = senseGloss()
+
+        // The sense is then tombstoned: public reads hide it, so an approval
+        // would publish to content no reader can see.
+        jdbc.update(
+            "UPDATE senses SET removed_at = ? WHERE id = ?",
+            FIXED_INSTANT.atOffset(ZoneOffset.UTC),
+            proposedSense,
+        )
+
+        // The approval is the dedicated conflict: 409 sense_removed, the
+        // proposal stays pending, the projection is untouched, and nothing
+        // is audited.
+        val conflict = decide(moderator.credential, proposalId, "approve", reason = "matches the source")
+        assertEquals(409, conflict.status, "the approval against the tombstoned sense is the conflict: ${conflict.raw}")
+        assertEquals("sense_removed", conflict.body.path("code").asText())
+        assertEquals(
+            "pending",
+            jdbc.queryForObject("SELECT status FROM community_proposals WHERE id = ?", String::class.java, proposalId),
+            "the conflict left the proposal pending",
+        )
+        assertEquals(1L, senseRevision(), "the conflict left the revision unchanged")
+        assertEquals(glossBefore, senseGloss(), "the conflict published nothing")
+        assertEquals(0, countRows("moderation_audit"), "the conflict recorded no audit entry")
+
+        // The proposal is still in the queue: it was never decided.
+        assertEquals(1, getQueue(moderator.credential).body.path("items").size())
+
+        // The rejection is not affected: it publishes nothing, so it stays
+        // available against the hidden sense and records its own entry.
+        val rejected = decide(moderator.credential, proposalId, "reject", reason = "the sense was removed")
+        assertEquals(200, rejected.status, "the rejection still succeeds: ${rejected.raw}")
+        assertEquals("rejected", rejected.body.path("status").asText())
+        assertEquals(1L, senseRevision(), "the rejection left the revision unchanged")
+        assertEquals(1, countRows("moderation_audit"))
+        val audit = jdbc.queryForMap("SELECT * FROM moderation_audit")
+        assertEquals("reject", audit["action"])
+        assertEquals(proposalId, (audit["target_id"] as Number).toLong())
     }
 
     // ── the queue order ───────────────────────────────────────────────────────

@@ -45,7 +45,9 @@ import org.springframework.web.bind.annotation.RestController
  * as it stands after the transition, and both leave exactly one audit
  * entry. The conflicts are the envelopes: an approval whose base revision
  * is not the sense's current revision is `409 stale_base` with the
- * proposal still pending and nothing published, a decision on a proposal
+ * proposal still pending and nothing published, an approval against a
+ * tombstoned sense is `409 sense_removed` with the proposal still pending
+ * (a rejection stays available), a decision on a proposal
  * that already carries a verdict is `409 proposal_already_decided` with
  * the recorded verdict untouched, an id no proposal carries is
  * `404 not_found`, and a storage or transaction failure is the retryable
@@ -131,6 +133,10 @@ class AdminProposalController(
                 ApiErrorCode.STALE_BASE,
                 "the proposal's base revision is not the sense's current revision; " +
                     "the sense is at revision ${result.currentRevision}",
+            )
+            is ModerationResult.SenseRemoved -> apiErrorEnvelope(
+                ApiErrorCode.SENSE_REMOVED,
+                "the proposal's sense was removed; an approval would publish to hidden content",
             )
             is ModerationResult.AlreadyDecided -> apiErrorEnvelope(
                 ApiErrorCode.PROPOSAL_ALREADY_DECIDED,

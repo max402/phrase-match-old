@@ -216,6 +216,10 @@ class CardStoreIntegrationTest {
                 listOf("14", "moderation audit", true),
                 // #167: and the sense-embeddings migration.
                 listOf("15", "sense embeddings", true),
+                // GH-165: and the report-moderation migration. #167 claimed 15 on
+                // main while this branch was open, so it ships as the next free
+                // number.
+                listOf("16", "report moderation", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }

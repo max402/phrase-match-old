@@ -30,17 +30,20 @@ import java.util.UUID
  * [actorPrincipalId] is the accepted administrator's principal — what an
  * administrative action is audited against, the `AdminPrincipal` the
  * authorization boundary issued. [action] is one of the verdict vocabulary
- * constants below, [targetKind] and [targetId] name what was acted on,
- * [reason] is the moderator's stated reason or `null` when the decision
- * carried none, and [createdAt] is the stored instant the caller truncated
- * to the microseconds `timestamptz` keeps, the rule every stored instant
- * here follows.
+ * constants below, [targetKind] names what was acted on, and exactly one of
+ * [targetId] and [targetUuid] names its row: the bigint identity a comment
+ * or a report carries, or the dashed UUID a sense carries (#165 — V15 pins
+ * that exactly one is set). [reason] is the moderator's stated reason or
+ * `null` when the decision carried none, and [createdAt] is the stored
+ * instant the caller truncated to the microseconds `timestamptz` keeps, the
+ * rule every stored instant here follows.
  */
 data class AuditEntry(
     val actorPrincipalId: UUID,
     val action: String,
     val targetKind: String,
-    val targetId: Long,
+    val targetId: Long? = null,
+    val targetUuid: UUID? = null,
     val reason: String?,
     val createdAt: Instant,
 ) {
@@ -51,8 +54,36 @@ data class AuditEntry(
         /** The rejection verdict, as the audit and the proposal status spell it. */
         const val ACTION_REJECT = "reject"
 
-        /** The one target kind #164's audit writer records: a change proposal. */
+        /** The dismissal verdict, as the audit and the report status spell it (#165). */
+        const val ACTION_DISMISS = "dismiss"
+
+        /** The edit verdict, as the audit spells a replaced comment body or sense gloss (#165). */
+        const val ACTION_EDIT = "edit"
+
+        /** The removal verdict, as the audit spells a tombstoned comment or sense (#165). */
+        const val ACTION_REMOVE = "remove"
+
+        /**
+         * The actioned-decision verdict, as the audit spells a report's own
+         * transition when the decision it lands with applied no new content
+         * change — a second report of one comment whose removal found the row
+         * already tombstoned (#165). The content keeps its single removal
+         * event; this entry records the moderator, the report, the reason and
+         * the instant of the decision that closed it.
+         */
+        const val ACTION_ACTIONED = "actioned"
+
+        /** The target kind #164's audit writer records: a change proposal. */
         const val TARGET_KIND_PROPOSAL = "proposal"
+
+        /** The target kind #165's report decisions record: a filed report. */
+        const val TARGET_KIND_REPORT = "report"
+
+        /** The target kind #165's content moderation records: a comment row. */
+        const val TARGET_KIND_COMMENT = "comment"
+
+        /** The target kind #165's content moderation records: a sense row. */
+        const val TARGET_KIND_SENSE = "sense"
     }
 }
 
