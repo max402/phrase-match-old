@@ -138,12 +138,17 @@ class JdbcCardLibrary(
     }
 
     private companion object {
-        // GH-156's reverse isolation: the shared table now also carries
-        // principal-owned rows (V4), and the v1 local PoC path belongs to
-        // the legacy, unowned history only — `principal_id IS NULL` is part
-        // of the row selection, applied before the cursor and the limit, so
-        // a session-less GET /api/v1/history never exposes a principal's
-        // phrases and `nextBefore` is derived from legacy rows alone.
+        // GH-156's reverse isolation, widened by #170 for the durable job path:
+        // the shared table carries principal-owned rows (V4) and job owners, and
+        // the v1 local PoC path serves the installation-local history — the
+        // legacy unowned rows plus the rows a durable lookup job recorded.
+        // #170's owner id is the SHA-256 prefix of the caller's device token
+        // stamped as a version 8 UUID, while session and account principals are
+        // random version 4 UUIDs, so the version nibble alone tells the two
+        // kinds of owner apart and a session principal's rows stay hidden here
+        // exactly as GH-156 required (PrincipalDataIntegrationTest). The
+        // predicate is part of the row selection, applied before the cursor and
+        // the limit, so `nextBefore` is derived from these rows alone.
         // The `card_id IS NOT NULL` filter skips cardless rows — a failed
         // job's own history row and V12's `ON DELETE SET NULL` leftovers —
         // which this reader cannot represent yet; #318 removes it when
@@ -151,7 +156,8 @@ class JdbcCardLibrary(
         const val SELECT_HISTORY_SQL = """
             SELECT id, card_id, phrase, source_language, looked_up_at
             FROM lookup_history
-            WHERE principal_id IS NULL AND card_id IS NOT NULL
+            WHERE (principal_id IS NULL OR substring(principal_id::text, 15, 1) = '8')
+              AND card_id IS NOT NULL
             ORDER BY id DESC
             LIMIT ?
         """
@@ -161,7 +167,8 @@ class JdbcCardLibrary(
         const val SELECT_HISTORY_BEFORE_SQL = """
             SELECT id, card_id, phrase, source_language, looked_up_at
             FROM lookup_history
-            WHERE principal_id IS NULL AND id < ? AND card_id IS NOT NULL
+            WHERE (principal_id IS NULL OR substring(principal_id::text, 15, 1) = '8')
+              AND id < ? AND card_id IS NOT NULL
             ORDER BY id DESC
             LIMIT ?
         """

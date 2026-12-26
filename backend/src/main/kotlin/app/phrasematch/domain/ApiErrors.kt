@@ -35,11 +35,32 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("invalid_request")
     INVALID_REQUEST("invalid_request", 400, false),
 
+    // #170: `POST /api/v1/lookup-jobs` without the `Idempotency-Key` header —
+    // §3's admission rule, refused before admission so nothing is created and
+    // the key stays unused. §8's table, outside §4's older v1 table because no
+    // v1 route had an idempotency rule to refuse.
+    @JsonProperty("missing_idempotency_key")
+    MISSING_IDEMPOTENCY_KEY("missing_idempotency_key", 400, false),
+
+    // #170: a `Last-Event-ID` that is not a decimal event number on the job
+    // event route (§5). Refused before the stream opens, so the answer is this
+    // envelope rather than a frame, and the client starts over with no cursor.
+    @JsonProperty("invalid_event_cursor")
+    INVALID_EVENT_CURSOR("invalid_event_cursor", 400, false),
+
     // GH-155: the v2 anonymous-session routes answer an absent, unknown, or
     // expired credential with this code — the envelope's 401, which the v1
     // §4 table never needed because v1 has no authenticated route.
     @JsonProperty("unauthorized")
     UNAUTHORIZED("unauthorized", 401, false),
+
+    // #170: the durable job routes' missing device token — §4's first ordered
+    // check, which submit performs alone because it has no job id yet. A
+    // session credential is not this code's subject: `unauthorized` above and
+    // `admin_required` below answer that question, and a device token is a
+    // different caller that proves nothing about a session.
+    @JsonProperty("job_unauthorized")
+    JOB_UNAUTHORIZED("job_unauthorized", 401, false),
 
     @JsonProperty("forbidden_origin")
     FORBIDDEN_ORIGIN("forbidden_origin", 403, false),
@@ -64,6 +85,14 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("terms_required")
     TERMS_REQUIRED("terms_required", 403, false),
 
+    // #170: the job ownership refusal — a device token that does not match the
+    // job the path names, which §4 makes indistinguishable from a mistyped id,
+    // any token against an unknown id, and a token against a purged tombstone.
+    // It is the only answer those cases get, so the job routes leak no existence
+    // and never use `not_found`.
+    @JsonProperty("job_forbidden")
+    JOB_FORBIDDEN("job_forbidden", 403, false),
+
     @JsonProperty("not_found")
     NOT_FOUND("not_found", 404, false),
 
@@ -75,6 +104,21 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     // table.
     @JsonProperty("account_deletion_pending")
     ACCOUNT_DELETION_PENDING("account_deletion_pending", 409, false),
+
+    // #170: the key-reuse conflict of §3 and §8 — a key this device token
+    // already spent on a different canonical request. Nothing is stored, the
+    // key stays bound to the job it was bound to, and the caller's fix is a
+    // new key, so it is not retryable on the same submission.
+    @JsonProperty("idempotency_conflict")
+    IDEMPOTENCY_CONFLICT("idempotency_conflict", 409, false),
+
+    // #170: §3's other submit 409 — the canonical lookup key already names a
+    // `queued` or `running` job, so admitting a second live job would pay the
+    // provider twice for one phrase. Retryable: the refusal bound nothing, and
+    // the stored card answers the resubmit once the active job is terminal. Its
+    // body gains `jobId` only when the active job belongs to the caller.
+    @JsonProperty("lookup_in_progress")
+    LOOKUP_IN_PROGRESS("lookup_in_progress", 409, true),
 
     // GH-161: the stale-proposal conflict — the base revision a change
     // proposal names is not the sense's current revision, so nothing is

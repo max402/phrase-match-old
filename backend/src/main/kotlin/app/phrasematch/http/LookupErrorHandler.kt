@@ -40,13 +40,21 @@ import org.springframework.transaction.TransactionException
  * with the same [apiErrorEnvelope] builder before any handler method runs, so the
  * envelope is identical on both paths while neither path depends on the other.
  *
+ * #170 adds [LookupJobController] to the controllers this advice serves, because
+ * the durable job routes refuse with the same codes in the same envelope and open
+ * the same kind of stream: its device-token and cursor refusals, its
+ * `idempotency_conflict`, and its `busy` — raised by [LookupJobEventStream] when
+ * every job event tail is occupied — all arrive before a body exists, and its
+ * storage failures arrive from the ledger. The two controllers keep their own
+ * policies: this advice names no status the routes' own code does not carry.
+ *
  * A failure this advice does not name reaches Spring MVC's own error handling.
  * That is deliberate: after a stream is open, MVC cannot put a JSON envelope into
  * a response whose body is already frames of a different media type, and §4 gives
  * the open stream exactly one way to say "this did not work" — the `lookup_error`
  * terminal event, which [LookupService] emits and this advice has no part in.
  */
-@RestControllerAdvice(assignableTypes = [LookupController::class])
+@RestControllerAdvice(assignableTypes = [LookupController::class, LookupJobController::class])
 class LookupErrorHandler {
 
     @ExceptionHandler(ApiException::class)

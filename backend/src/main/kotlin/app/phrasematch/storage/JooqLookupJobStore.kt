@@ -62,6 +62,10 @@ import org.springframework.stereotype.Repository
  *   reusable after a rolled-back admission — and the in-progress refusal admits no
  *   row either, so §3's rule that a refusal before admission leaves the key unused
  *   covers it too.
+ * - [findJob] is one read of one primary key through the same [readJob] every
+ *   owner and key read already uses — no lock and no ownership verdict, because
+ *   §4's ordered check belongs to the routes and an absent row is that check's
+ *   input rather than its answer.
  * - [claimNext] picks the oldest budgeted `queued` row `FOR UPDATE SKIP LOCKED`
  *   and updates that locked row in the same transaction, so two workers racing
  *   for one pending job cannot both claim it: one locks it, the other skips it
@@ -257,6 +261,15 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
         // caller cannot read.
         return SubmitJobResult.LookupInProgress(active.job.id.takeIf { active.job.owner == admission.owner })
     }
+
+    override fun findJob(jobId: UUID): LookupJob? =
+        translatingFailures("the lookup job was not read") {
+            // One read of one primary key, through the same row shape every
+            // owner and key read uses. No ownership decision is made here and no
+            // row is locked: §4's ordered check belongs to the routes, which is
+            // why an unknown id arrives as `null` rather than as a verdict.
+            readJob(dsl, jobs.ID.eq(jobId))?.job
+        }
 
     override fun claimNext(now: Instant): JobClaim? {
         // Microseconds before either use: the expiry is written and returned from

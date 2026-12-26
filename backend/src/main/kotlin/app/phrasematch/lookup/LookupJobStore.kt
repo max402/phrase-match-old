@@ -16,7 +16,7 @@ import java.util.UUID
  * length and claim budget, and §3's key length.
  *
  * The ledger owns claims and event sequencing; network activity belongs to the
- * worker (issue #153's Context), so this seam has five operations and no
+ * worker (issue #153's Context), so this seam has six operations and no
  * provider call anywhere in them:
  *
  * - [submit] is §3's admission: find-or-create under the owner's own
@@ -24,6 +24,10 @@ import java.util.UUID
  *   transaction, so an admitted job always has its `accepted` frame. An unused key
  *   whose canonical lookup key already has a live job is refused instead — §3's
  *   `lookup_in_progress` — and admits nothing, this key included.
+ * - [findJob] is one read of one job row by its id: the row the status route
+ *   reports and the row both job routes decide ownership from. It decides
+ *   nothing about the caller, which is why an unknown id and another owner's
+ *   job arrive alike.
  * - [claimNext] is §7's claim: `queued → running`, `attempt + 1`, and a fresh
  *   lease token and expiry, atomically, for one caller only.
  * - [readAdmittedWork] reads one claimed job's own admission record — the owner
@@ -155,6 +159,20 @@ interface LookupJobStore {
      * refused before admission, which is why it creates no job.
      */
     fun submit(owner: LookupOwnerId, key: String, request: LookupRequest): SubmitJobResult
+
+    /**
+     * The job row [jobId] names, as stored, or `null` when no row carries it —
+     * never admitted, or gone with §6's purge. #170's status route reads it for
+     * its answer and both job routes read it for §4's ownership check, which is
+     * why the row rather than a verdict comes back: an absent row and a row
+     * under another owner are one `403 job_forbidden` to a caller, and only the
+     * route can make that pairing (§4's ordered check).
+     *
+     * No ownership decision is made here and nothing is written: this is one
+     * read of one primary key. A caller that means to act as the job's owner
+     * compares the returned [LookupJob.owner] against its own caller.
+     */
+    fun findJob(jobId: UUID): LookupJob?
 
     /**
      * §7's claim of the oldest job that is `queued` and still within its claim

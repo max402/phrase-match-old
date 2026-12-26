@@ -906,6 +906,8 @@ class GenerationPipelineIntegrationTest {
             throw DataAccessResourceFailureException("storage refused the append")
         }
 
+        override fun findJob(jobId: UUID): LookupJob? = delegate.findJob(jobId)
+
         override fun readEvents(jobId: UUID, after: Long): List<LookupJobEvent> =
             delegate.readEvents(jobId, after)
     }
