@@ -514,6 +514,11 @@ final class RootView: NSView {
     ///   cancellation sets nothing, so it shows nothing here either.
     func renderAccount(_ state: AccountPanelState) {
         lastAccountPanelState = state
+        // The saved state is all the history page needs: un-hiding the
+        // account controls over the visible history page would paint them
+        // on top of it. `showLookupPage` repaints the saved state on the
+        // way back (GH-350).
+        guard historyView.isHidden else { return }
 
         accountSignedInLabel.isHidden = !state.signedIn
         accountSignInButton.isHidden = state.signedIn

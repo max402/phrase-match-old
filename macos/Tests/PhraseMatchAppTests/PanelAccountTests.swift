@@ -243,6 +243,62 @@ struct PanelAccountTests {
         #expect(signedInLabel?.isHidden ?? true, "a user cancellation shows signed in")
     }
 
+    /// AC1 (GH-350): a sign-in that finishes while the History page is
+    /// visible keeps the lookup page's account controls hidden over it —
+    /// none of `account.signIn`, `account.signedIn`, `account.notConfigured`
+    /// and `account.error` may un-hide over the history page — and the
+    /// return to lookup repaints the saved signed-in state.
+    @Test func lateSignInKeepsHistoryPageFreeOfAccountControls() async throws {
+        let store = InMemoryAccountStore()
+        let accountSession = MacAccountSession(client: FakeAccountIdentityClient(),
+                                               store: store,
+                                               backendKey: "test-backend")
+        // The ID token provider suspends until released, so the sign-in
+        // attempt is still in flight when the History page opens.
+        let gate = SuspendedIdTokenGate()
+        let controller = PanelController(viewModel: LookupViewModel(client: nil),
+                                         accountSession: accountSession,
+                                         googleClientId: "test-client-id",
+                                         idTokenProvider: { _ in await gate.token() })
+        controller.visibleFrameOverride = PanelOpenSubmitTests.fixedVisibleFrame
+        let panel = controller.ensurePanel()
+        let rootView = try #require(panel.contentView as? RootView)
+
+        // Start the sign-in, then open the History page mid-attempt.
+        let signIn = try #require(Self.find(rootView, "account.signIn") as? NSButton)
+        signIn.sendAction(signIn.action, to: signIn.target)
+        rootView.historyButton.performClick(nil)
+        #expect(!rootView.historyView.isHidden, "the history page did not open")
+
+        // Release the provider: the exchange lands while History shows.
+        gate.release()
+
+        try await Self.waitFor("the late sign-in to store the account session") {
+            (try? store.read(backendKey: "test-backend"))?.isAccount == true
+        }
+
+        // The bounded quiet window `userCancellationShowsNothing` uses:
+        // no later event may un-hide a control over the history page.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+
+        for tag in ["account.signIn",
+                    "account.signedIn",
+                    "account.notConfigured",
+                    "account.error"] {
+            let view = Self.find(rootView, tag)
+            #expect(view?.isHidden ?? true, "\(tag) is visible over the history page")
+        }
+
+        // The return path repaints the saved state: the signed-in label
+        // is visible on the lookup page.
+        rootView.showLookupPage()
+
+        let signedInLabel = try #require(
+            Self.find(rootView, "account.signedIn") as? NSTextField)
+        #expect(!signedInLabel.isHidden,
+                "returning from history does not show the signed-in label")
+    }
+
     // MARK: - Helpers
 
     /// Find the control carrying a panel tag, searching the whole view
@@ -308,6 +364,38 @@ private final class FakeAccountIdentityClient: MacIdentityClient, @unchecked Sen
         return IssuedSession(principalId: "account-principal",
                              credential: "account-credential",
                              expiresAt: expiresAt)
+    }
+}
+
+/// An ID token provider that suspends until the test releases it, so a
+/// sign-in attempt stays in flight across a page navigation (GH-350).
+/// The continuation is registered under the same lock as the release, so
+/// a release that races the suspension parks neither waiter nor token.
+private final class SuspendedIdTokenGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<String, Never>?
+    private var released = false
+
+    func token() async -> String {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if released {
+                lock.unlock()
+                continuation.resume(returning: "fake-id-token")
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func release() {
+        lock.lock()
+        released = true
+        let parked = continuation
+        continuation = nil
+        lock.unlock()
+        parked?.resume(returning: "fake-id-token")
     }
 }
 
