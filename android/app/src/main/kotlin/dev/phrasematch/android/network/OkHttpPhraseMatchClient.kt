@@ -14,6 +14,8 @@ import java.net.PortUnreachableException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration
@@ -27,6 +29,7 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.SerializationException
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.OkHttpClient
@@ -68,15 +71,25 @@ import okhttp3.ResponseBody
 // as [JsonCardTransport] classifies it, the deadline outranks whatever a
 // cancelled call reports, and a cancelled collector is cancellation, never a
 // failure.
+//
+// The durable-job exchange (GH-285, [LookupTransport.Jobs]) is the same
+// streaming exchange with two calls instead of one — the submit and the events
+// stream — under one deadline, one collector cancellation, one failure typing
+// and the idempotency-key rule the owner settled on #152; the request-stream
+// path above is untouched and stays the default until #170.
 
 /** The OkHttp-backed [PhraseMatchClient]: [configuration] decides the endpoint
- *  and the two operation budgets, and [httpClient] is the transport they are
+ *  and the two operation budgets, [httpClient] is the transport they are
  *  applied to — re-armed per operation by [forOperation], so the caller's
  *  dispatcher, connection pool, listeners and interceptors are kept while a
- *  default client's own redirects, retries and 10 s timeouts are not. */
+ *  default client's own redirects, retries and 10 s timeouts are not — and
+ *  [lookupTransport] decides how a lookup reaches the backend: the
+ *  request-tied [LookupTransport.RequestStream] by default, or the durable
+ *  [LookupTransport.Jobs] the app turns on with #170. */
 class OkHttpPhraseMatchClient(
     private val configuration: ClientConfiguration,
     httpClient: OkHttpClient = OkHttpClient(),
+    private val lookupTransport: LookupTransport = LookupTransport.RequestStream,
 ) : PhraseMatchClient {
 
     /** The JSON half, on the request budget. [JsonCardTransport] builds its own
@@ -87,6 +100,16 @@ class OkHttpPhraseMatchClient(
     /** The streaming half, on the lookup budget. */
     private val streamClient = httpClient.forOperation(configuration.lookupDeadline)
 
+    /** The durable job transport's in-memory idempotency keys, by the exact
+     *  submitted phrase string (GH-285, owner decision on #152 "Q1 A"): a
+     *  collection reuses the key an unfinished attempt for the same phrase
+     *  left behind and re-attaches to the job that key names, while a finished
+     *  attempt — a delivered terminal event or any non-2xx answer — discards
+     *  it, so the next collection draws a new one. In memory and thread-safe
+     *  only: reconnecting, persisting job ids and surviving process death are
+     *  #172's. */
+    private val idempotencyKeys = ConcurrentHashMap<String, String>()
+
     override suspend fun history(limit: Int, before: String?): HistoryPage =
         jsonTransport.history(limit, before)
 
@@ -96,7 +119,10 @@ class OkHttpPhraseMatchClient(
         jsonTransport.saveCard(id, content, revision)
 
     override fun lookup(phrase: String): Flow<LookupEvent> =
-        channelFlow { streamLookup(lookupRequest(phrase)) }
+        when (val transport = lookupTransport) {
+            LookupTransport.RequestStream -> channelFlow { streamLookup(lookupRequest(phrase)) }
+            is LookupTransport.Jobs -> channelFlow { streamJobLookup(phrase, transport) }
+        }
 
     // ---- request building ----------------------------------------------------
 
@@ -118,6 +144,145 @@ class OkHttpPhraseMatchClient(
             .post(OneShotJsonBody(WireJson.encodeLookup(LookupRequest(phrase))))
             .build()
     }
+
+    /** The durable job submit (GH-285): the same encoded request as
+     *  [lookupRequest] on the job route, carrying the installation's device
+     *  token as its Bearer credential and the collection's idempotency key.
+     *  The body is pre-encoded, so an invalid phrase threw before this call
+     *  existed, exactly as on the request-stream path. */
+    private fun jobSubmitRequest(body: OneShotJsonBody, token: String, key: String): Request {
+        val url = configuration.endpoint.baseUrl.newBuilder()
+            .addEncodedPathSegments(LOOKUP_JOBS_PATH)
+            .build()
+        return Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .header("Idempotency-Key", key)
+            .post(body)
+            .build()
+    }
+
+    /** The events call of one job (GH-285): the same Bearer credential as the
+     *  submit — ownership of the job is proved by the token that submitted it —
+     *  and the stream requested by name. */
+    private fun jobEventsRequest(jobId: String, token: String): Request {
+        val url = configuration.endpoint.baseUrl.newBuilder()
+            .addEncodedPathSegments("$LOOKUP_JOBS_PATH/$jobId/events")
+            .build()
+        return Request.Builder()
+            .url(url)
+            .header("Accept", EVENT_STREAM)
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+    }
+
+    // ---- the durable-job exchange -----------------------------------------------
+
+    /** One collection of one durable-job lookup (GH-285): the submit and the
+     *  events stream, one cancellable exchange under one [ClientConfiguration.
+     *  lookupDeadline], with the same failure typing, no-redirect and no-retry
+     *  policy the request-stream exchange runs on.
+     *
+     *  The idempotency key's lifecycle is the owner's (decision on #152 "Q1
+     *  A"): the collection draws a fresh random key unless an unfinished
+     *  attempt for the same phrase string left one behind — a timeout, a
+     *  cancelled collector, a disconnect or an interrupted stream keeps it, so
+     *  the retry re-attaches to the job the key still names — while a terminal
+     *  event or any non-2xx answer discards it, so a finished or refused
+     *  attempt is followed by a new key and no second generation. */
+    private suspend fun ProducerScope<LookupEvent>.streamJobLookup(
+        phrase: String,
+        jobs: LookupTransport.Jobs,
+    ) {
+        val started = TimeSource.Monotonic.markNow()
+        // The phrase travels exactly as submitted; an invalid phrase makes
+        // WireJson.encodeLookup throw here — before any call exists — exactly
+        // as the request-stream path refuses it in lookupRequest.
+        val body = OneShotJsonBody(WireJson.encodeLookup(LookupRequest(phrase)))
+        val key = idempotencyKeys.computeIfAbsent(phrase) { UUID.randomUUID().toString() }
+        // The call in flight — the submit, then the events call — so the
+        // teardown cancels whichever one this collection is waiting on.
+        val currentCall = AtomicReference<Call?>(null)
+        val reader = launch(Dispatchers.IO) {
+            // A cancelled collector throws out of here, so the key stays: the
+            // job may still be running.
+            val failure = typedOutcome(started) {
+                runJobExchange(jobs, body, key, started, currentCall)
+            }
+            // The key's lifecycle, one rule: a finished attempt — a terminal
+            // event delivered (failure == null) or a non-2xx answer — discards
+            // it; everything else this exchange can end as keeps it for the
+            // same phrase's next collection.
+            if (failure == null || failure is ClientFailure.Http) {
+                idempotencyKeys.remove(phrase, key)
+            }
+            close(failure)
+        }
+        awaitClose {
+            reader.cancel()
+            currentCall.get()?.cancel()
+        }
+    }
+
+    /** Submit, then stream: both calls of one job under the one deadline.
+     *
+     *  Each call is armed with the budget that *remains* of
+     *  [ClientConfiguration.lookupDeadline] — measured from this collection's
+     *  start — so a submit that consumed most of the budget cannot hand the
+     *  events call a fresh one, and the elapsed-time checks here and in
+     *  [sendEvents] close the gaps between and inside the calls. The submit
+     *  answers 201 or 200 with the status document, of which only the UUID
+     *  jobId is used; any other status is the typed refusal it is, and a
+     *  2xx whose document carries no UUID jobId violated the contract. */
+    private suspend fun ProducerScope<LookupEvent>.runJobExchange(
+        jobs: LookupTransport.Jobs,
+        body: OneShotJsonBody,
+        key: String,
+        started: TimeMark,
+        currentCall: AtomicReference<Call?>,
+    ) {
+        val token = jobs.deviceToken()
+
+        val submitRemaining = configuration.lookupDeadline - started.elapsedNow()
+        if (submitRemaining <= Duration.ZERO) throw ClientFailure.Timeout
+        val submitCall = streamClientFor(submitRemaining)
+            .newCall(jobSubmitRequest(body, token, key))
+        currentCall.set(submitCall)
+        val jobId = awaitHeaderBlock(submitCall).use { response ->
+            if (response.code != 200 && response.code != 201) {
+                // A refusal is the JSON error the contract says it is; for a
+                // 409 lookup_in_progress the envelope's optional jobId member
+                // decodes through WireJson and is dropped with it.
+                throw ClientFailure.Http(response.code, decodeError(response))
+            }
+            try {
+                WireJson.decodeJobSubmit(response.body.string())
+            } catch (failure: SerializationException) {
+                throw ClientFailure.InvalidResponse
+            }
+        }
+
+        val eventsRemaining = configuration.lookupDeadline - started.elapsedNow()
+        if (eventsRemaining <= Duration.ZERO) throw ClientFailure.Timeout
+        val eventsCall = streamClientFor(eventsRemaining)
+            .newCall(jobEventsRequest(jobId, token))
+        currentCall.set(eventsCall)
+        awaitHeaderBlock(eventsCall).use { response ->
+            requireEventStream(response)
+            sendEvents(response.body, started)
+        }
+    }
+
+    /** [streamClient] re-armed with one exchange's remaining budget, keeping
+     *  the no-redirect, no-cache and no-retry policy it was built with. */
+    private fun streamClientFor(remaining: Duration): OkHttpClient =
+        streamClient.newBuilder()
+            .callTimeout(remaining)
+            .connectTimeout(remaining)
+            .readTimeout(remaining)
+            .writeTimeout(remaining)
+            .build()
 
     // ---- the streaming exchange ------------------------------------------------
 
@@ -149,14 +314,23 @@ class OkHttpPhraseMatchClient(
 
     /** Reads one exchange through to its outcome and closes the channel with
      *  the typed failure it ended as, or cleanly when its terminal event was
-     *  delivered. Cancellation of the collecting coroutine is rethrown, never
-     *  typed as a failure. */
+     *  delivered. */
     private suspend fun ProducerScope<LookupEvent>.readExchange(call: Call, started: TimeMark) {
-        val failure = try {
+        val failure = typedOutcome(started) {
             awaitHeaderBlock(call).use { response ->
                 requireEventStream(response)
                 sendEvents(response.body, started)
             }
+        }
+        close(failure)
+    }
+
+    /** Runs [exchange] and answers the typed failure it ended as, or null when
+     *  it completed. Cancellation of the collecting coroutine is rethrown,
+     *  never typed as a failure. */
+    private suspend fun typedOutcome(started: TimeMark, exchange: suspend () -> Unit): ClientFailure? =
+        try {
+            exchange()
             null
         } catch (cancellation: CancellationException) {
             // A caller that went away outranks anything the transport reported,
@@ -175,8 +349,6 @@ class OkHttpPhraseMatchClient(
                 else -> typedStreamFailure(failure)
             }
         }
-        close(failure)
-    }
 
     /** The response header block of [call], awaited without occupying a thread:
      *  `enqueue` runs the connection on OkHttp's dispatcher, and cancelling this
@@ -309,12 +481,40 @@ class OkHttpPhraseMatchClient(
     private companion object {
         const val LOOKUPS_PATH = "api/v1/lookups"
 
+        /** The durable job route (GH-285): the submit lives here and the
+         *  events call at `<this>/{jobId}/events`. */
+        const val LOOKUP_JOBS_PATH = "api/v1/lookup-jobs"
+
         /** Both spellings this client uses for the contract's stream: the `Accept`
          *  it asks for and the media type a success must carry. */
         const val EVENT_STREAM = "text/event-stream"
 
         const val CHUNK_BYTES = 8192L
     }
+}
+
+/** How [lookup] reaches the backend (GH-285): one sealed choice the app does
+ *  not turn on until #170, so a default-constructed client keeps the
+ *  request-tied stream that main runs today.
+ *
+ *  - [RequestStream] is the exchange this client has always run: one
+ *    cancellable `POST /api/v1/lookups` per collection, framed by [SseParser].
+ *  - [Jobs] is the durable job exchange of the lookup job contract
+ *    (docs/plan/mvp-lookup-job-contract.md): `POST /api/v1/lookup-jobs` with
+ *    the installation's device token and an idempotency key, then
+ *    `GET /api/v1/lookup-jobs/{jobId}/events` with the same token, both under
+ *    one lookup deadline and one collector cancellation. */
+sealed interface LookupTransport {
+
+    /** The request-tied `POST /api/v1/lookups` exchange, the default. */
+    data object RequestStream : LookupTransport
+
+    /** The durable job exchange. [deviceToken] supplies the installation's
+     *  device token (contract §4), sent as `Authorization: Bearer` on the
+     *  submit and on the events call alike; it is called once per collection,
+     *  and its suspension is inside the collection's deadline and
+     *  cancellation. */
+    class Jobs(val deviceToken: suspend () -> String) : LookupTransport
 }
 
 /** [source] re-armed as one PhraseMatch operation's client.

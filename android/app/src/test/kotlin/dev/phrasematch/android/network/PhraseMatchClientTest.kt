@@ -8,6 +8,8 @@ import dev.phrasematch.android.contract.LookupEvent
 import dev.phrasematch.android.contract.LookupRequest
 import dev.phrasematch.android.contract.Provenance
 import dev.phrasematch.android.contract.WireJson
+import dev.phrasematch.android.lookup.FailureMapper
+import dev.phrasematch.android.lookup.MobileFailure
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -39,6 +41,7 @@ import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -106,12 +109,14 @@ class PhraseMatchClientTest {
     /** A client on the plain default transport — what production injects when it
      *  injects nothing: the two operation deadlines and the no-redirect,
      *  no-cache, no-retry policy have to come from the client itself, not from a
-     *  client the caller configured first. */
+     *  client the caller configured first. [lookupTransport] selects the
+     *  durable-job exchange of GH-285 and defaults to the request stream. */
     private fun client(
         endpoint: BackendEndpoint = this.endpoint,
         lookupDeadline: Duration = 120.seconds,
         requestDeadline: Duration = 15.seconds,
         eventListener: EventListener? = null,
+        lookupTransport: LookupTransport = LookupTransport.RequestStream,
     ): OkHttpPhraseMatchClient {
         val configuration = ClientConfiguration(endpoint, lookupDeadline, requestDeadline)
         val injected = if (eventListener == null) {
@@ -119,7 +124,7 @@ class PhraseMatchClientTest {
         } else {
             OkHttpClient.Builder().eventListenerFactory { eventListener }.build()
         }
-        return OkHttpPhraseMatchClient(configuration, injected)
+        return OkHttpPhraseMatchClient(configuration, injected, lookupTransport)
     }
 
     /** What one collection of a lookup Flow produced: the events it delivered in
@@ -403,6 +408,219 @@ class PhraseMatchClientTest {
                 callCancelled.countDown()
             }
         }
+
+    // ---- GH-285: the durable job transport --------------------------------------
+
+    /** The installation's device token the Jobs transport presents, and the
+     *  job id the mvp fixtures' status document and streams carry. */
+    private val deviceToken = "b1af4d0c9e5a4f7081d6c3b5a7e9f012"
+    private val jobId = "0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"
+
+    /** A client on the durable-job transport: the same construction as
+     *  [client], with the Jobs transport standing in for the request stream. */
+    private fun jobClient(
+        lookupDeadline: Duration = 120.seconds,
+        eventListener: EventListener? = null,
+    ): OkHttpPhraseMatchClient = client(
+        lookupDeadline = lookupDeadline,
+        eventListener = eventListener,
+        lookupTransport = LookupTransport.Jobs { deviceToken },
+    )
+
+    /** The 201 a new-key submit answers with: the mvp fixture's status
+     *  document, of which the client uses the jobId alone. */
+    private fun jobSubmitCreated(): MockResponse = MockResponse()
+        .setResponseCode(201)
+        .setHeader("Content-Type", "application/json")
+        .setBody(FixtureLoader.text("mvp/job-submit.json"))
+
+    @Test
+    fun lookupSubmitsAJobThenStreamsItsEvents() {
+        // AC1: one collection sends one POST and one events GET under a /pm
+        // prefix, both carrying the Bearer device token, and delivers the
+        // job-generated fixture's accepted, preview and complete — the
+        // progress frames in between are skipped, not delivered.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-generated.sse")))
+
+        val outcome = drain(jobClient())
+
+        assertNull("the stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(fixtureEvents("mvp/job-generated.sse"), outcome.events)
+        assertTrue(outcome.events[0] is LookupEvent.Accepted)
+        assertEquals(jobId, (outcome.events[0] as LookupEvent.Accepted).requestId)
+        assertTrue(outcome.events[1] is LookupEvent.Preview)
+        assertTrue(outcome.events[2] is LookupEvent.Complete)
+
+        assertEquals(2, server.requestCount)
+        val submit = takeRequest()
+        assertEquals("POST", submit.method)
+        assertEquals("/pm/api/v1/lookup-jobs", submit.url.encodedPath)
+        assertEquals("Bearer $deviceToken", submit.getHeader("Authorization"))
+        // The collection's idempotency key: a fresh random UUID per attempt.
+        val key = checkNotNull(submit.getHeader("Idempotency-Key")) {
+            "the submit carried no Idempotency-Key"
+        }
+        assertEquals(key, UUID.fromString(key).toString())
+        assertEquals(String(WireJson.encodeLookup(LookupRequest(phrase))), submit.bodyText)
+
+        val events = takeRequest()
+        assertEquals("GET", events.method)
+        assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", events.url.encodedPath)
+        assertEquals("Bearer $deviceToken", events.getHeader("Authorization"))
+        assertEquals("text/event-stream", events.getHeader("Accept"))
+    }
+
+    @Test
+    fun lookupInProgressIsATypedFailure() {
+        // AC2: a 409 lookup_in_progress submit — with the envelope's jobId
+        // member — is the typed failure it is, makes no events request, and
+        // maps to the same MobileFailure as the stream error with that code.
+        val message = "A lookup job for this phrase is already running."
+        repeat(2) {
+            server.enqueue(
+                errorResponse(
+                    409,
+                    """{"code":"lookup_in_progress","message":"$message","retryable":true,"jobId":"$jobId"}""",
+                ),
+            )
+        }
+        val subject = jobClient()
+
+        val outcome = drain(subject)
+
+        val expected = ClientFailure.Http(409, ApiError("lookup_in_progress", message, true))
+        assertEquals(expected, outcome.typedFailure)
+        assertEquals(emptyList<LookupEvent>(), outcome.events)
+        assertEquals("a refused submit makes no events request", 1, server.requestCount)
+        val refused = takeRequest()
+        assertEquals("POST", refused.method)
+
+        // A refused attempt is finished: the same phrase draws a new key.
+        drain(subject)
+        assertEquals(2, server.requestCount)
+        val retried = takeRequest()
+        assertEquals("POST", retried.method)
+        assertNotEquals(
+            "a refused submit must be followed by a new key",
+            refused.getHeader("Idempotency-Key"),
+            retried.getHeader("Idempotency-Key"),
+        )
+
+        val mapped = FailureMapper.from(expected)
+        assertEquals(
+            "the 409 conflict maps differently than the stream error with the same code",
+            FailureMapper.fromLookupError(ApiError("lookup_in_progress", message, true)),
+            mapped,
+        )
+        assertEquals(MobileFailure.Generation("lookup_in_progress", true), mapped)
+    }
+
+    @Test
+    fun cancellingTheCollectorCancelsTheEventsCall() {
+        // AC3: cancelling the collector during the events stream cancels the
+        // call underneath, and the cancellation is not a failure.
+        val callCancelled = CountDownLatch(1)
+        val firstEventArrived = CountDownLatch(1)
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(
+            trickling(streamFrames("mvp/job-generated.sse")[0] + keepAlive(8000), 64, 100.milliseconds),
+        )
+
+        val surfaced = ArrayList<Throwable>()
+        runBlocking {
+            val job = launch(Dispatchers.Default) {
+                runCatching {
+                    jobClient(eventListener = recordingCancellation(callCancelled))
+                        .lookup(phrase)
+                        .collect { firstEventArrived.countDown() }
+                }.onFailure { surfaced.add(it) }
+            }
+            assertEquals("POST", takeRequest().method)
+            val events = takeRequest()
+            assertEquals("GET", events.method)
+            assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", events.url.encodedPath)
+            assertTrue("no event ever arrived", firstEventArrived.await(10, TimeUnit.SECONDS))
+            job.cancelAndJoin()
+            assertTrue("the collecting job did not end cancelled", job.isCancelled)
+        }
+
+        assertTrue(
+            "cancelling the collector never reached Call.cancel",
+            callCancelled.await(5, TimeUnit.SECONDS),
+        )
+        // Cancellation is not a failure: no typed failure surfaced at all.
+        assertEquals(emptyList<ClientFailure>(), surfaced.filterIsInstance<ClientFailure>())
+    }
+
+    @Test
+    fun keyIsReusedOnlyAfterAnUnfinishedAttempt() {
+        // AC4 and the owner's decision on #152 "Q1 A": the same phrase after
+        // a timeout reuses the key and re-attaches to the same job, while a
+        // completed lookup is followed by a new key.
+        // 1. The first attempt times out mid-stream: the job may still be
+        //    running, so its key must survive.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(trickling(streamFrames("mvp/job-generated.sse")[0] + keepAlive(20000), 64, 100.milliseconds))
+        // 2. The retry of the same phrase completes with a terminal event.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-stored.sse")))
+        // 3. A third collection of the same phrase now starts a new attempt.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-stored.sse")))
+
+        val subject = jobClient(lookupDeadline = 2.seconds)
+
+        val first = drain(subject, budget = 15.seconds)
+        assertEquals(ClientFailure.Timeout, first.typedFailure)
+
+        val second = drain(subject, budget = 15.seconds)
+        assertNull("the retry ended as ${second.failure}", second.failure)
+        assertEquals(fixtureEvents("mvp/job-stored.sse"), second.events)
+
+        val third = drain(subject, budget = 15.seconds)
+        assertNull("the third lookup ended as ${third.failure}", third.failure)
+
+        val keys = ArrayList<String>()
+        repeat(3) {
+            val submit = takeRequest()
+            assertEquals("POST", submit.method)
+            keys.add(checkNotNull(submit.getHeader("Idempotency-Key")))
+            takeRequest()
+        }
+        assertEquals(
+            "the same phrase after a timeout must reuse the unfinished attempt's key",
+            keys[0],
+            keys[1],
+        )
+        assertNotEquals(
+            "a completed lookup must be followed by a new key",
+            keys[1],
+            keys[2],
+        )
+        assertEquals(6, server.requestCount)
+    }
+
+    @Test
+    fun defaultClientStillPostsToLookups() {
+        // AC7: the app's behaviour is unchanged — a client constructed with no
+        // transport still sends the request-tied POST to api/v1/lookups, with
+        // no device token and no idempotency key.
+        server.enqueue(eventStream(streamBody("wire/stored.sse")))
+
+        val outcome = drain(client())
+
+        assertNull("the stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(fixtureEvents("wire/stored.sse"), outcome.events)
+        assertEquals(1, server.requestCount)
+        val recorded = takeRequest()
+        assertEquals("POST", recorded.method)
+        assertEquals("/pm/api/v1/lookups", recorded.url.encodedPath)
+        assertEquals("text/event-stream", recorded.getHeader("Accept"))
+        assertNull(recorded.getHeader("Authorization"))
+        assertNull(recorded.getHeader("Idempotency-Key"))
+        assertEquals(String(WireJson.encodeLookup(LookupRequest(phrase))), recorded.bodyText)
+    }
 
     // ---- AC4: the whole-operation deadline ----------------------------------------
 

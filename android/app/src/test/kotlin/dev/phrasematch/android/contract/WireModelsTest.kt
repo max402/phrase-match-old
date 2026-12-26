@@ -576,6 +576,68 @@ class WireModelsTest {
     }
 
     @Test
+    fun decodesJobAcceptedAndProviderUncertain() {
+        // AC5: accepted decodes from jobId — the durable job stream's
+        // spelling, carried by the mvp job fixtures — into the same
+        // LookupEvent.Accepted as the request stream's requestId.
+        assertEquals(
+            LookupEvent.Accepted("0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"),
+            WireJson.decodeEvent("accepted", """{"jobId":"0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"}"""),
+        )
+        assertEquals(
+            LookupEvent.Accepted("a1e4c9b2-7f36-4d85-8a02-6c5f1e9b4d27"),
+            WireJson.decodeEvent("accepted", """{"requestId":"a1e4c9b2-7f36-4d85-8a02-6c5f1e9b4d27"}"""),
+        )
+        // Exactly one of the two, a UUID either way (wire-schemas.mjs
+        // accepted.oneOf), and the job fixtures' accepted frames decode.
+        assertRejected("accepted carrying both ids", """{"requestId":"a1e4c9b2-7f36-4d85-8a02-6c5f1e9b4d27","jobId":"0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"}""") {
+            WireJson.decodeEvent("accepted", it)
+        }
+        assertRejected("accepted with non-UUID jobId", """{"jobId":"nope"}""") {
+            WireJson.decodeEvent("accepted", it)
+        }
+        val jobAccepted = dataOf("mvp/job-generated.sse", "accepted")
+        assertEquals(
+            LookupEvent.Accepted("0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"),
+            WireJson.decodeEvent("accepted", jobAccepted),
+        )
+
+        // provider_uncertain is a lookup_error code (job contract §7 row 3).
+        val uncertain = WireJson.decodeEvent(
+            "lookup_error",
+            """{"code":"provider_uncertain","message":"The lookup provider's outcome is unknown. Resubmit the lookup with a new Idempotency-Key.","retryable":true}""",
+        )
+        assertEquals(
+            LookupEvent.LookupError(
+                ApiError(
+                    "provider_uncertain",
+                    "The lookup provider's outcome is unknown. Resubmit the lookup with a new Idempotency-Key.",
+                    true,
+                ),
+            ),
+            uncertain,
+        )
+
+        // decodeError accepts the envelope's optional jobId member for
+        // lookup_in_progress only — with and without it — and validates it.
+        val inProgressWithJobId = WireJson.decodeError(
+            """{"code":"lookup_in_progress","message":"A lookup job for this phrase is already running.","retryable":true,"jobId":"0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"}""",
+        )
+        assertEquals("lookup_in_progress", inProgressWithJobId.code)
+        assertTrue(inProgressWithJobId.retryable)
+        val inProgressWithoutJobId = WireJson.decodeError(
+            """{"code":"lookup_in_progress","message":"A lookup job for this phrase is already running.","retryable":true}""",
+        )
+        assertEquals(inProgressWithJobId, inProgressWithoutJobId)
+        assertRejected("jobId on another code", """{"code":"busy","message":"slow down","retryable":true,"jobId":"0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"}""") {
+            WireJson.decodeError(it)
+        }
+        assertRejected("non-UUID jobId on lookup_in_progress", """{"code":"lookup_in_progress","message":"running","retryable":true,"jobId":"nope"}""") {
+            WireJson.decodeError(it)
+        }
+    }
+
+    @Test
     fun lookupRequestDecodingRejectsMalformedRequests() {
         val base = Json.parseToJsonElement(FixtureLoader.text("wire/lookup-request.json"))
         assertRejected("lookup request: empty phrase", base.replacing(listOf("phrase"), JsonPrimitive("")).toString()) {

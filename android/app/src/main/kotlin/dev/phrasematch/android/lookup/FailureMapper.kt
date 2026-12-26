@@ -68,8 +68,18 @@ object FailureMapper {
      *  timeout is the deadline expiring, a server or gateway failure is nothing
      *  usable answering at the configured address (both retryable), and anything
      *  else that carried no recognizable envelope is an answer this contract
-     *  cannot read, which no amount of resending the same text promises to fix. */
+     *  cannot read, which no amount of resending the same text promises to fix.
+     *
+     *  The one exception is a `409` carrying `lookup_in_progress` (GH-285): the
+     *  durable job contract answers that conflict at submit with the same code
+     *  a lookup stream's terminal `lookup_error` has always carried, and the
+     *  screen must not tell the two apart — both are the server's verdict on
+     *  this phrase, so the envelope goes to [MobileFailure.Generation] exactly
+     *  as [fromLookupError] maps it. */
     private fun fromHttpStatus(status: Int, envelope: ApiError?): MobileFailure = when {
+        envelope != null && status == 409 && envelope.code == "lookup_in_progress" ->
+            MobileFailure.Generation(envelope.code, envelope.retryable)
+
         envelope != null -> MobileFailure.Http(envelope.code, envelope.retryable)
         status == 408 || status == 504 -> MobileFailure.Timeout
         status in 500..599 -> MobileFailure.Unreachable
