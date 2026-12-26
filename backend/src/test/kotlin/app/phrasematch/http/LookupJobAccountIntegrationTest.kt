@@ -243,6 +243,30 @@ class LookupJobAccountIntegrationTest {
         assertEquals(1, countJobs(), "AC2: and the retry is the only job")
     }
 
+    /**
+     * The other two refused credentials: one no session row matches, and an
+     * account's own session past its expiry. Both are the same
+     * `401 unauthorized` before admission.
+     */
+    @Test
+    fun unknownAndExpiredSessionCredentialsAreUnauthorized() {
+        val device = deviceToken("gh297-refused")
+        val expired = createAccountSession("gh297-expired")
+        jdbc.update(
+            "UPDATE anonymous_sessions SET created_at = CURRENT_TIMESTAMP - interval '2 days', " +
+                "expires_at = CURRENT_TIMESTAMP - interval '1 day' WHERE principal_id = ?",
+            expired.principalId,
+        )
+
+        for (credential in listOf(SessionService.newCredential(), expired.credential)) {
+            val refused = submit(device, newKey(), seedPhrase(), sessionCredential = credential)
+            assertEquals(401, refused.status, "an unknown or expired session credential is 401")
+            assertEquals("unauthorized", refused.body.path("code").asText(), "the session surface's own 401 code")
+        }
+        assertEquals(0, countJobs(), "neither refusal created a job")
+        assertEquals(0, countEvents(), "and no event")
+    }
+
     // ───────────────────────────────────────────────────── AC3: anonymous by absence
 
     /**

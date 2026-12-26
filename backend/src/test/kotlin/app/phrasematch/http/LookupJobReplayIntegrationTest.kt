@@ -609,7 +609,7 @@ class LookupJobReplayIntegrationTest {
                     racing,
                     tail,
                     application.getBean(app.phrasematch.identity.SessionService::class.java),
-                    application.getBean(app.phrasematch.identity.AccountDeletionStore::class.java),
+                    application.getBean(app.phrasematch.identity.AccountDeletion::class.java),
                 ),
             ).build()
             val result = mvc.perform(

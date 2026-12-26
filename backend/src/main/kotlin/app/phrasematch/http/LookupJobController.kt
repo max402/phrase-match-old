@@ -5,7 +5,7 @@ import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.LookupRequest
 import app.phrasematch.domain.PhraseNormalization
 import app.phrasematch.domain.RequestValidator
-import app.phrasematch.identity.AccountDeletionStore
+import app.phrasematch.identity.AccountDeletion
 import app.phrasematch.identity.LookupOwnerId
 import app.phrasematch.identity.SessionService
 import app.phrasematch.lookup.LookupJob
@@ -95,7 +95,7 @@ class LookupJobController(
     private val jobStore: LookupJobStore,
     private val eventStreams: LookupJobEventStream,
     private val sessions: SessionService,
-    private val accounts: AccountDeletionStore,
+    private val accounts: AccountDeletion,
 ) {
 
     /**
@@ -218,7 +218,7 @@ class LookupJobController(
      * A present header must name a **current account session**: the credential
      * resolves through [SessionService.resolve] like every session route reads
      * one, and the resolved principal must be an account — a principal
-     * `google_accounts` carries, the read-only check [AccountDeletionStore]
+     * `google_accounts` carries, the read-only check [AccountDeletion]
      * already answers for the account routes. An unknown credential, an expired
      * one, and one that resolves to an anonymous installation are one answer,
      * `401 unauthorized`, the session surface's own convention: the job submit
@@ -231,7 +231,7 @@ class LookupJobController(
         val credential = rawCredential?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val principal = sessions.resolve(credential)
             ?: throw ApiException(ApiErrorCode.UNAUTHORIZED, SESSION_CREDENTIAL_MESSAGE)
-        if (!accounts.isAccount(principal.principalId)) {
+        if (!accounts.isAccount(principal)) {
             // The credential resolved, but its principal is an anonymous
             // installation, not an account: the same refusal as an unknown or
             // expired one, before any body is read and before admission.
