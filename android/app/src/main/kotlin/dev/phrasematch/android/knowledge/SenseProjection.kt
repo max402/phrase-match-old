@@ -26,8 +26,9 @@ import kotlinx.serialization.json.JsonPrimitive
 //   through (assertionId) and the sense that edge points at
 //   (targetSenseId): following a counterpart is a new request for that
 //   sense id, resolved against that sense's own outgoing assertions;
-// - schemaVersion is this contract's version (1 for this shape) and travels
-//   on the wire so a client can tell shapes apart.
+// - schemaVersion is this contract's version (2 for the #353 shape, which
+//   added the requested sense's own revision and gloss) and travels on the
+//   wire so a client can tell shapes apart.
 //
 // Decoding is strict, on the WireJson convention: unknown properties are
 // rejected, every key is required, a string-quoted number is a type error,
@@ -50,16 +51,21 @@ data class Counterpart(
     val gloss: String,
 )
 
-/** The versioned projection document served by the #151 route. [counterparts]
- *  are in served rank order — array position is rank — and an empty array is
- *  a valid answer: the stored walk ran and found no approved counterpart in
- *  the requested language. */
+/** The versioned projection document served by the #151 route. [revision]
+ *  and [gloss] are the requested sense's stored facts (#353): the revision
+ *  a proposal's baseRevision is filed against, and the sense's published
+ *  one-sentence meaning. [counterparts] are in served rank order — array
+ *  position is rank — and an empty array is a valid answer: the stored walk
+ *  ran and found no approved counterpart in the requested language. */
 @Serializable
 data class SenseProjection(
     @Serializable(with = SenseProjectionJson.StrictIntSerializer::class)
     val schemaVersion: Int,
     val senseId: String,
     val targetLanguage: String,
+    @Serializable(with = SenseProjectionJson.StrictIntSerializer::class)
+    val revision: Int,
+    val gloss: String,
     val counterparts: List<Counterpart>,
 )
 
@@ -68,9 +74,10 @@ data class SenseProjection(
  *  enforces but kotlinx.serialization cannot express. */
 object SenseProjectionJson {
 
-    /** The version of the MVP counterpart-projection contract. Version 1 is
-     *  the only shape the schema admits. */
-    const val SCHEMA_VERSION: Int = 1
+    /** The version of the MVP counterpart-projection contract. Version 2 —
+     *  the #353 shape carrying the sense's revision and gloss — is the only
+     *  shape the schema admits. */
+    const val SCHEMA_VERSION: Int = 2
 
     // The ranking rule's maximum-variants ceiling: the served list never
     // exceeds it.
@@ -101,7 +108,8 @@ object SenseProjectionJson {
 
     /** The schema's structural rules, enforced after decoding: the version
      *  const, UUID spelling on all three ids, the fixed de/en target pair,
-     *  every counterpart in the projection's own language, the
+     *  the sense revision's minimum, the sense gloss's bound, every
+     *  counterpart in the projection's own language, the
      *  five-counterpart ceiling, and the display text and gloss bounds. A
      *  violated rule throws through [WireValidation.fail], the same
      *  SerializationException surface as a malformed document. */
@@ -113,6 +121,10 @@ object SenseProjectionJson {
         }
         WireValidation.requireUuid(projection.senseId, "senseId")
         requireTargetLanguage(projection.targetLanguage, "targetLanguage")
+        if (projection.revision < 1) {
+            WireValidation.fail("revision must be at least 1, was: ${projection.revision}")
+        }
+        WireValidation.requireNonBlank(projection.gloss, "gloss", WireValidation.NOTE_MAX_LENGTH)
         if (projection.counterparts.size > MAX_COUNTERPARTS) {
             WireValidation.fail(
                 "counterparts must have at most $MAX_COUNTERPARTS entries, was: ${projection.counterparts.size}"

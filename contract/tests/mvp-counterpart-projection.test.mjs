@@ -21,9 +21,10 @@
 // - the destination projection's edge is distinct from every source edge:
 //   navigation resolves the destination against its own outgoing
 //   assertions, never reusing the edge that led there;
-// - the shape rules: version const, uuid spelling, the fixed de/en target
-//   pair, the five-counterpart ceiling, and no unknown properties at any
-//   level.
+// - the shape rules: version const (2, the #353 revision-and-gloss shape),
+//   the required revision and gloss of the requested sense, uuid spelling,
+//   the fixed de/en target pair, the five-counterpart ceiling, and no
+//   unknown properties at any level.
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -69,9 +70,11 @@ const EDGE_DE_A_TO_NEXT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
 
 /** The projection the store serves for the source sense, requested in German. */
 const germanProjection = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   senseId: SOURCE_SENSE,
   targetLanguage: "de",
+  revision: 1,
+  gloss: "to lead someone along a physical chain or path",
   counterparts: [
     {
       assertionId: EDGE_SOURCE_TO_DE_A,
@@ -92,9 +95,11 @@ const germanProjection = {
 
 /** The projection served after navigating to the first German candidate's sense. */
 const destinationProjection = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   senseId: DE_A_SENSE,
   targetLanguage: "de",
+  revision: 1,
+  gloss: "jm entlang der Kette führen",
   counterparts: [
     {
       assertionId: EDGE_DE_A_TO_NEXT,
@@ -172,11 +177,17 @@ describe("MVP counterpart projection schema", () => {
     const cases = [
       ["an unknown top-level property", { ...germanProjection, extra: true }],
       ["a missing schemaVersion", omit(germanProjection, "schemaVersion")],
-      ["a future schemaVersion", { ...germanProjection, schemaVersion: 2 }],
-      ["a non-string schemaVersion", { ...germanProjection, schemaVersion: "1" }],
+      ["a prior schemaVersion", { ...germanProjection, schemaVersion: 1 }],
+      ["a future schemaVersion", { ...germanProjection, schemaVersion: 3 }],
+      ["a non-string schemaVersion", { ...germanProjection, schemaVersion: "2" }],
       ["a missing senseId", omit(germanProjection, "senseId")],
       ["a non-uuid senseId", { ...germanProjection, senseId: "not-a-uuid" }],
       ["a uuid without dashes", { ...germanProjection, senseId: "22222222222242228222222222222222" }],
+      ["a missing revision", omit(germanProjection, "revision")],
+      ["a revision below the minimum", { ...germanProjection, revision: 0 }],
+      ["a fractional revision", { ...germanProjection, revision: 1.5 }],
+      ["a missing gloss", omit(germanProjection, "gloss")],
+      ["an empty gloss", { ...germanProjection, gloss: "" }],
       ["a missing targetLanguage", omit(germanProjection, "targetLanguage")],
       ["an empty targetLanguage", { ...germanProjection, targetLanguage: "" }],
       ["an unapproved targetLanguage", { ...germanProjection, targetLanguage: "fr" }],

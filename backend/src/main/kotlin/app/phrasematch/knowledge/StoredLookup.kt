@@ -1,5 +1,6 @@
 package app.phrasematch.knowledge
 
+import app.phrasematch.domain.TargetLanguage
 import java.util.UUID
 import org.springframework.stereotype.Component
 import org.springframework.stereotype.Service
@@ -35,7 +36,7 @@ import org.springframework.stereotype.Service
 /** One navigation request: an exact stored sense and the target language to filter by. */
 data class StoredLookupRequest(
     val senseId: UUID,
-    val targetLanguage: String,
+    val targetLanguage: TargetLanguage,
 )
 
 /**
@@ -70,18 +71,23 @@ data class RankedCounterpart(
 
 /**
  * The versioned projection document. [schemaVersion] is the projection
- * contract's version — 1 for this shape — and travels on the wire so a
- * client can tell shapes apart instead of guessing from fields.
+ * contract's version — 2 for this shape — and travels on the wire so a
+ * client can tell shapes apart instead of guessing from fields. [revision]
+ * and [gloss] are the requested sense's stored facts: the revision a
+ * proposal's `baseRevision` is filed against (#353, for #264), and the
+ * sense's published one-sentence meaning.
  */
 data class CounterpartProjection(
     val schemaVersion: Int,
     val senseId: UUID,
-    val targetLanguage: String,
+    val targetLanguage: TargetLanguage,
+    val revision: Long,
+    val gloss: String,
     val counterparts: List<RankedCounterpart>,
 ) {
     companion object {
         /** The version of the MVP counterpart-projection contract. */
-        const val SCHEMA_VERSION: Int = 1
+        const val SCHEMA_VERSION: Int = 2
     }
 }
 
@@ -107,10 +113,10 @@ interface StoredLookupPort {
 
 /**
  * Suggests candidate counterparts for a request the stored probe could not
- * answer — the embedding seam of the navigation flow. Vector-based
+ * fully answer — the embedding seam of the navigation flow. Vector-based
  * candidate *retrieval* is out of #151's scope; this is the seam it will
- * arrive through, consulted only when the stored probe found no exact
- * usable hit.
+ * arrive through, consulted only when the stored probe found a sense but
+ * no counterpart for the requested target language (#353).
  */
 fun interface CounterpartEmbeddingProvider {
     fun suggest(request: StoredLookupRequest): List<CounterpartCandidate>
@@ -118,8 +124,8 @@ fun interface CounterpartEmbeddingProvider {
 
 /**
  * Materializes a projection from the candidates an embedder suggested — the
- * generation seam of the navigation flow, likewise consulted only on a
- * stored miss.
+ * generation seam of the navigation flow, likewise consulted only when the
+ * stored probe found the sense but no counterpart to serve.
  */
 fun interface CounterpartGenerationProvider {
     fun generate(request: StoredLookupRequest, suggestions: List<CounterpartCandidate>): StoredLookupResult
@@ -127,7 +133,8 @@ fun interface CounterpartGenerationProvider {
 
 /**
  * #151's default embedding seam: nothing is suggested until the
- * vector-retrieval work lands. A stored miss therefore stays a miss.
+ * vector-retrieval work lands. A stored sense with no counterpart therefore
+ * keeps its empty stored projection.
  */
 @Component
 class NoSuggestionCounterpartEmbedder : CounterpartEmbeddingProvider {
@@ -136,7 +143,7 @@ class NoSuggestionCounterpartEmbedder : CounterpartEmbeddingProvider {
 
 /**
  * #151's default generation seam: with no suggestions to materialize there
- * is nothing to generate, so a stored miss stays [StoredLookupResult.NotFound].
+ * is nothing to generate, so it answers [StoredLookupResult.NotFound].
  */
 @Component
 class NotFoundCounterpartGenerator : CounterpartGenerationProvider {
@@ -148,16 +155,22 @@ class NotFoundCounterpartGenerator : CounterpartGenerationProvider {
 
 /**
  * The navigation read the route serves: the stored probe first, the two
- * provider seams only after it.
+ * provider seams only for what the stored probe could not answer (#353
+ * corrected the order).
  *
- * The order is the ticket's whole point. An exact usable hit — a stored
- * sense whose accepted, target-filtered assertions are ready to project —
- * is served entirely from storage: [StoredLookupPort.find] answers and
- * neither [CounterpartGenerationProvider] nor [CounterpartEmbeddingProvider]
- * is called, not once. Only a miss consults the embedder for suggestions,
- * and only suggestions in hand reach the generator; with #151's default
- * seams a miss therefore answers [StoredLookupResult.NotFound] without
- * spending a provider call.
+ * - a sense id no row carries answers [StoredLookupResult.NotFound] with
+ *   neither provider consulted, not once — the id itself is missing, so
+ *   there is nothing to suggest against;
+ * - a stored sense whose accepted, target-filtered assertions project at
+ *   least one counterpart is served entirely from storage: neither
+ *   [CounterpartGenerationProvider] nor [CounterpartEmbeddingProvider] is
+ *   called;
+ * - a stored sense with **no** counterpart for the requested target language
+ *   consults [CounterpartEmbeddingProvider] once — the stored walk ran and
+ *   found nothing, which is exactly what an embedder can fill. No
+ *   suggestions returns the stored [StoredLookupResult.Found] untouched;
+ *   suggestions in hand reach [CounterpartGenerationProvider], whose result
+ *   is served as-is.
  */
 @Service
 class StoredLookupService(
@@ -168,12 +181,17 @@ class StoredLookupService(
 
     fun find(request: StoredLookupRequest): StoredLookupResult {
         val hit = stored.find(request)
-        if (hit is StoredLookupResult.Found) {
-            return hit
+        if (hit is StoredLookupResult.NotFound) {
+            // The id itself is unknown: neither provider is consulted.
+            return StoredLookupResult.NotFound
+        }
+        val found = hit as StoredLookupResult.Found
+        if (found.projection.counterparts.isNotEmpty()) {
+            return found
         }
         val suggestions = embedding.suggest(request)
         if (suggestions.isEmpty()) {
-            return StoredLookupResult.NotFound
+            return found
         }
         return generation.generate(request, suggestions)
     }
