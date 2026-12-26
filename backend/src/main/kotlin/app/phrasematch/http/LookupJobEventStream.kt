@@ -14,6 +14,8 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import org.slf4j.Logger
+import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.DisposableBean
 import org.springframework.http.MediaType
 import org.springframework.stereotype.Component
@@ -208,6 +210,11 @@ class LookupJobEventStream(private val jobStore: LookupJobStore) : DisposableBea
             }
             Thread.interrupted()
         } catch (@Suppress("TooGenericExceptionCaught") unexpected: RuntimeException) {
+            // A stopped subscriber's own cancellation can surface as a failed
+            // read or send, so only a failure of a watched stream is reported.
+            if (!subscription.isStopped) {
+                LOGGER.warn("job event stream for job {} ended by a failure", jobId, unexpected)
+            }
         } catch (@Suppress("SwallowedException") clientGone: IOException) {
         } catch (@Suppress("SwallowedException") canceled: InterruptedException) {
         } finally {
@@ -297,6 +304,8 @@ class LookupJobEventStream(private val jobStore: LookupJobStore) : DisposableBea
          * comes out §5's UTF-8 event stream however the container arrives at it.
          */
         val SSE_MEDIA_TYPE: MediaType = MediaType("text", "event-stream", StandardCharsets.UTF_8)
+
+        private val LOGGER: Logger = LoggerFactory.getLogger(LookupJobEventStream::class.java)
 
         /** The tail threads, named for what they are tails of and daemons so a stray one cannot hold the process. */
         fun namedTailThreads(): ThreadFactory {
