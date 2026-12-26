@@ -33,10 +33,11 @@ import org.springframework.stereotype.Service
  *   [UnknownSenseException] — the route's 404 — and a [baseRevision][ProposalDraft.baseRevision]
  *   that is not the sense's current revision is [StaleBaseRevisionException] —
  *   the route's 409 — with nothing stored.
- * - The same proposer, sense, label and note while the earlier proposal is
- *   still `pending` is not a second proposal: the store answers the stored
- *   row and the route answers 200 with it. Anything else is a new proposal
- *   and answers 201.
+ * - The same proposer, sense, base revision, label and note while the
+ *   earlier proposal is still `pending` is not a second proposal: the store
+ *   answers the stored row and the route answers 200 with it. Anything else
+ *   — the same text against a newer sense revision included — is a new
+ *   proposal and answers 201.
  *
  * Every stored instant is taken from the injected [Clock] and truncated to
  * the microseconds `timestamptz` keeps, the same rule [CommunityService] and
@@ -95,7 +96,7 @@ sealed interface SubmitProposalResult {
     /** A new pending row was stored. */
     data class Created(val proposal: Proposal) : SubmitProposalResult
 
-    /** The same proposer, sense, label and note is already pending: the stored row. */
+    /** The same proposer, sense, base revision, label and note is already pending: the stored row. */
     data class Duplicate(val proposal: Proposal) : SubmitProposalResult
 
     /** The sense has moved on: its current revision, not the draft's base. */
@@ -115,7 +116,7 @@ interface ProposalStore {
      * sense id — nothing is written; [SubmitProposalResult.StaleBase] when
      * the sense's current revision differs from the draft's base;
      * [SubmitProposalResult.Duplicate] with the stored pending row the same
-     * proposer, sense, label and note already holds; otherwise
+     * proposer, sense, base revision, label and note already holds; otherwise
      * [SubmitProposalResult.Created] with the filed row.
      */
     fun submit(draft: ProposalDraft): SubmitProposalResult?
@@ -229,7 +230,9 @@ class ProposalService(
     }
 
     private fun requireTerms(actor: SessionPrincipal) {
-        if (!community.hasAcceptedTerms(actor.principalId)) throw TermsRequiredException()
+        if (!community.hasAcceptedTerms(actor.principalId, CommunityService.DEVELOPMENT_TERMS_ID)) {
+            throw TermsRequiredException()
+        }
     }
 
     /** The stored instant: the clock's, truncated to the microseconds timestamptz keeps. */

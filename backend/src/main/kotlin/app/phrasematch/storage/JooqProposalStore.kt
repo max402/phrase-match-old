@@ -78,9 +78,12 @@ class JooqProposalStore(dataSource: DataSource) : ProposalStore {
                     return@transactionResult SubmitProposalResult.StaleBase(currentRevision)
                 }
 
-                // The duplicate rule: the same proposer, sense, label and
-                // note while the earlier row is still pending. A null note
-                // matches only a null note — `= NULL` would match nothing.
+                // The duplicate rule: the same proposer, sense, base revision,
+                // label and note while the earlier row is still pending. A
+                // null note matches only a null note — `= NULL` would match
+                // nothing. The base revision is part of the rule: an approval
+                // advances the sense's revision, so the same text against a
+                // new revision is a new proposal, not the stale pending row.
                 val noteCondition = if (draft.note == null) {
                     proposals.NOTE.isNull
                 } else {
@@ -91,6 +94,7 @@ class JooqProposalStore(dataSource: DataSource) : ProposalStore {
                     .where(
                         proposals.PROPOSER_PRINCIPAL_ID.eq(draft.proposerPrincipalId)
                             .and(proposals.SENSE_ID.eq(draft.senseId))
+                            .and(proposals.BASE_REVISION.eq(draft.baseRevision))
                             .and(proposals.LABEL.eq(draft.label))
                             .and(proposals.STATUS.eq(Proposal.STATUS_PENDING))
                             .and(noteCondition),

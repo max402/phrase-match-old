@@ -68,8 +68,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   answers 200; an anonymous session's like, comment, and terms acceptance
  *   answer 401 and store nothing;
  * - AC5 (`contributionNeedsAcceptedTerms`): before acceptance a comment
- *   answers 403 terms_required with no row; after accepting dev-1 the same
- *   comment answers 201;
+ *   answers 403 terms_required with no row, and an account that accepted
+ *   only another terms id is refused the same way; after accepting dev-1 the
+ *   same comment answers 201;
  * - AC6 (`commentLengthIsBounded`): a 2000 code point comment answers 201; a
  *   blank one and a 2001 code point one answer 400 and store nothing;
  * - AC7 (`threadPagesByTwenty`): with 21 comments the first page has the 20
@@ -77,8 +78,10 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *
  * Plus the route's other pinned verdicts: an unknown variant and an unknown
  * sense are 404 not_found, a malformed `before` is 400 invalid_request, a
- * repeat terms acceptance is 204 again, and a jOOQ storage failure is the
- * retryable 503 storage_failure envelope.
+ * repeat terms acceptance is 204 again, a jOOQ storage failure is the
+ * retryable 503 storage_failure envelope, and a storage failure while
+ * resolving the session answers the same envelope
+ * (`sessionResolutionStorageFailureAnswers503`).
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -369,6 +372,25 @@ class CommunityIntegrationTest {
         assertEquals(0, countRows("sense_comments"), "the refused comment stored no row")
         assertEquals(0, countRows("variant_likes"), "the refused like stored no row")
 
+        // An account that accepted only another terms id is still refused: the
+        // gate names the development terms, not any acceptance.
+        jdbc.update(
+            "INSERT INTO terms_acceptances (principal_id, terms_id, accepted_at) VALUES (?, 'old-terms', now())",
+            account.principalId,
+        )
+        val staleTermsRefused = mockMvc.perform(
+            post("/api/v1/senses/$threadedSense/comments")
+                .header("Authorization", "Bearer ${account.credential}")
+                .contentType("application/json")
+                .content("""{"body":"hello"}"""),
+        ).andExpect(status().isForbidden).andReturn().response
+        assertEnvelopeCode(staleTermsRefused, "terms_required")
+        assertEquals(0, countRows("sense_comments"), "the comment against old-terms stored no row")
+        jdbc.update(
+            "DELETE FROM terms_acceptances WHERE principal_id = ? AND terms_id = 'old-terms'",
+            account.principalId,
+        )
+
         // Any terms id other than the development one is the 400 refusal.
         val wrongTerms = mockMvc.perform(
             post("/api/v1/terms/acceptance")
@@ -515,6 +537,34 @@ class CommunityIntegrationTest {
             get("/api/v1/senses/$threadedSense/comments").param("before", "abc"),
         ).andExpect(status().isBadRequest).andReturn().response
         assertEnvelopeCode(refused, "invalid_request")
+    }
+
+    /**
+     * GH-351: a storage failure while resolving the session — the credential
+     * check runs before every route's try blocks — is the retryable 503
+     * envelope: `anonymous_sessions` is renamed away so the resolve fails,
+     * then restored so later tests still see the clean tables.
+     */
+    @Test
+    fun sessionResolutionStorageFailureAnswers503() {
+        val account = signInAccount("synthetic:writer-session-storage")
+        acceptTerms(account.credential)
+
+        jdbc.execute("ALTER TABLE anonymous_sessions RENAME TO anonymous_sessions_away")
+        try {
+            val response = mockMvc.perform(
+                put("/api/v1/variants/$variantAB/like").header("Authorization", "Bearer ${account.credential}"),
+            ).andExpect(status().isServiceUnavailable).andReturn().response
+            val envelope = mapper.readTree(response.contentAsByteArray)
+            assertEquals("storage_failure", envelope.path("code").asText())
+            assertEquals(true, envelope.path("retryable").asBoolean())
+            assertEquals(
+                "the storage layer failed; the request can be retried",
+                envelope.path("message").asText(),
+            )
+        } finally {
+            jdbc.execute("ALTER TABLE anonymous_sessions_away RENAME TO anonymous_sessions")
+        }
     }
 
     /**

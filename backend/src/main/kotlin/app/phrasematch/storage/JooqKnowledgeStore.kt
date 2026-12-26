@@ -22,12 +22,10 @@ import app.phrasematch.storage.jooq.tables.DirectedAssertions
 import app.phrasematch.storage.jooq.tables.Evidence
 import app.phrasematch.storage.jooq.tables.Expressions
 import app.phrasematch.storage.jooq.tables.MeaningKnots
-import app.phrasematch.storage.jooq.tables.ModerationAudit
 import app.phrasematch.storage.jooq.tables.Senses
 import java.sql.SQLException
 import java.time.ZoneOffset
 import javax.sql.DataSource
-import org.jooq.DSLContext
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
 import org.jooq.exception.DataAccessException as JooqDataAccessException
@@ -83,8 +81,6 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
     private val assertions = DirectedAssertions.DIRECTED_ASSERTIONS
 
     private val assertionEvidence = AssertionEvidence.ASSERTION_EVIDENCE
-
-    private val audits = ModerationAudit.MODERATION_AUDIT
 
     /**
      * Imports one approved seed in a single transaction: meaning knots,
@@ -275,7 +271,7 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
                             .set(senses.REVISION, revision + 1)
                             .where(senses.ID.eq(command.senseId))
                             .execute()
-                        insertAudit(
+                        insertAuditEntry(
                             tx,
                             AuditEntry(
                                 actorPrincipalId = command.actorPrincipalId,
@@ -299,7 +295,7 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
                                 .set(senses.REMOVED_AT, command.actedAt.atOffset(ZoneOffset.UTC))
                                 .where(senses.ID.eq(command.senseId))
                                 .execute()
-                            insertAudit(
+                            insertAuditEntry(
                                 tx,
                                 AuditEntry(
                                     actorPrincipalId = command.actorPrincipalId,
@@ -316,23 +312,6 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
                 }
             }
         }
-
-    /**
-     * One audit row on [context], the V14 shape's writer this class shares
-     * with `JooqAuditStore` and `JooqCommunityStore`: exactly one of the
-     * bigint and uuid target names is set, and V15's shape CHECK pins it.
-     */
-    private fun insertAudit(context: DSLContext, entry: AuditEntry) {
-        context.insertInto(audits)
-            .set(audits.ACTOR_PRINCIPAL_ID, entry.actorPrincipalId)
-            .set(audits.ACTION, entry.action)
-            .set(audits.TARGET_KIND, entry.targetKind)
-            .set(audits.TARGET_ID, entry.targetId)
-            .set(audits.TARGET_UUID, entry.targetUuid)
-            .set(audits.REASON, entry.reason)
-            .set(audits.CREATED_AT, entry.createdAt.atOffset(ZoneOffset.UTC))
-            .execute()
-    }
 
     /**
      * jOOQ reports a failed statement as its own `DataAccessException`,

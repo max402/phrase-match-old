@@ -4,7 +4,7 @@ import java.time.Instant
 import java.util.UUID
 
 /**
- * #164: the audit-write seam — the first audit writer of the moderation
+ * #164: the audit entry — the retained audit field set of the moderation
  * surface (part of #3).
  *
  * The owner's "all defaults" answer on #164 fixes the retained audit field
@@ -16,16 +16,16 @@ import java.util.UUID
  *
  * The entry is a stored fact, not a verdict: the moderation service decides
  * the action and supplies the actor the administrator boundary accepted, and
- * the store writes what it is given. [append] is a standalone write. The
- * moderation decision writes the same audit row on the transaction that
- * checks the proposal state and the published base revision and applies an
- * approved change, so a failed audit write rolls the publication and the
- * proposal status back with it, and a committed decision always has its
- * audit row.
+ * the store writes what it is given. Every `moderation_audit` insert goes
+ * through `insertAuditEntry` in the storage package (#351), called with the
+ * transaction DSL of the action being audited, so a failed audit write
+ * rolls the audited change back with it and a committed decision always has
+ * its audit row.
  */
 
 /**
- * One recorded moderation action: the [AuditStore.append] value.
+ * One recorded moderation action: the value
+ * [app.phrasematch.storage.insertAuditEntry] writes.
  *
  * [actorPrincipalId] is the accepted administrator's principal — what an
  * administrative action is audited against, the `AdminPrincipal` the
@@ -85,20 +85,4 @@ data class AuditEntry(
         /** The target kind #165's content moderation records: a sense row. */
         const val TARGET_KIND_SENSE = "sense"
     }
-}
-
-/**
- * The persistence seam that records audit entries, implemented by
- * `JooqAuditStore`. It stores entries and answers nothing — the audit is
- * write-only here: the queue and the decision verdicts read the proposal
- * store, not the audit trail.
- */
-interface AuditStore {
-    /**
-     * Records [entry] as its own unit of work. The moderation decision
-     * writes the same row on its transaction DSL; a failed insert there
-     * fails that transaction, which is the rollback the ticket's
-     * audit-failure case proves.
-     */
-    fun append(entry: AuditEntry): Unit
 }

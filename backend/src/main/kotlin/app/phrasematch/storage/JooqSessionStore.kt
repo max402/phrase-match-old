@@ -74,16 +74,18 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
     }
 
     override fun findByVerifier(credentialVerifier: String): StoredSession? =
-        dsl.select(sessions.PRINCIPAL_ID, sessions.EXPIRES_AT)
-            .from(sessions)
-            .where(sessions.CREDENTIAL_VERIFIER.eq(credentialVerifier))
-            .fetchOne()
-            ?.let { row ->
-                StoredSession(
-                    principalId = row[sessions.PRINCIPAL_ID],
-                    expiresAt = row.get(sessions.EXPIRES_AT, Instant::class.java),
-                )
-            }
+        translatingFailures("the session lookup failed") {
+            dsl.select(sessions.PRINCIPAL_ID, sessions.EXPIRES_AT)
+                .from(sessions)
+                .where(sessions.CREDENTIAL_VERIFIER.eq(credentialVerifier))
+                .fetchOne()
+                ?.let { row ->
+                    StoredSession(
+                        principalId = row[sessions.PRINCIPAL_ID],
+                        expiresAt = row.get(sessions.EXPIRES_AT, Instant::class.java),
+                    )
+                }
+        }
 
     /**
      * Records one issued sign-in nonce: the digest of the client's value, the
