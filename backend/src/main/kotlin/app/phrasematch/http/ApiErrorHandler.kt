@@ -15,8 +15,8 @@ import org.springframework.transaction.TransactionException
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException
 
 /**
- * Signals one §4 error-envelope failure from inside the card and history
- * controllers. The code carries its own status and retry behavior
+ * Signals one §4 error-envelope failure from inside the card controller.
+ * The code carries its own status and retry behavior
  * ([ApiErrorCode]), so no call site can accidentally promise a retry the
  * contract forbids; [ApiErrorHandler] turns the exception into the envelope.
  */
@@ -55,10 +55,12 @@ private const val ELLIPSIS = "..."
 
 /**
  * The narrowly scoped response handler for T-009's controllers: it maps
- * failures raised by [CardController] and [HistoryController] — and the
- * conversion and media-type failures their signatures can trigger — onto the
- * §4 envelope, and nothing else. Other controllers (the lookup SSE controller
- * of T-008, liveness) keep their own error handling; this advice is scoped by
+ * failures raised by [CardController] — and the conversion and media-type
+ * failures its signature can trigger — onto the §4 envelope, and nothing
+ * else. GH-289's account-only history read lives in
+ * [PrincipalDataController], which answers its failures from its own
+ * handlers. Other controllers (the lookup SSE controller of T-008,
+ * liveness) keep their own error handling; this advice is scoped by
  * [assignableTypes] so it cannot reach them.
  *
  * What may reach the user here:
@@ -75,7 +77,7 @@ private const val ELLIPSIS = "..."
  *   [DataAccessException] hierarchy but are the same storage verdict for the
  *   client.
  */
-@RestControllerAdvice(assignableTypes = [CardController::class, HistoryController::class])
+@RestControllerAdvice(assignableTypes = [CardController::class])
 class ApiErrorHandler {
 
     @ExceptionHandler(ApiException::class)

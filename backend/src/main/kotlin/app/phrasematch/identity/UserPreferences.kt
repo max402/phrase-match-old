@@ -1,18 +1,15 @@
 package app.phrasematch.identity
 
-import app.phrasematch.domain.HistoryPage
-import app.phrasematch.domain.SourceLanguage
 import app.phrasematch.domain.TargetLanguage
-import java.time.Instant
 import java.util.UUID
 
 /**
  * GH-156: the identity-side types of the principal-scoped MVP data path —
- * the owner identifier history rows are scoped to, the server-owned
- * preferences value, and the persistence seam [JooqPrincipalDataStore]
- * implements. They live in this one file because the ticket names it as the
- * identity home of the principal-data types, and the seam, its owner
- * identifier, and its preferences value are one contract.
+ * the owner identifier history rows are scoped to, and the server-owned
+ * preferences value. They live in this one file because the ticket names it
+ * as the identity home of the principal-data types. The persistence seam
+ * [JooqPrincipalDataStore] implements moved to `PrincipalDataStore.kt` in
+ * GH-289, which names that file after the seam.
  */
 
 /**
@@ -62,59 +59,4 @@ data class UserPreferences(
          */
         val DEFAULT = UserPreferences(listOf(TargetLanguage.DE, TargetLanguage.EN), "en")
     }
-}
-
-/**
- * The persistence seam of the principal-scoped MVP data path, implemented by
- * `JooqPrincipalDataStore`. Every method is bound to one principal: history
- * reads and the history write interface for durable jobs take a
- * [LookupOwnerId], and the preference reads and writes take the resolved
- * [SessionPrincipal] — the owner is never a caller-supplied parameter a
- * client could point at another principal's rows.
- *
- * [pageHistory] applies owner filtering before cursor filtering and limit:
- * a cursor copied from another principal's history selects that owner's id
- * range but still returns only this owner's rows, and the page's
- * `nextBefore` is derived from this owner's rows alone, so walking one
- * principal's history never visits or reports another's.
- */
-interface PrincipalDataStore {
-
-    /**
-     * One page of the owner's history: at most [limit] items, id descending,
-     * exclusive of [before] when given, each item exactly as recorded.
-     * [HistoryPage.nextBefore] is the last returned item's id as a decimal
-     * string when more of *this owner's* rows exist beyond the page, and
-     * `null` at the end — the v1 decimal cursor representation, preserved
-     * for existing clients.
-     */
-    fun pageHistory(owner: LookupOwnerId, limit: Int, before: Long?): HistoryPage
-
-    /**
-     * Records one completed lookup into the owner's history. This is the
-     * history write interface the durable lookup jobs write through: the
-     * row carries the owner from the first insert, so a job's history is
-     * scoped without a later backfill.
-     */
-    fun recordLookup(
-        owner: LookupOwnerId,
-        cardId: UUID,
-        phrase: String,
-        sourceLanguage: SourceLanguage,
-        lookedUpAt: Instant,
-    )
-
-    /**
-     * The principal's stored preferences, or [UserPreferences.DEFAULT] when
-     * the principal has never saved any — reading never creates a row.
-     */
-    fun getPreferences(principal: SessionPrincipal): UserPreferences
-
-    /**
-     * Stores [preferences] as the principal's own, replacing any earlier
-     * value, and answers with the stored result re-read from storage. Only
-     * the authenticated principal's row is touched: another principal's
-     * stored preferences (or absence of one) are unaffected.
-     */
-    fun updatePreferences(principal: SessionPrincipal, preferences: UserPreferences): UserPreferences
 }

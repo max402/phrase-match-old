@@ -587,7 +587,7 @@ class AccountRecoveryIntegrationTest {
     )
 
     private fun getHistory(port: Int, credential: String): HttpResult = send(
-        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v2/history"))
+        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/history"))
             .header("Authorization", "Bearer $credential")
             .GET()
             .build(),

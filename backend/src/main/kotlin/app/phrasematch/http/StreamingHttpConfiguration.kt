@@ -146,12 +146,11 @@ class StreamingHttpConfiguration : WebMvcConfigurer {
         /**
          * The v2 route tree, registered for the same guard alongside v1:
          * GH-155 keeps the loopback Host/Origin check and the §4 body cap as
-         * a network boundary of their own, so every `/api/v2` route — the
-         * unauthenticated `GET /api/v2/history` included, which GH-288 keeps
-         * in place for now — passes the same guard before its controller
-         * runs. Session authentication is an
-         * additional check on top of this boundary, never a replacement for
-         * it.
+         * a network boundary of their own, so every `/api/v2` route passes
+         * the same guard before its controller runs. (The history route left
+         * this tree in GH-289; the tree stays registered for the routes that
+         * remain in it.) Session authentication is an additional check on top
+         * of this boundary, never a replacement for it.
          */
         const val API_V2_URL_PATTERN: String = "/api/v2/*"
 

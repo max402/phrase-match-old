@@ -8,6 +8,7 @@ import app.phrasematch.identity.LookupOwnerId
 import app.phrasematch.identity.PrincipalDataStore
 import app.phrasematch.identity.SessionPrincipal
 import app.phrasematch.identity.UserPreferences
+import app.phrasematch.storage.jooq.tables.GoogleAccounts
 import app.phrasematch.storage.jooq.tables.LookupHistory
 import app.phrasematch.storage.jooq.tables.PrincipalPreferences
 import java.time.Instant
@@ -45,6 +46,8 @@ class JooqPrincipalDataStore(dataSource: DataSource) : PrincipalDataStore {
     private val history = LookupHistory.LOOKUP_HISTORY
 
     private val preferences = PrincipalPreferences.PRINCIPAL_PREFERENCES
+
+    private val accounts = GoogleAccounts.GOOGLE_ACCOUNTS
 
     override fun pageHistory(owner: LookupOwnerId, limit: Int, before: Long?): HistoryPage {
         require(limit in CardLibrary.MIN_HISTORY_LIMIT..CardLibrary.MAX_HISTORY_LIMIT) {
@@ -129,6 +132,15 @@ class JooqPrincipalDataStore(dataSource: DataSource) : PrincipalDataStore {
         // it saved is what the database holds for that principal.
         return getPreferences(principal)
     }
+
+    /**
+     * GH-289: whether `google_accounts` carries [owner] — the same read-only
+     * `fetchExists` on the same table [app.phrasematch.identity.AccountDeletionStore]
+     * answers for the account routes, so the history read route's account
+     * check and the account routes' own check cannot drift apart.
+     */
+    override fun isAccount(owner: LookupOwnerId): Boolean =
+        dsl.fetchExists(dsl.selectOne().from(accounts).where(accounts.PRINCIPAL_ID.eq(owner.value)))
 
     private fun targetLanguagesOf(stored: List<String>): List<TargetLanguage> =
         stored.map { wireValue ->

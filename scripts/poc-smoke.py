@@ -127,11 +127,8 @@ NON_BREAKING_SPACE = chr(0xA0)
 
 # The exact spelling phase one submits for the first seed: the curated phrase folded to
 # lower case and padded with spaces that read as one non-breaking space. §3 keys the
-# curated card from it while §5 stores the text as typed, so it is the one phrase in the
-# run that phase two never submits itself — which is why phase two can use its history
-# row as proof of the rows written before the restart. A module constant for exactly
-# that reason: both phases have to name the same bytes without either reading them out
-# of the other's state.
+# curated card from it while §5 stores the text as typed. A module constant so the check
+# and the unit tests that pin §3's folding rule name the same bytes from one definition.
 SEED_TIGHTEN_SUBMISSION = "  " + PHRASE_SEED_TIGHTEN.lower().replace(" ", NON_BREAKING_SPACE) + "  "
 
 
@@ -550,12 +547,6 @@ class BackendClient:
     def get_card(self, card_id: str) -> Response:
         return self.request_json("GET", f"/api/v1/cards/{card_id}")
 
-    def get_history(self, *, limit: int = 20, before: Optional[str] = None) -> Response:
-        path = f"/api/v1/history?limit={limit}"
-        if before is not None:
-            path += f"&before={before}"
-        return self.request_json("GET", path)
-
     def lookup(self, phrase: str, *, stop_after: Optional[str] = None) -> StreamReading:
         """POST one lookup and read its frames as they arrive.
 
@@ -849,7 +840,6 @@ class Smoke:
         self.generated_card_id: Optional[str] = None
         self.edited_revision: Optional[int] = None
         self.seed_tighten_card_id: Optional[str] = None
-        self.normalized_seed_submission: Optional[str] = None
 
     def expected_edited_content(self) -> dict[str, Any]:
         """The generated card with the one correction phase one saves.
@@ -878,8 +868,7 @@ class Smoke:
             ("interrupted-stream-recovery", self.check_interrupted_stream_recovery),
             ("generated-card-snapshot", self.check_generated_card_snapshot),
             ("repeat-hit-is-stored", self.check_repeat_hit_is_stored),
-            ("history-page", self.check_history_page),
-            ("history-cursor", self.check_history_cursor),
+            ("history-unauthenticated-401", self.check_history_unauthenticated),
             ("edit-saves-revision-2", self.check_edit_saves_revision_2),
             ("stale-edit-rejected-412", self.check_stale_edit_rejected),
         )
@@ -893,7 +882,6 @@ class Smoke:
             ("corrected-card-after-restart", self.check_corrected_card_after_restart),
             ("corrected-card-served-from-storage", self.check_corrected_card_served_from_storage),
             ("seeds-still-served-after-restart", self.check_seeds_still_served_after_restart),
-            ("history-persisted-across-restart", self.check_history_persisted_across_restart),
             ("unsupported-phrase-still-unsupported", self.check_unsupported_phrase_still_unsupported),
         )
 
@@ -950,8 +938,9 @@ class Smoke:
         """§3's canonical key end to end: the lowercased form serves the same card.
 
         §3 normalizes by case folding and whitespace collapsing while keeping the
-        display form, so this is the lookup path's own proof of the rule, and the
-        submitted spelling stays in history exactly as typed (checked there).
+        display form, so this is the lookup path's own proof of the rule: the
+        padded lowercase spelling keys the same curated card the curated spelling
+        does.
         """
         require(self.seed_tighten_card_id is not None, "the curated-spelling seed lookup did not record a card id")
         submitted = SEED_TIGHTEN_SUBMISSION
@@ -968,7 +957,6 @@ class Smoke:
             f"the padded lowercase form served {card['id']!r}, expected the same card as the curated spelling ({self.seed_tighten_card_id})",
         )
         require(card["content"] == load_fixture(SEED_TIGHTEN_FIXTURE), "the padded lowercase form served different content")
-        self.normalized_seed_submission = submitted
 
     def check_seed_hit_dirty_laundry(self) -> None:
         """The second curated seed, served from storage."""
@@ -1002,8 +990,8 @@ class Smoke:
         committed but never delivered a terminal frame for. The interruption below spends the
         phrase's next cold lookup, and from then on every read of it is a stored hit: a cold
         result that was saved while its `complete` frame went unsent therefore leaves the
-        recovery, the repeat, the snapshot and the history all carrying a complete card and a
-        passing run. Reading it here, uninterrupted, is what closes that hole.
+        recovery, the repeat and the snapshot all carrying a complete card and a passing
+        run. Reading it here, uninterrupted, is what closes that hole.
         """
         reading = self.client.lookup(PHRASE_FAKE_GENERATED)
         require(
@@ -1184,105 +1172,23 @@ class Smoke:
 
     # -- history --
 
-    def _history_items(self, page: Response, context: str) -> tuple[list[dict[str, Any]], Optional[str]]:
-        require(page.status == 200, f"{context}: GET /api/v1/history answered {page.status}")
-        document = page.document
-        require(isinstance(document, dict) and set(document) == {"items", "nextBefore"}, f"{context}: history fields are {sorted(document) if isinstance(document, dict) else document!r}")
-        items = document["items"]
-        require(isinstance(items, list), f"{context}: history items is {type(items).__name__}, not a list")
-        for index, item in enumerate(items):
-            require(
-                isinstance(item, dict) and set(item) == {"id", "cardId", "phrase", "sourceLanguage", "lookedUpAt"},
-                f"{context}: item {index} fields are {sorted(item) if isinstance(item, dict) else item!r}",
-            )
-            require(isinstance(item["id"], str) and DECIMAL_PATTERN.match(item["id"]) is not None, f"{context}: item {index} id {item['id']!r} is not a decimal string")
-            parse_card_id(item["cardId"])
-            # §3 and §4 keep the query text exactly as submitted — including the
-            # padding a writer typed — so the only contract requirement on this
-            # field is that it is not blank once that whitespace is set aside.
-            require(item["phrase"].strip() != "", f"{context}: item {index} phrase is {item['phrase']!r}")
-            require(item["sourceLanguage"] == "ru", f"{context}: item {index} sourceLanguage is {item['sourceLanguage']!r}")
-            parse_utc_timestamp(item["lookedUpAt"], f"{context}: item {index} lookedUpAt")
-        ids = [int(item["id"]) for item in items]
-        require(ids == sorted(ids, reverse=True), f"{context}: history ids are not sorted descending: {ids}")
-        next_before = document["nextBefore"]
-        require(next_before is None or (isinstance(next_before, str) and DECIMAL_PATTERN.match(next_before) is not None), f"{context}: nextBefore is {next_before!r}")
-        return items, next_before
+    def check_history_unauthenticated(self) -> None:
+        """GH-289: the single history read route answers account sessions only.
 
-    def check_history_page(self) -> None:
-        """Every lookup that produced a result left exactly the history §5 promises."""
-        page = self.client.get_history(limit=20)
-        items, next_before = self._history_items(page, "the first history page")
-        require(next_before is None, f"the first page reports nextBefore {next_before!r} while it held only {len(items)} of the run's lookups")
-        require(
-            len(items) >= 5,
-            f"the history page holds {len(items)} entries; this run wrote at least five lookups"
-        )
-
-        phrases = [item["phrase"] for item in items]
-        for phrase in (PHRASE_SEED_TIGHTEN, PHRASE_SEED_DIRTY_LAUNDRY, PHRASE_FAKE_GENERATED):
-            require(phrase in phrases, f"no history entry records {phrase!r}; the page records {phrases}")
-        require(PHRASE_UNSUPPORTED not in phrases, f"the unsupported input left a history entry: {phrases}")
-
-        # Stored repeats count: the fake phrase was looked up at least twice and the
-        # seed at least once, and §5 records an entry for every successful submission.
-        require(phrases.count(PHRASE_FAKE_GENERATED) >= 2, f"the stored repeat wrote no history entry: {phrases}")
-        require(phrases.count(PHRASE_SEED_TIGHTEN) >= 1, f"the seed lookup wrote no history entry: {phrases}")
-
-        # §3 keeps the submitted text: the padded, lowercased form is stored exactly
-        # as it was typed, even though it keyed the curated seed's card.
-        require(
-            self.normalized_seed_submission in phrases,
-            f"no history entry keeps the submitted spelling {self.normalized_seed_submission!r}: {phrases}",
-        )
-
-        # Every entry points at a card that really is stored under that id.
-        for item in items:
-            card_response = self.client.get_card(item["cardId"])
-            require(card_response.status == 200, f"history entry {item['id']} points at card {item['cardId']}, which GET answers {card_response.status}")
-            card = require_valid_card(card_response.document, f"history entry {item['id']}'s card")
-            require(
-                card["id"] == item["cardId"],
-                f"history entry {item['id']} points at {item['cardId']} and that card reports {card['id']!r}",
-            )
-
-    def check_history_cursor(self) -> None:
-        """§4's exclusive `before` cursor covers every row exactly once, then ends.
-
-        Pages of three walk the run's entries: each page's ids must fall below
-        the `before` that produced it, `nextBefore` must be the last id it showed, and
-        the ids collected across the walk must be the same set the first page showed —
-        no row skipped, no row replayed.
+        The smoke client cannot sign in with Google, so the account-side reads
+        belong to the integration suite; what the stack proves here is the
+        refusal that replaced the unscoped page: an unauthenticated
+        `GET /api/v1/history` answers 401 with the session surface's
+        `unauthorized` envelope, and no history row travels with it.
         """
-        first_page = self.client.get_history(limit=100)
-        first_items, _ = self._history_items(first_page, "the whole history")
-        expected = [int(item["id"]) for item in first_items]
-
-        collected: list[int] = []
-        before: Optional[str] = None
-        reached_end = False
-        for _ in range(10):
-            page = self.client.get_history(limit=3, before=before)
-            items, next_before = self._history_items(page, f"the history page after {before!r}")
-            require(len(items) <= 3, f"a limit=3 page carried {len(items)} items")
-            for item in items:
-                ident = int(item["id"])
-                if before is not None:
-                    require(ident < int(before), f"the page after {before} carried {ident}, which is not below the cursor")
-                collected.append(ident)
-            if next_before is None:
-                reached_end = True
-                break
-            require(next_before == items[-1]["id"], f"nextBefore {next_before!r} is not the last id of its page, {items[-1]['id']!r}")
-            before = next_before
-        require(reached_end, "the history cursor did not reach the end within ten pages")
-
-        require(len(set(collected)) == len(collected), f"the cursor replayed a row: {collected}")
-        require(collected == sorted(collected, reverse=True), f"the cursor did not walk ids strictly descending: {collected}")
+        response = self.client.request_json("GET", "/api/v1/history")
+        require(response.status == 401, f"unauthenticated GET /api/v1/history answered {response.status}, expected 401: {clip(response.text)}")
+        envelope = require_error_envelope(response.document, "the unauthenticated history read")
         require(
-            sorted(collected) == sorted(expected),
-            f"the cursor covered {sorted(collected)} while history holds {sorted(expected)}",
+            envelope["code"] == "unauthorized",
+            f"the unauthenticated history read reported {envelope['code']!r}, expected 'unauthorized': {envelope!r}",
         )
+        require(envelope["retryable"] is False, f"unauthorized is resolved by signing in, not retrying: {envelope!r}")
 
     # -- corrections --
 
@@ -1386,46 +1292,6 @@ class Smoke:
     def check_seeds_still_served_after_restart(self) -> None:
         self._check_seed_hit(PHRASE_SEED_TIGHTEN, SEED_TIGHTEN_FIXTURE, "seed tighten-the-screws after the restart")
         self._check_seed_hit(PHRASE_SEED_DIRTY_LAUNDRY, SEED_DIRTY_LAUNDRY_FIXTURE, "seed dirty-laundry after the restart")
-
-    def check_history_persisted_across_restart(self) -> None:
-        """The rows written before the restart are the rows readable after it.
-
-        The three curated phrases cannot carry that claim by themselves. The phase-two
-        lookups that run ahead of this check — the corrected card fetched by phrase, and
-        both seeds served again — submit all three of those phrases themselves, so a
-        history table that had lost every pre-restart row would still answer with every
-        one of them here. What phase two never writes is the padded lowercased spelling
-        of `SEED_TIGHTEN_SUBMISSION`: only phase one submits it, and §5 stores it exactly
-        as typed. Its row is therefore the one row on this page that can only have
-        survived the restart, and the check requires it by that exact spelling, derived
-        from the same constant phase one submitted.
-        """
-        page = self.client.get_history(limit=100)
-        items, next_before = self._history_items(page, "the history page after the restart")
-        require(next_before is None, f"the page after the restart reports nextBefore {next_before!r} with {len(items)} entries")
-        phrases = [item["phrase"] for item in items]
-        for phrase in (PHRASE_SEED_TIGHTEN, PHRASE_SEED_DIRTY_LAUNDRY, PHRASE_FAKE_GENERATED):
-            require(phrase in phrases, f"after the restart no history entry records {phrase!r}; the page records {phrases}")
-        require(PHRASE_UNSUPPORTED not in phrases, f"after the restart the unsupported input has a history entry: {phrases}")
-        require(
-            SEED_TIGHTEN_SUBMISSION in phrases,
-            f"after the restart no history entry keeps phase one's submitted spelling {SEED_TIGHTEN_SUBMISSION!r}; "
-            f"the page records {phrases}, and phase two submits none of those bytes itself",
-        )
-
-        fake_entries = [item for item in items if item["phrase"] == PHRASE_FAKE_GENERATED]
-        require(fake_entries, f"no history entry records {PHRASE_FAKE_GENERATED!r}")
-        for item in fake_entries:
-            require(
-                item["cardId"] == self.generated_card_id,
-                f"the entry {item['id']} points at {item['cardId']}, but the run's corrected card is {self.generated_card_id}",
-            )
-            card_response = self.client.get_card(item["cardId"])
-            require(card_response.status == 200, f"the entry {item['id']} points at a card GET answers {card_response.status}")
-            card = require_valid_card(card_response.document, f"the card behind history entry {item['id']}")
-            require(card["revision"] == self.edited_revision, f"the card behind history entry {item['id']} is at revision {card['revision']}")
-            require(card["content"] == self.edited_content, f"the card behind history entry {item['id']} is not the corrected snapshot")
-
 
 # --------------------------------------------------------------------------------------
 # Running one mode
