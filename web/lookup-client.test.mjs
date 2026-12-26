@@ -2347,6 +2347,44 @@ describe("durable job transport (#282)", () => {
     assert.equal(result.servedFrom, "generated");
   });
 
+  it("releases the submit body's reader before it reads the job's events", async () => {
+    // Review T2: the events reader replaces the submit reader in the shared
+    // cleanup slot. The handoff releases the submit reader first, so a
+    // successful lookup leaves no submit body locked until it is collected —
+    // observable here at the moment the events GET is issued.
+    const submitCtl = controlledStream();
+    const eventsCtl = controlledStream();
+    let submitLockedAtEventsFetch = null;
+    const { fetchImpl } = fetchStub((url, init) => {
+      if (init.method === "POST") {
+        submitCtl.push(utf8(JSON.stringify(JOB_SUBMIT)));
+        submitCtl.close();
+        return Promise.resolve(
+          new Response(submitCtl.stream, {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          })
+        );
+      }
+      submitLockedAtEventsFetch = submitCtl.locked;
+      return Promise.resolve(sseResponse(eventsCtl.stream));
+    });
+
+    const done = lookup(PHRASE, jobsOptions({ fetchImpl }));
+    eventsCtl.push(readBytes("mvp/job-generated.sse"));
+    eventsCtl.close();
+    const result = await done;
+
+    assert.equal(result.servedFrom, "generated");
+    assert.equal(
+      submitLockedAtEventsFetch,
+      false,
+      "the submit body is released before the events GET is issued"
+    );
+    assert.equal(submitCtl.locked, false, "the submit body stays released");
+    assert.equal(eventsCtl.locked, false, "the events body is released on completion");
+  });
+
   it("rejects a lookup_in_progress submit without reading events", async () => {
     // AC2: the 409 refusal is the typed HTTP error carrying the envelope,
     // and no events request is ever made for a job that was not created.
@@ -2470,6 +2508,32 @@ describe("durable job transport (#282)", () => {
       const keys = postCalls(calls).map(keyOf);
       assert.equal(keys.length, 2, "the failed submit's retry stops at its 409");
       assert.equal(keys[1], keys[0], "a retry after a transport failure reuses the key");
+    }
+
+    // A submit whose status body never finished arriving (review T1): the
+    // 201 headers landed and the job may already be admitted, so the failed
+    // body read is a transport failure — not a protocol error over partial
+    // JSON — and the retry re-attaches with the same key.
+    {
+      const { calls, firstError, retryError } = await firstAttemptThenConflict({
+        submit: () => {
+          const ctl = controlledStream();
+          setTimeout(() => ctl.push(utf8(`{"jobId":"${JOB_ID}`)), 5);
+          setTimeout(() => ctl.error(new TypeError("connection reset")), 10);
+          return Promise.resolve(
+            new Response(ctl.stream, {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            })
+          );
+        },
+        events: () => Promise.resolve(sseBytesResponse(new Uint8Array())),
+      });
+      assertTyped(firstError, "transport");
+      assertHttp409(retryError);
+      const keys = postCalls(calls).map(keyOf);
+      assert.equal(keys.length, 2);
+      assert.equal(keys[1], keys[0], "a retry after a failed status-body read reuses the key");
     }
 
     // An EOF before a terminal event: the job may still be running, and the

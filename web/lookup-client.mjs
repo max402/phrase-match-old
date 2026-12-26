@@ -480,6 +480,23 @@ export function lookup(phrase, options = {}) {
 
   const parser = new SseParser((frame) => handleFrame(frame));
 
+  // Release the reader held in the shared cleanup slot: cancel() closes the
+  // stream but leaves stream.locked true, so the lock is released too and
+  // every exit frees the reader completely (review round 1). The jobs
+  // transport's submit → events handoff releases the same way (review T2),
+  // before the events reader takes the slot.
+  function releaseRegisteredReader() {
+    const pendingReader = reader;
+    reader = null;
+    if (!pendingReader) return;
+    pendingReader.cancel().catch(() => {});
+    try {
+      pendingReader.releaseLock();
+    } catch {
+      // The lock was already released; nothing left to free.
+    }
+  }
+
   // Single exit path: stop the clock, detach the signal, abort the fetch,
   // release the body reader on every exit, and settle exactly once.
   function finish(error, value) {
@@ -490,18 +507,7 @@ export function lookup(phrase, options = {}) {
     releasePendingKey(error);
     clearTimeout(deadlineTimer);
     signal?.removeEventListener("abort", onExternalAbort);
-    const pendingReader = reader;
-    reader = null;
-    if (pendingReader) {
-      // cancel() closes the stream but leaves stream.locked true; release the
-      // lock too so every exit frees the reader completely (review round 1).
-      pendingReader.cancel().catch(() => {});
-      try {
-        pendingReader.releaseLock();
-      } catch {
-        // The lock was already released; nothing left to free.
-      }
-    }
+    releaseRegisteredReader();
     controller.abort();
     if (error) settle.reject(error);
     else settle.resolve(value);
@@ -673,9 +679,16 @@ export function lookup(phrase, options = {}) {
    * that trickles in past the deadline is a lookup that timed out (review
    * round 7), and one that fails after it is the timeout it represents
    * (review round 8).
+   *
+   * Returns `{text, failed}`: a body read that rejects within budget reports
+   * `failed: true` alongside whatever text arrived, so the caller decides
+   * what the failure means — an HTTP error body keeps its status-alone
+   * fallback, while a 200/201 submit body that never finished arriving is a
+   * transport failure, not a malformed document (review T1).
    */
   async function readBodyText(response) {
     let text = "";
+    let failed = false;
     const body = response.body;
     if (body != null && typeof body.getReader === "function") {
       reader = body.getReader();
@@ -688,9 +701,12 @@ export function lookup(phrase, options = {}) {
         } catch {
           // The caller's typed fallback (an HTTP error or a protocol error)
           // still answers within budget; the finished check below keeps it
-          // from settling over a timeout that landed first.
+          // from settling over a timeout that landed first. A read that
+          // fails within budget is reported to the caller as `failed`
+          // instead of being silently reduced to partial text.
           if (finished) break;
           if (deadlineExpired()) finish(new TimeoutLookupError());
+          else failed = true;
           break;
         }
         if (deadlineExpired()) {
@@ -702,7 +718,7 @@ export function lookup(phrase, options = {}) {
       }
       if (!finished) text += bodyDecoder.decode();
     }
-    return text;
+    return { text, failed };
   }
 
   /**
@@ -713,7 +729,9 @@ export function lookup(phrase, options = {}) {
    * transport's submit and events GET alike.
    */
   async function rejectWithHttpError(response) {
-    const text = await readBodyText(response);
+    // A failed read here leaves the status-alone fallback below: the HTTP
+    // error is the answer either way, envelope or not.
+    const { text } = await readBodyText(response);
     if (finished) return;
     let envelope;
     try {
@@ -862,8 +880,21 @@ export function lookup(phrase, options = {}) {
       return;
     }
 
-    const submitText = await readBodyText(submitResponse);
+    const { text: submitText, failed: submitReadFailed } = await readBodyText(submitResponse);
     if (finished) return;
+    if (submitReadFailed) {
+      // The 201/200 headers landed but the status body never finished
+      // arriving (review T1): the job may already be admitted and running,
+      // so this is a transport failure, not a malformed document. The
+      // attempt is unfinished and its key stays for the retry that
+      // re-attaches to the same job.
+      finish(
+        new TransportLookupError(
+          "The job submission's status document could not be read."
+        )
+      );
+      return;
+    }
     let statusDocument;
     try {
       statusDocument = JSON.parse(submitText);
@@ -883,6 +914,12 @@ export function lookup(phrase, options = {}) {
       return;
     }
     const jobId = statusDocument.jobId;
+
+    // The submit body was read to completion, but its reader still holds
+    // the shared cleanup slot and its lock (review T2): release it here so
+    // every successful handoff leaves the submit body fully released,
+    // rather than locked until the events reader overwrites the slot.
+    releaseRegisteredReader();
 
     // Replay: one GET of the job's events with the same device token. No
     // Last-Event-ID and no reconnect are in this ticket's scope; a stream

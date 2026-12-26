@@ -411,9 +411,14 @@ export async function startProxy({
     // frame reaches the browser as soon as it lands here.
     upstreamRes.pipe(res);
     upstreamRes.on("error", () => {
-      // The upstream socket died (including the abort above): close the
-      // browser side too unless it already ended.
-      if (!res.writableEnded) res.end();
+      // The upstream socket died mid-response (including the abort above):
+      // destroy the browser side unless it already ended, so a response
+      // whose upstream body failed is a transport failure for the browser
+      // rather than an apparently clean end. Ending it here used to hide a
+      // backend-to-proxy reset behind a well-formed short body, and the
+      // jobs client then read a truncated status document as a protocol
+      // error and lost its retry key (review T1).
+      if (!res.writableEnded) res.destroy();
     });
     res.on("close", () => {
       if (!res.writableEnded) upstreamRes.destroy();

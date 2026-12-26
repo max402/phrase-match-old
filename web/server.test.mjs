@@ -47,7 +47,13 @@ import {
   startProxy,
 } from "./server.mjs";
 import { createSession, startFromDocument } from "./app.mjs";
-import { AbortLookupError, HttpLookupError, StreamLookupError, lookup } from "./lookup-client.mjs";
+import {
+  AbortLookupError,
+  HttpLookupError,
+  StreamLookupError,
+  TransportLookupError,
+  lookup,
+} from "./lookup-client.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -237,8 +243,19 @@ function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
       // status document and the events GET streams the stored-hit job
       // fixture, so a forwarded job request is visible here with its
       // headers, its path and its body, and the real lookup client can
-      // consume the job stream end to end through the proxy.
+      // consume the job stream end to end through the proxy. A submit
+      // whose phrase starts with "reset" answers 201 and starts a partial
+      // status body, then the socket dies before the body finishes — the
+      // way a backend-to-proxy connection reset looks (review T1). The
+      // response carries no content-length, so it is chunked and the
+      // proxy's job of telling a clean end from a failed one is observable.
       if (req.method === "POST" && pathname === "/api/v1/lookup-jobs") {
+        if (typeof phrase === "string" && phrase.startsWith("reset")) {
+          res.writeHead(201, { "content-type": "application/json; charset=utf-8" });
+          res.write(JSON.stringify(MOCK_JOB_STATUS).slice(0, 24));
+          setTimeout(() => res.destroy(), 10);
+          return;
+        }
         json(201, MOCK_JOB_STATUS);
         return;
       }
@@ -1043,6 +1060,33 @@ if (process.argv.includes("--serve-mock")) {
           3,
           "only the two job routes and the one session request reached the upstream"
         );
+      });
+    });
+
+    it("propagates an upstream submit-body failure to the browser (review T1)", async () => {
+      // The backend admits the job, sends 201 and starts its status body,
+      // then the upstream socket dies before the body finishes. The proxy
+      // must destroy the browser side rather than end it cleanly, so the
+      // real client sees a rejected body read — a transport failure, which
+      // keeps its Idempotency-Key — instead of an apparently clean end it
+      // would parse as a protocol error and drop the key.
+      await withProxy(async ({ mock, proxyPort }) => {
+        const error = await proxiedJobsLookup(proxyPort)("reset-body").then(
+          () => null,
+          (cause) => cause
+        );
+        assert.ok(
+          error instanceof TransportLookupError,
+          `the failed status-body read is a transport failure, got ${error?.constructor?.name}: ${error?.message}`
+        );
+        // The submit reached the upstream and took its reset path; the
+        // events GET never happened because the status document never
+        // finished arriving.
+        const jobRequests = mock.requests.filter((request) =>
+          request.pathname.startsWith("/api/v1/lookup-jobs")
+        );
+        assert.equal(jobRequests.length, 1, "only the submit reached the upstream");
+        assert.equal(jobRequests[0].method, "POST");
       });
     });
 
