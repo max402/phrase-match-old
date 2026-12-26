@@ -425,6 +425,13 @@ tasks.processResources {
     from(contractDir.resolve("card-content.schema.json")) {
         into("contract")
     }
+    // #353: the projection schema the sense-navigation route serves is
+    // packaged beside the card schema, so the backend tests validate real
+    // responses against the same published document the Node contract
+    // tests use.
+    from(contractDir.resolve("mvp/counterpart-projection.schema.json")) {
+        into("contract/mvp")
+    }
     from(contractDir.resolve("fixtures")) {
         into("contract/fixtures")
     }

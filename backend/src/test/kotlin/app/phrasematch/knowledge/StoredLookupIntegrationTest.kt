@@ -4,10 +4,14 @@ import app.phrasematch.storage.JooqKnowledgeStore
 import app.phrasematch.storage.POSTGRES_TEST_IMAGE
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.networknt.schema.JsonSchema
+import com.networknt.schema.JsonSchemaFactory
+import com.networknt.schema.SpecVersion
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -48,16 +52,22 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * What the suite proves:
  *
  * - AC1: the German request returns the pinned ranked sense ids and carries
- *   no English candidate and no unreviewed candidate;
+ *   no English candidate and no unreviewed candidate, answers with schema
+ *   version 2 including the sense's stored revision and gloss, and every
+ *   served body validates against the published
+ *   `contract/mvp/counterpart-projection.schema.json` (#353);
  * - AC2: the two de candidates tie on the reviewer rank (both 1), and the
  *   served order is the approved tie-break — the de-b edge is seeded
  *   *first*, so the order cannot be arrival order;
  * - AC3: navigating to a candidate's sense id answers that sense's own
  *   distinct outgoing edge;
- * - AC4: the exact stored hit observes zero calls to both provider spies —
- *   the generation and embedding seams of the navigation flow — while a
- *   stored miss does consult the embedding seam, so the spies are demonstrably
- *   on the live path.
+ * - AC4 (#353): an unknown sense id consults neither provider spy; a known
+ *   sense with no counterpart in the requested language consults the
+ *   embedding seam once — with no suggestions the empty stored projection
+ *   is served — while the exact stored hit observes zero calls to both
+ *   spies, so the spies are demonstrably on the live path;
+ * - the seed import refuses a display text over 160 and a gloss over 400
+ *   code points, the bounds the projection schema pins (#353).
  *
  * Plus the route's parameter and existence verdicts (400 for a missing,
  * blank, or unapproved targetLanguage; 404 for an unknown sense id; a stored
@@ -275,16 +285,30 @@ class StoredLookupIntegrationTest {
     /**
      * AC1: the fixture's German group returns the pinned ranked ids — the
      * two accepted de candidates in the served order, each carrying its
-     * stable directed edge id — and carries neither the English candidate
-     * nor the unreviewed de candidate.
+     * stable directed edge id — carries neither the English candidate nor
+     * the unreviewed de candidate, and answers with the version-2 contract
+     * carrying the requested sense's *stored* revision and gloss (#353).
+     * The body itself is validated against the published schema inside
+     * [senseNavigation].
      */
     @Test
     fun germanRequestReturnsThePinnedRankedIdsAndNoEnglishCandidate() {
         val body = senseNavigation(sourceSenseId, "de")
 
-        assertEquals(1, body.path("schemaVersion").asInt()) { "the projection is the version-1 contract" }
+        assertEquals(2, body.path("schemaVersion").asInt()) { "the projection is the version-2 contract" }
         assertEquals(sourceSenseId.toString(), body.path("senseId").asText())
         assertEquals("de", body.path("targetLanguage").asText())
+
+        // #353: the revision and gloss are the sense's own stored facts —
+        // compared against the row itself, not a fixture constant, so the
+        // assertion cannot pass on a hand-written projection.
+        val stored = checkNotNull(
+            jdbc.queryForMap("SELECT revision, gloss FROM senses WHERE id = ?", sourceSenseId),
+        ) { "the fixture stored no row for the requested sense" }
+        assertEquals(stored["revision"] as Long, body.path("revision").asLong()) { "the served revision is the stored one" }
+        assertEquals(stored["gloss"] as String, body.path("gloss").asText()) { "the served gloss is the stored one" }
+        assertTrue(body.path("revision").isNumber, "the revision travels as a JSON number")
+        assertTrue(body.path("revision").asLong() >= 1L, "the stored revision is at least 1")
 
         val counterparts = body.path("counterparts")
         assertEquals(2, counterparts.size(), "exactly the two accepted de candidates are served")
@@ -422,18 +446,27 @@ class StoredLookupIntegrationTest {
     }
 
     /**
-     * AC4: the exact stored hit observes zero calls to both provider spies —
-     * neither the generation seam nor the embedding seam is consulted when
-     * the stored probe answers. The miss first proves the spies are on the
-     * live path: a stored miss consults the embedding seam (and, with no
-     * suggestions, not the generation seam).
+     * AC2 (#353): an unknown sense id consults neither provider — the id
+     * itself is missing, so there is nothing to suggest against. A known
+     * sense with no counterpart in the requested language consults the
+     * embedding seam exactly once, and with the spies answering no
+     * suggestions the empty stored projection is served — with the
+     * generation seam untouched. The exact stored hit observes zero calls
+     * to both spies, so the spies are demonstrably on the live path.
      */
     @Test
     fun exactStoredHitObservesZeroCallsToBothProviderSpies() {
-        // The spies are wired: a stored miss consults the embedding seam.
+        // An unknown id consults neither provider.
         mockMvc.perform(get("/api/v2/senses/$UNKNOWN_SENSE_ID").param("targetLanguage", "de"))
             .andExpect(status().isNotFound)
-        assertEquals(1, ProviderSpies.embeddingCalls.get(), "the stored miss consults the embedding seam")
+        assertEquals(0, ProviderSpies.embeddingCalls.get(), "an unknown id consults the embedding seam zero times")
+        assertEquals(0, ProviderSpies.generationCalls.get(), "an unknown id consults the generation seam zero times")
+
+        // The known sense without de counterparts consults the embedder once;
+        // the spy answers no suggestions, so the empty stored projection is served.
+        val empty = senseNavigation(enBSenseId, "de")
+        assertEquals(0, empty.path("counterparts").size(), "with no suggestions the stored empty answer is served")
+        assertEquals(1, ProviderSpies.embeddingCalls.get(), "a sense without counterparts consults the embedder once")
         assertEquals(0, ProviderSpies.generationCalls.get(), "with no suggestions the generation seam stays untouched")
         ProviderSpies.embeddingCalls.set(0)
 
@@ -450,6 +483,57 @@ class StoredLookupIntegrationTest {
         val body = senseNavigation(enBSenseId, "de")
         assertEquals(0, body.path("counterparts").size())
         assertEquals(enBSenseId.toString(), body.path("senseId").asText())
+    }
+
+    /**
+     * AC4 (#353): the seed import refuses text longer than the projection
+     * contract allows — a 161-code-point display text (the schema's 160)
+     * and a 401-code-point gloss (the schema's 400) — and accepts the
+     * bounds themselves, so the gate is the bound and not a stricter rule.
+     */
+    @Test
+    fun seedRejectsTextLongerThanTheProjectionAllows() {
+        fun seedJson(displayText: String, gloss: String): String = """
+            {
+              "meaningKnots": [
+                {"key": "synthetic:knot-length", "label": "carrying a sense of length"}
+              ],
+              "expressions": [
+                {
+                  "key": "synthetic:length-check",
+                  "language": "en",
+                  "displayText": "$displayText",
+                  "senses": [
+                    {"key": "s1", "gloss": "$gloss", "meaningKnot": "synthetic:knot-length"}
+                  ]
+                }
+              ],
+              "directedAssertions": []
+            }
+        """.trimIndent()
+
+        val longDisplay = "x".repeat(161)
+        val longGloss = "g".repeat(401)
+
+        val displayFailure = assertThrows(IllegalStateException::class.java) {
+            knowledgeStore.importSeed(KnowledgeSeed.parse(seedJson(longDisplay, "a sense within the bound")))
+        }
+        assertTrue(
+            displayFailure.message!!.contains("161 code points"),
+            "the over-long display text is reported with its measured length: ${displayFailure.message}",
+        )
+
+        val glossFailure = assertThrows(IllegalStateException::class.java) {
+            knowledgeStore.importSeed(KnowledgeSeed.parse(seedJson("Within the Bound", longGloss)))
+        }
+        assertTrue(
+            glossFailure.message!!.contains("401 code points"),
+            "the over-long gloss is reported with its measured length: ${glossFailure.message}",
+        )
+
+        // The bounds themselves import cleanly: the gate is the schema's
+        // bound, not a stricter rule.
+        knowledgeStore.importSeed(KnowledgeSeed.parse(seedJson("x".repeat(160), "g".repeat(400))))
     }
 
     /** The route's existence and parameter verdicts, before any projection is built. */
@@ -506,13 +590,35 @@ class StoredLookupIntegrationTest {
         }
     }
 
-    /** One successful navigation GET, returned as its parsed projection document. */
+    /**
+     * The published projection schema, compiled from the copy
+     * `backend/build.gradle.kts`'s processResources packages from
+     * `contract/mvp` — the same document the Node contract tests use — so
+     * every served body is checked against the real contract, not a test
+     * local re-statement of it (#353).
+     */
+    private val projectionSchema: JsonSchema by lazy {
+        val text = checkNotNull(
+            javaClass.classLoader.getResourceAsStream("contract/mvp/counterpart-projection.schema.json"),
+        ) { "the packaged contract/mvp/counterpart-projection.schema.json is missing from the classpath" }
+            .use { it.readBytes().toString(Charsets.UTF_8) }
+        JsonSchemaFactory.getInstance(SpecVersion.VersionFlag.V202012).getSchema(text)
+    }
+
+    /** One successful navigation GET: its parsed projection document, checked
+     *  against the published schema (#353). */
     private fun senseNavigation(senseId: UUID, targetLanguage: String): JsonNode {
         val result = mockMvc.perform(
             get("/api/v2/senses/$senseId").param("targetLanguage", targetLanguage),
         ).andExpect(status().isOk)
             .andReturn().response
         assertEquals("application/json", result.contentType)
-        return ObjectMapper().readTree(result.contentAsByteArray)
+        val body = ObjectMapper().readTree(result.contentAsByteArray)
+        val violations = projectionSchema.validate(body)
+        assertTrue(
+            violations.isEmpty(),
+            "the served body must validate against the published projection schema: $violations",
+        )
+        return body
     }
 }

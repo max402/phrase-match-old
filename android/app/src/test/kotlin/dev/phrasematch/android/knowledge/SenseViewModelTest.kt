@@ -316,6 +316,8 @@ class SenseViewModelTest {
             schemaVersion = SenseProjectionJson.SCHEMA_VERSION,
             senseId = REQUESTED_SENSE,
             targetLanguage = "de",
+            revision = 1,
+            gloss = "to lead someone along a physical chain or path",
             counterparts = listOf(
                 Counterpart(
                     assertionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",

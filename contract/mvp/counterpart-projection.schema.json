@@ -2,19 +2,30 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schema.phrasematch.local/contract/mvp/counterpart-projection.schema.json",
   "title": "MvpCounterpartProjection",
-  "description": "The MVP sense-navigation projection served by GET /api/v2/senses/{senseId} (#151). One exact stored sense answers with the counterparts its approved outgoing assertions project for the requested target language. This is a separate contract from the legacy CardContent schema, which requires de then en: the counterpart array here carries only the requested target, and array position is rank — the served order, decided by the backend's ranking rule. schemaVersion is this contract's version; a shape change bumps it. Structural only: ranking, target filtering, and the stability of the ids live in the backend and its tests.",
+  "description": "The MVP sense-navigation projection served by GET /api/v2/senses/{senseId} (#151, revised by #353). One exact stored sense answers with its own revision and gloss plus the counterparts its approved outgoing assertions project for the requested target language. This is a separate contract from the legacy CardContent schema, which requires de then en: the counterpart array here carries only the requested target, and array position is rank — the served order, decided by the backend's ranking rule. schemaVersion is this contract's version; a shape change bumps it. Structural only: ranking, target filtering, and the stability of the ids live in the backend and its tests.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "senseId", "targetLanguage", "counterparts"],
+  "required": ["schemaVersion", "senseId", "targetLanguage", "revision", "gloss", "counterparts"],
   "properties": {
     "schemaVersion": {
       "type": "integer",
-      "const": 1,
-      "description": "The version of this projection contract. Version 1 is the only shape this schema admits."
+      "const": 2,
+      "description": "The version of this projection contract. Version 2 — the revision-and-gloss shape of #353 — is the only shape this schema admits."
     },
     "senseId": {
       "$ref": "#/$defs/uuid",
       "description": "The stored sense the navigation started from, echoed back so a client can tie the projection to the request that produced it."
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The requested sense's stored revision — the number a community proposal's baseRevision is filed against (#353, for #264)."
+    },
+    "gloss": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 400,
+      "description": "The requested sense's stored gloss: its published one-sentence meaning, the text a proposal is filed against."
     },
     "targetLanguage": {
       "type": "string",

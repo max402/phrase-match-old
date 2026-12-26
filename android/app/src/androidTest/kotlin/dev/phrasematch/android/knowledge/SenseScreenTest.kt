@@ -306,6 +306,8 @@ class SenseScreenTest {
             schemaVersion = SenseProjectionJson.SCHEMA_VERSION,
             senseId = "11111111-1111-4111-8111-111111111111",
             targetLanguage = "de",
+            revision = 1,
+            gloss = "to lead someone along a physical chain or path",
             counterparts = listOf(
                 Counterpart(
                     assertionId = EDGE_TO_DE_B,
