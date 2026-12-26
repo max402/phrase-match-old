@@ -1130,27 +1130,28 @@ describe("lookup payload validation", () => {
     }
   });
 
-  it("delivers a well-formed retryable lookup_error and rejects typed", async () => {
-    const payload = {
-      code: "provider_timeout",
-      message: "The provider took too long to answer.",
-      retryable: true,
-    };
-    const { done, events } = await runWith(
-      frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("lookup_error", JSON.stringify(payload))
-    );
-    await assert.rejects(done, (error) => {
-      assertTyped(error, "stream_error", (e) => {
-        assert.ok(e instanceof StreamLookupError);
-        assert.equal(e.code, "provider_timeout");
-        assert.equal(e.retryable, true, "the contract's retryability flag survives");
-        assert.equal(e.message, payload.message);
+  for (const [code, message] of [
+    ["provider_timeout", "The provider took too long to answer."],
+    ["provider_uncertain", "The lookup provider's outcome is unknown."],
+  ]) {
+    it(`delivers retryable lookup_error ${code} and rejects typed`, async () => {
+      const payload = { code, message, retryable: true };
+      const { done, events } = await runWith(
+        frame("accepted", '{"requestId":"0d1e2f3a-4b5c-4d6e-8f70-1a2b3c4d5e6f"}') + frame("lookup_error", JSON.stringify(payload))
+      );
+      await assert.rejects(done, (error) => {
+        assertTyped(error, "stream_error", (e) => {
+          assert.ok(e instanceof StreamLookupError);
+          assert.equal(e.code, code);
+          assert.equal(e.retryable, true, "the contract's retryability flag survives");
+          assert.equal(e.message, message);
+        });
+        return true;
       });
-      return true;
+      assert.deepEqual(events.map(([name]) => name), ["accepted", "lookup_error"]);
+      assert.deepEqual(events[1][1], payload);
     });
-    assert.deepEqual(events.map(([name]) => name), ["accepted", "lookup_error"]);
-    assert.deepEqual(events[1][1], payload);
-  });
+  }
 
   // --- Review round 5: full event-envelope validation ---------------------------
 

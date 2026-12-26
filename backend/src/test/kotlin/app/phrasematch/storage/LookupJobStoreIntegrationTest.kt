@@ -75,6 +75,10 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   pair;
  * - §7's lease: 60 seconds from the claim's own instant, claims take the oldest
  *   job first, and two claims are the whole budget;
+ * - #169's admission read: a job's owner and its request come back from the row
+ *   exactly as §3 stored them — the submitted phrase spelling and the target list in
+ *   submitted order — the read writes nothing, and an id that names no job reads as
+ *   nothing;
  * - §5's log: numbers 1..n with no gaps, nothing after the one terminal frame,
  *   another job's numbers never join a read, a payload round-trips as the bytes it
  *   was written with, and deleting the job takes its log with it;
@@ -571,6 +575,36 @@ class LookupJobStoreIntegrationTest {
         assertTrue(!row.updatedAt.isBefore(row.createdAt)) { "claiming wrote the row" }
         assertEquals(1, countRows("lookup_job_events")) { "a claim appends nothing" }
         assertNull(jobStore.claimNext(Instant.now())) { "the job is running, so there is nothing left to claim" }
+    }
+
+    /**
+     * #169's admission read, the one the worker runs between §7's claim and the
+     * pipeline: the job's owner and its request come back from the row exactly as §3
+     * stored them — the submitted spelling of the phrase rather than the normalized
+     * form, and the target list in the order it was submitted, since order is part of
+     * §3's equivalence rule. It is a read: no event is appended, and an id that names
+     * no job — never admitted, or purged under §6 — reads as nothing.
+     */
+    @Test
+    fun readAdmittedWorkReturnsTheJobsOwnerAndRequestAsSubmitted() {
+        val owner = newOwner()
+        val submittedPhrase = "  Делать из Мухи Слона  "
+        val jobId = jobIdOf(
+            jobStore.submit(
+                owner,
+                newKey(),
+                LookupRequest(submittedPhrase, SourceLanguage.RU, listOf(TargetLanguage.EN, TargetLanguage.DE)),
+            ),
+        )
+
+        val work = requireNotNull(jobStore.readAdmittedWork(jobId))
+
+        assertEquals(owner, work.owner)
+        assertEquals(submittedPhrase, work.request.phrase) { "the row's submitted spelling, not the normalized form" }
+        assertEquals(SourceLanguage.RU, work.request.sourceLanguage)
+        assertEquals(listOf(TargetLanguage.EN, TargetLanguage.DE), work.request.targetLanguages) { "§3 keeps the target list in submitted order" }
+        assertEquals(1, countRows("lookup_job_events")) { "the read writes nothing" }
+        assertNull(jobStore.readAdmittedWork(UUID.randomUUID())) { "an id that names no job reads as nothing" }
     }
 
     /**
