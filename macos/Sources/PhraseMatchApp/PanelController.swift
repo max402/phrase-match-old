@@ -96,7 +96,16 @@ final class PanelController: NSObject, NSWindowDelegate {
         // not a valid loopback URL; the view model then fails every submit
         // with a configuration error instead of the panel crashing at
         // launch.
-        let remote = try? PhraseMatchClient()
+        //
+        // Lookups run as durable jobs (GH-358, part of #3): the transport
+        // posts the phrase to `POST /api/v1/lookup-jobs` and then attaches
+        // to the job's events route. Each job call carries the
+        // installation's one device token (GH-283): generated on first
+        // use and kept in the Keychain, so the same installation keeps
+        // ownership of its own jobs across launches.
+        let tokens = DeviceTokenStore(storage: KeychainDeviceTokenStorage())
+        let remote = try? PhraseMatchClient(lookupTransport: .jobs,
+                                            deviceToken: { try tokens.token() })
         // The lookup history stays on this Mac (GH-293): completed
         // lookups are recorded into the local store, and the history
         // surface pages through it. Cards are still fetched from the
