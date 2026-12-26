@@ -1,6 +1,7 @@
 package app.phrasematch.http
 
 import app.phrasematch.domain.ApiErrorCode
+import app.phrasematch.domain.TargetLanguage
 import app.phrasematch.knowledge.StoredLookupRequest
 import app.phrasematch.knowledge.StoredLookupResult
 import app.phrasematch.knowledge.StoredLookupService
@@ -64,15 +65,16 @@ class KnowledgeController(private val storedLookup: StoredLookupService) {
         if (language.isNullOrEmpty()) {
             return apiErrorEnvelope(ApiErrorCode.INVALID_REQUEST, "a sense navigation must state its targetLanguage")
         }
-        if (language !in APPROVED_TARGET_LANGUAGES) {
-            return apiErrorEnvelope(
+        val targetLanguage = TargetLanguage.entries.firstOrNull { it.wireValue == language }
+            ?: return apiErrorEnvelope(
                 ApiErrorCode.INVALID_REQUEST,
-                "the approved target languages are ${APPROVED_TARGET_LANGUAGES.joinToString(" and ")}, got: \"${clipMessage(language)}\"",
+                "the approved target languages are ${
+                    TargetLanguage.entries.joinToString(" and ") { it.wireValue }
+                }, got: \"${clipMessage(language)}\"",
             )
-        }
 
         val result = try {
-            storedLookup.find(StoredLookupRequest(senseId, language))
+            storedLookup.find(StoredLookupRequest(senseId, targetLanguage))
         } catch (failure: DataAccessException) {
             return storageFailure()
         } catch (failure: TransactionException) {
@@ -108,10 +110,5 @@ class KnowledgeController(private val storedLookup: StoredLookupService) {
     /** The storage verdict, worded as [ApiErrorHandler] words it for the card and history routes. */
     private fun storageFailure(): ResponseEntity<String> =
         apiErrorEnvelope(ApiErrorCode.STORAGE_FAILURE, "the storage layer failed; the request can be retried")
-
-    private companion object {
-        /** The MVP's fixed target pair — V1's card contract already pins de and en. */
-        val APPROVED_TARGET_LANGUAGES = listOf("de", "en")
-    }
 }
 

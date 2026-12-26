@@ -1,6 +1,7 @@
 package app.phrasematch.storage
 
 import app.phrasematch.domain.PhraseNormalization
+import app.phrasematch.domain.TargetLanguage
 import app.phrasematch.knowledge.CANDIDATE_LIMIT
 import app.phrasematch.knowledge.EMBEDDING_DIMENSION
 import app.phrasematch.knowledge.EmbeddingVector
@@ -75,8 +76,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  * - AC3: a near vector with no directed assertion is retrieved but never
  *   published: the stored probe's projection carries only the asserted
  *   German counterpart;
- * - AC4: an exact usable hit invokes the embedding provider zero times,
- *   while a stored miss consults it once — the spy is on the live path.
+ * - AC4 (#353): an exact usable hit invokes the embedding provider zero
+ *   times, a known sense without counterparts consults it once, and an
+ *   unknown sense id consults neither provider — the spy is on the live path.
  *
  * Plus the scope filters the approved policy names: a below-cutoff vector,
  * an unapproved-language row and a tombstoned sense (GH-165 — a removed
@@ -348,7 +350,7 @@ class SenseCandidateSearchIntegrationTest {
             "the near sense is a retrieval candidate despite carrying no assertion",
         )
 
-        val result = knowledgeStore.find(StoredLookupRequest(sourceSenseId, "de"))
+        val result = knowledgeStore.find(StoredLookupRequest(sourceSenseId, TargetLanguage.DE))
         assertTrue(result is StoredLookupResult.Found, "the source sense is an exact stored hit")
         val projection = (result as StoredLookupResult.Found).projection
         assertEquals(
@@ -363,11 +365,12 @@ class SenseCandidateSearchIntegrationTest {
     }
 
     /**
-     * AC4: the exact stored-hit branch bypasses embeddings. A navigation
-     * flow wired over the new seam — an embedding provider and a candidate
-     * search, both counted — serves an exact usable hit entirely from
-     * storage: zero embedding calls, zero retrievals. A stored miss then
-     * consults the seam once, proving the spies are on the live path.
+     * AC4 (#353): the exact stored-hit branch bypasses embeddings. A
+     * navigation flow wired over the new seam — an embedding provider and a
+     * candidate search, both counted — serves an exact usable hit entirely
+     * from storage: zero embedding calls, zero retrievals. A known sense
+     * with no counterpart consults the seam once (proving the spies are on
+     * the live path), while an unknown sense id consults neither provider.
      */
     @Test
     fun exactUsableHitInvokesTheEmbeddingProviderZeroTimes() {
@@ -416,16 +419,26 @@ class SenseCandidateSearchIntegrationTest {
         )
 
         // An exact usable hit: stored assertions answer, the seam is never touched.
-        val hit = service.find(StoredLookupRequest(sourceSenseId, "de"))
+        val hit = service.find(StoredLookupRequest(sourceSenseId, TargetLanguage.DE))
         assertTrue(hit is StoredLookupResult.Found, "the exact usable hit is served from storage")
         assertEquals(0, embedCalls.get(), "an exact usable hit embeds nothing")
         assertEquals(0, retrievalCalls.get(), "an exact usable hit retrieves no candidates")
 
-        // A stored miss consults the embedding provider once: the spy is live.
-        val miss = service.find(StoredLookupRequest(UUID.nameUUIDFromBytes("unknown-sense".toByteArray(Charsets.UTF_8)), "de"))
-        assertTrue(miss is StoredLookupResult.NotFound, "a stored miss stays a miss with the default generator")
-        assertEquals(1, embedCalls.get(), "the stored miss consulted the embedding provider once")
-        assertEquals(1, retrievalCalls.get(), "the stored miss consulted candidate retrieval once")
+        // A known sense with no counterpart consults the embedding provider
+        // once — the near sense carries a vector and no directed assertion,
+        // so the stored walk finds nothing for it (#353's corrected order).
+        val empty = service.find(StoredLookupRequest(nearSenseId, TargetLanguage.DE))
+        assertTrue(empty is StoredLookupResult.NotFound, "the generator's verdict is served for the suggestions")
+        assertEquals(1, embedCalls.get(), "a sense without counterparts consulted the embedding provider once")
+        assertEquals(1, retrievalCalls.get(), "a sense without counterparts consulted candidate retrieval once")
+
+        // An unknown sense id consults neither provider: the counts stand.
+        val unknown = service.find(
+            StoredLookupRequest(UUID.nameUUIDFromBytes("unknown-sense".toByteArray(Charsets.UTF_8)), TargetLanguage.DE),
+        )
+        assertTrue(unknown is StoredLookupResult.NotFound, "an unknown id answers NotFound")
+        assertEquals(1, embedCalls.get(), "an unknown id consults the embedding provider zero further times")
+        assertEquals(1, retrievalCalls.get(), "an unknown id consults candidate retrieval zero further times")
     }
 
     /**
