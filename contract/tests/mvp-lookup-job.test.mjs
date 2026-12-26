@@ -356,7 +356,7 @@ describe("accepted: exactly one of requestId and jobId (AC3)", () => {
 // ---------------------------------------------------------------------------
 
 describe("lookup_error takes provider_uncertain (AC4)", () => {
-  it("validates with code provider_uncertain and retryable true", () => {
+  it("lookup_error takes provider_uncertain", () => {
     expectValid(
       validateWire.lookupError,
       {
