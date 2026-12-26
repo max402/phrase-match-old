@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Headless Playwright checks for the Phrase Match browser companion. CI runs these; nobody opens a desktop browser.",
+  "description": "Headless Playwright checks for the Phrase Match browser companion.",
   "scripts": {
     "test": "playwright test",
     "test:headed": "playwright test --headed"
