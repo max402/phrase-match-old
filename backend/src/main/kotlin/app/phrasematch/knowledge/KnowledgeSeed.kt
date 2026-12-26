@@ -102,7 +102,6 @@ data class KnowledgeSeed(
 
         val knotKeys = meaningKnots.map { it.key }
         requireUnique("meaning knot key", knotKeys)
-        requireUnique("meaning knot label", meaningKnots.map { it.label })
         meaningKnots.forEach { knot ->
             requireNotBlank("meaning knot key \"${knot.key}\"", knot.key)
             requireNotBlank("meaning knot label \"${knot.key}\"", knot.label)
@@ -129,6 +128,12 @@ data class KnowledgeSeed(
                 senseRefs += SeedSenseRef(expression.key, sense.key)
             }
         }
+
+        // The assertion id covers only the directed pair, so a seed carrying
+        // the same source-and-target assertion twice would file the second
+        // claim on a conflict skip while its evidence still linked — the
+        // pair is rejected here instead.
+        requireUnique("directed assertion source and target", directedAssertions.map { it.source to it.target })
 
         directedAssertions.forEach { assertion ->
             for ((side, ref) in listOf("source" to assertion.source, "target" to assertion.target)) {
@@ -197,8 +202,8 @@ internal fun knowledgeId(kind: String, vararg parts: String): UUID =
 internal fun seedExpressionId(language: String, normalizedText: String): UUID =
     knowledgeId("expression", language, normalizedText)
 
-internal fun seedMeaningKnotId(label: String): UUID =
-    knowledgeId("meaning-knot", label)
+internal fun seedMeaningKnotId(key: String): UUID =
+    knowledgeId("meaning-knot", key)
 
 internal fun seedSenseId(language: String, normalizedText: String, senseKey: String): UUID =
     knowledgeId("sense", language, normalizedText, senseKey)

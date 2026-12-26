@@ -220,6 +220,9 @@ class CardStoreIntegrationTest {
                 // main while this branch was open, so it ships as the next free
                 // number.
                 listOf("16", "report moderation", true),
+                // #352: and the meaning-knot-key migration, which re-keys a
+                // knot's uniqueness from its label to its own key.
+                listOf("17", "meaning knot key", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }
