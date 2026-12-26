@@ -36,6 +36,8 @@ import dev.phrasematch.android.R
 import dev.phrasematch.android.account.AccountSessionManager
 import dev.phrasematch.android.community.CommentThreadViewModel
 import dev.phrasematch.android.community.OkHttpCommunityClient
+import dev.phrasematch.android.community.OkHttpProposalClient
+import dev.phrasematch.android.community.ProposalViewModel
 import dev.phrasematch.android.configuration.BackendEndpoint
 import dev.phrasematch.android.configuration.BackendSession
 import dev.phrasematch.android.configuration.NetworkMonitor
@@ -685,6 +687,25 @@ private fun SenseDestination(
                 LaunchedEffect(threadViewModel) { threadViewModel.open() }
 
                 val threadState by threadViewModel.state.collectAsStateWithLifecycle()
+
+                // The proposal section (#264): one proposal view model per
+                // session and sense, over the session's own proposal routes
+                // and the session owner that decides who may submit. The
+                // section is offered only once the sense has an answer — the
+                // form's prefill and the proposal's base revision are the
+                // shown sense's own facts, and there are none before the
+                // read lands.
+                val proposalViewModel: ProposalViewModel = viewModel(
+                    key = "proposal-${active.id}-$senseId",
+                    factory = ProposalViewModelFactory(
+                        endpoint = active.endpoint,
+                        account = account,
+                        senseId = senseId,
+                    ),
+                )
+
+                val proposalState by proposalViewModel.state.collectAsStateWithLifecycle()
+                val shown = state.projection
                 SenseScreen(
                     state = state,
                     onOpen = { openedSenseId, openedLanguage ->
@@ -700,6 +721,19 @@ private fun SenseDestination(
                     onRetryThread = threadViewModel::retry,
                     onReport = threadViewModel::report,
                     onDismissReport = threadViewModel::dismissReport,
+                    proposal = shown?.let { proposalState },
+                    onProposalOpen = {
+                        // Prefilled from the shown sense: the label is the
+                        // sense's published gloss, and the base revision is
+                        // the revision the proposal is filed against.
+                        proposalViewModel.openForm(
+                            prefillLabel = shown?.gloss.orEmpty(),
+                            baseRevision = shown?.revision?.toLong() ?: 0L,
+                        )
+                    },
+                    onProposalLabelChange = proposalViewModel::labelChanged,
+                    onProposalNoteChange = proposalViewModel::noteChanged,
+                    onProposalSubmit = proposalViewModel::submit,
                 )
             }
         }
@@ -723,6 +757,27 @@ class CommentThreadViewModelFactory(
         CommentThreadViewModel(
             senseId = senseId,
             client = OkHttpCommunityClient(ClientConfiguration(endpoint), account),
+            account = account,
+        ) as T
+}
+
+/** Builds the [ProposalViewModel] of one opened sense (#264): the #161
+ *  proposal routes on one backend answer it, over the session's own
+ *  [AccountSessionManager] that decides who may submit. One factory instance
+ *  belongs to one backend, one session and one opened sense, so the form
+ *  survives rotation and a re-created destination while a replaced backend
+ *  gets a fresh one. */
+class ProposalViewModelFactory(
+    private val endpoint: BackendEndpoint,
+    private val account: AccountSessionManager,
+    private val senseId: String,
+) : ViewModelProvider.Factory {
+
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T =
+        ProposalViewModel(
+            senseId = senseId,
+            client = OkHttpProposalClient(ClientConfiguration(endpoint), account),
             account = account,
         ) as T
 }
