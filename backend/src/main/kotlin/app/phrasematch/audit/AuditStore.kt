@@ -31,10 +31,10 @@ import java.util.UUID
  * administrative action is audited against, the `AdminPrincipal` the
  * authorization boundary issued. [action] is one of the verdict vocabulary
  * constants below, [targetKind] names what was acted on, and exactly one of
- * [targetId] and [targetUuid] names its row: the bigint identity a comment
- * or a report carries, or the dashed UUID a sense carries (#165 — V15 pins
- * that exactly one is set). [reason] is the moderator's stated reason or
- * `null` when the decision carried none, and [createdAt] is the stored
+ * [targetId] and [targetUuid] names its row, as required by V16. Proposals,
+ * comments, and reports use the bigint ID, and senses use the UUID.
+ * [reason] is the moderator's stated reason or `null` when the decision
+ * carried none, and [createdAt] is the stored
  * instant the caller truncated to the microseconds `timestamptz` keeps, the
  * rule every stored instant here follows.
  */

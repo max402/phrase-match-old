@@ -11,11 +11,10 @@ import org.jooq.DSLContext
  * action's transaction: a failed audit insert rolls the audited change back
  * with it, and a committed decision always has its audit row.
  *
- * Every column the V14/V15 shape holds is written: exactly one of the
- * bigint and uuid target names is set — the bigint identity a comment or
- * report carries, or the dashed UUID a sense carries — and V15's shape CHECK
- * pins it. The instant is written as a UTC offset; callers arrive already
- * truncated to the microseconds `timestamptz` keeps.
+ * V16's target-ID check requires exactly one of `target_id` and
+ * `target_uuid`. Proposals, comments, and reports use the bigint ID;
+ * senses use the UUID. The instant is written with a UTC offset after
+ * callers truncate it to the microseconds `timestamptz` keeps.
  */
 internal fun insertAuditEntry(context: DSLContext, entry: AuditEntry) {
     val audits = ModerationAudit.MODERATION_AUDIT
