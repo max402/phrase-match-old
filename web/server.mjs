@@ -14,15 +14,18 @@
 // Behaviour, per the ticket and poc-plan §2:
 //
 // - Static routes are an exact allowlist: /, /index.html, /styles.css,
-//   /app.mjs, /card.mjs, /session.mjs, /lookup-client.mjs, /sse.mjs,
-//   /contract-validate.mjs and /schemas.gen.mjs, served as GET/HEAD from
-//   this directory. The allowlist is matched by exact pathname, so nothing
-//   outside it (and no traversal trick) ever reaches a file or upstream.
-// - Only the lookup route and the session routes (#314) are forwarded, and
-//   only to their fixed configured backend routes: POST /api/v1/lookups,
-//   POST /api/v1/sessions/anonymous, GET /api/v1/sessions/current, POST
-//   /api/v1/sessions/google/nonce, POST /api/v1/sessions/google and POST
-//   /api/v1/sessions/google/restore. Every other route — including session
+//   /app.mjs, /card.mjs, /session.mjs, /lookup-client.mjs,
+//   /device-token.mjs, /sse.mjs, /contract-validate.mjs and
+//   /schemas.gen.mjs, served as GET/HEAD from this directory. The
+//   allowlist is matched by exact pathname, so nothing outside it (and no
+//   traversal trick) ever reaches a file or upstream.
+// - Only the lookup route, the job routes (#282) and the session routes
+//   (#314) are forwarded, and only to their fixed configured backend
+//   routes: POST /api/v1/lookups, POST /api/v1/lookup-jobs, GET
+//   /api/v1/lookup-jobs/<uuid>/events, POST /api/v1/sessions/anonymous,
+//   GET /api/v1/sessions/current, POST /api/v1/sessions/google/nonce,
+//   POST /api/v1/sessions/google and POST /api/v1/sessions/google/restore.
+//   Every other route — including job paths outside that list and session
 //   paths outside that list — is answered here with the contract's JSON
 //   envelope and never touches the upstream.
 // - The browser request's Host must be this service's own loopback host and
@@ -35,9 +38,10 @@
 //   403 without contacting the upstream.
 // - The upstream request is rebuilt: its Host comes from the configured
 //   backend URL, and the browser's Origin is left off. Only an allowlist of
-//   headers is forwarded: Content-Type and Accept everywhere, and on the
-//   session routes additionally Authorization and X-Device-Token (#314);
-//   the lookup route forwards neither of those two, as before.
+//   headers is forwarded: Content-Type and Accept everywhere, on the session
+//   routes additionally Authorization and X-Device-Token (#314), and on the
+//   two job routes additionally Idempotency-Key and Authorization (#282);
+//   the lookup route forwards neither pair, as before.
 // - Response bytes are piped through as they arrive — no buffering — so an
 //   SSE frame reaches the browser as soon as the backend flushes it.
 // - Cancellation propagates both ways: when the browser disconnects or
@@ -64,6 +68,23 @@ export const DEFAULT_BACKEND_URL = "http://127.0.0.1:8080";
 
 /** The one route forwarded upstream (poc-plan §4). */
 export const LOOKUP_ROUTE = "/api/v1/lookups";
+
+/**
+ * The durable job submit route forwarded upstream (#282,
+ * mvp-lookup-job-contract §2): POST /api/v1/lookup-jobs. The events route
+ * is a family of pathnames under it, matched by JOB_EVENTS_ROUTE_PATTERN.
+ */
+export const LOOKUP_JOBS_ROUTE = "/api/v1/lookup-jobs";
+
+/**
+ * The job events route's pathname shape: /api/v1/lookup-jobs/<uuid>/events,
+ * with the contract's UUID shape for the job id (mvp-lookup-job-contract
+ * §2). Any other path under /api/v1/lookup-jobs — a mistyped job id, or
+ * the status route /api/v1/lookup-jobs/<uuid>, which this ticket does not
+ * forward — stays here and is refused with the contract's 404.
+ */
+export const JOB_EVENTS_ROUTE_PATTERN =
+  /^\/api\/v1\/lookup-jobs\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/events$/;
 
 /**
  * The session routes forwarded upstream (#314): pathname -> the one method
@@ -96,6 +117,7 @@ export const STATIC_ROUTES = Object.freeze({
   "/card.mjs": Object.freeze(["card.mjs", "text/javascript; charset=utf-8"]),
   "/session.mjs": Object.freeze(["session.mjs", "text/javascript; charset=utf-8"]),
   "/lookup-client.mjs": Object.freeze(["lookup-client.mjs", "text/javascript; charset=utf-8"]),
+  "/device-token.mjs": Object.freeze(["device-token.mjs", "text/javascript; charset=utf-8"]),
   "/sse.mjs": Object.freeze(["sse.mjs", "text/javascript; charset=utf-8"]),
   "/contract-validate.mjs": Object.freeze(["contract-validate.mjs", "text/javascript; charset=utf-8"]),
   "/schemas.gen.mjs": Object.freeze(["schemas.gen.mjs", "text/javascript; charset=utf-8"]),
@@ -116,6 +138,21 @@ export const FORWARDED_SESSION_REQUEST_HEADERS = Object.freeze([
   "accept",
   "authorization",
   "x-device-token",
+]);
+
+/**
+ * The job routes forward the caller's device token and the submit's
+ * Idempotency-Key too (#282, mvp-lookup-job-contract §3–§4): the backend
+ * scopes an idempotency key to the (device token, route, key) triple and
+ * answers every job call with the Bearer credential. These two are the
+ * only routes that forward idempotency-key; the lookup and session routes
+ * keep their own allowlists above.
+ */
+export const FORWARDED_JOB_REQUEST_HEADERS = Object.freeze([
+  "content-type",
+  "accept",
+  "idempotency-key",
+  "authorization",
 ]);
 
 /** Backend response headers forwarded to the browser. */
@@ -266,6 +303,34 @@ export async function startProxy({
         return;
       }
       await proxyUpstreamRequest(req, res, LOOKUP_ROUTE, FORWARDED_REQUEST_HEADERS, "POST");
+      return;
+    }
+
+    // The durable job routes (#282): the submit POST and the events GET of
+    // a UUID job id, each with its one method. Another method on them is a
+    // 405; every other path under /api/v1/lookup-jobs — including the
+    // status route, which this ticket does not forward — falls through to
+    // the 404 below and never reaches the upstream.
+    if (pathname === LOOKUP_JOBS_ROUTE) {
+      if (req.method !== "POST") {
+        sendJson(res, 405, envelope("invalid_request", `The job submit route accepts POST only, not ${req.method}.`, false));
+        return;
+      }
+      await proxyUpstreamRequest(req, res, LOOKUP_JOBS_ROUTE, FORWARDED_JOB_REQUEST_HEADERS, "POST");
+      return;
+    }
+
+    if (JOB_EVENTS_ROUTE_PATTERN.test(pathname)) {
+      if (req.method !== "GET") {
+        sendJson(res, 405, envelope("invalid_request", `The job events route accepts GET only, not ${req.method}.`, false));
+        return;
+      }
+      await proxyUpstreamRequest(req, res, pathname, FORWARDED_JOB_REQUEST_HEADERS, "GET");
+      return;
+    }
+
+    if (pathname.startsWith(`${LOOKUP_JOBS_ROUTE}/`)) {
+      sendJson(res, 404, envelope("not_found", `No route for ${req.method} ${pathname}.`, false));
       return;
     }
 
@@ -426,7 +491,8 @@ if (invokedDirectly) {
     .then(({ port }) => {
       console.log(`Phrase Match browser companion serving http://127.0.0.1:${port}`);
       console.log(
-        `Forwarding POST ${LOOKUP_ROUTE} and the /api/v1/sessions routes to ${parseBackendUrl(backendUrl)}`
+        `Forwarding POST ${LOOKUP_ROUTE}, the ${LOOKUP_JOBS_ROUTE} routes and the /api/v1/sessions routes ` +
+          `to ${parseBackendUrl(backendUrl)}`
       );
     })
     .catch((cause) => {
