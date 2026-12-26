@@ -16,6 +16,10 @@ JOBS = ("web", "contract", "backend", "macos", "ios", "android", "smoke")
 
 # First match wins. A trailing "/" is a folder prefix; anything else is an exact path.
 RULES = (
+    # The PR template and the root ignore file configure the workflow but no
+    # suite reads them; each selects no component job on its own.
+    (".github/pull_request_template.md", ()),
+    (".gitignore", ()),
     (".github/", JOBS),
     ("contract/", JOBS),                 # every suite validates against the shared contract
     ("web/", ("web",)),
