@@ -1,0 +1,31 @@
+: job-generated.sse — a generated hit of the durable lookup job (docs/plan/mvp-lookup-job-contract.md §5, §9). Event order: accepted -> progress generating -> preview -> progress validating -> progress ranking -> progress persisting -> complete. Terminal event: complete. Exactly one terminal event.
+: Frame rule: each frame is one "id:" line, one "event:" line and one "data:" line (a single UTF-8 JSON object on one line), followed by a blank line. Event ids are 1, 2, 3 ... with no gap. ": " lines are SSE comments; a client must ignore them anywhere.
+: The accepted frame carries the job's jobId, which equals job-submit.json's jobId. The preview and complete data lines are byte-identical to the preview and complete frames of fixtures/wire/generated.sse.
+id: 1
+event: accepted
+data: {"jobId":"0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"}
+
+id: 2
+event: progress
+data: {"phase":"generating","attempt":1}
+
+id: 3
+event: preview
+data: {"meaning":"To blow up a trivial matter into a big issue: treating a small problem as if it were huge.","language":"de","variant":{"phrase":"aus einer Mücke einen Elefanten machen","register":"idiomatic","closenessNote":"Exact German counterpart: the same small-to-huge animal swap used for exaggerated fuss.","example":"Ständig machen sie aus einer Mücke einen Elefanten."}}
+
+id: 4
+event: progress
+data: {"phase":"validating","attempt":1}
+
+id: 5
+event: progress
+data: {"phase":"ranking","attempt":1}
+
+id: 6
+event: progress
+data: {"phase":"persisting","attempt":1}
+
+id: 7
+event: complete
+data: {"card":{"id":"3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45","revision":1,"updatedAt":"2026-12-11T10:05:00.412377Z","provenance":{"origin":"generated","provider":"fake","model":"fake-deterministic","promptVersion":"poc-1"},"content":{"source":{"phrase":"делать из мухи слона","language":"ru"},"meaning":"To blow up a trivial matter into a big issue: treating a small problem as if it were huge.","targets":[{"language":"de","variants":[{"phrase":"aus einer Mücke einen Elefanten machen","register":"idiomatic","closenessNote":"Exact German counterpart: the same small-to-huge animal swap used for exaggerated fuss.","example":"Ständig machen sie aus einer Mücke einen Elefanten."},{"phrase":"hochspielen","register":"neutral, verbal","closenessNote":"Neutral verb for inflating an issue in reports or public debate; no imagery.","example":"Die Behörde spielte den kleinen Vorfall bewusst hoch."},{"phrase":"übertrieben reagieren","register":"descriptive","closenessNote":"Plain description of overreaction; milder and without the mock tone.","example":"Auf jeden Tippfehler reagiert die Abteilung übertrieben."}],"warnings":[{"phrase":"aus einer Fliege einen Elefanten machen","note":"Literal transfer of Russian муха (housefly); idiomatic German uses Mücke (gnat), so avoid the literal wording."}]},{"language":"en","variants":[{"phrase":"to make a mountain out of a molehill","register":"idiomatic","closenessNote":"Standard English idiom: the molehill-to-mountain swap plays the same size-exaggeration role.","example":"Don't make a mountain out of a molehill — it is one misspelled word."},{"phrase":"to blow something up","register":"informal","closenessNote":"Common phrasal verb for exaggerating; drops the animal imagery but keeps the inflation.","example":"The tabloids blew a minor scuffle up into a national scandal."},{"phrase":"to make a fuss","register":"neutral","closenessNote":"Softer: needless worry or commotion, often over small things.","example":"She makes a fuss over every delayed email."}],"warnings":[]}],"usageNotes":["All three idioms blame the critic rather than the facts, so they can sound dismissive; soften when the concern is legitimate.","Opposite direction, downplaying: «преуменьшать», \"herunterspielen\", \"to play down\", \"to make light of something\"."],"origin":{"status":"imagery","note":"Treat the animal and hill sizes as shared tall-tale imagery; this card asserts no lineage between the Russian, German, and English wording."}}},"servedFrom":"generated"}
+
