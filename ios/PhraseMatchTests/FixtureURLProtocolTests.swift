@@ -815,6 +815,46 @@ struct FixtureURLProtocolTests {
         await stop(consumer)
     }
 
+    /// A job stream with no `preview` — a stored hit — gates its terminal frame alone: every
+    /// frame before `complete` goes at once, and `complete` waits for
+    /// ``FixtureURLProtocol/releaseTerminal()``.
+    @Test("A .jobs stored hit holds only its terminal frame behind a gate")
+    func storedJobLookupNeedsOnlyTheTerminalGate() async throws {
+        let transport = try await fixtureTransport(fixture: "stored", lookupTransport: .jobs)
+        defer { FixtureURLProtocol.reset() }
+        let jobID = try fixtureJobID()
+        let submitPath = "/api/v1/lookup-jobs"
+        let eventsPath = jobEventsPath(jobID)
+
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+
+        #expect(await waitUntil("the frames before the terminal one") {
+            events.all.count == 1 && FixtureURLProtocol.trace.count == 6
+        })
+        #expect(await settledCount(events) == 1,
+                "nothing may arrive past the terminal gate before it opens")
+        #expect(FixtureURLProtocol.trace
+                == ["request POST \(submitPath)", "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress"])
+
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the terminal event") { events.isStopped })
+        #expect(events.lastFailure == nil,
+                "a released job stream must end without a failure, got \(String(describing: events.lastFailure))")
+        let delivered = events.all
+        #expect(delivered.count == 2)
+        guard case .complete(let complete) = try #require(delivered.last) else {
+            Issue.record("expected a complete event, got \(delivered)")
+            return
+        }
+        #expect(complete.servedFrom == .stored)
+        #expect(FixtureURLProtocol.trace.last == "deliver complete")
+
+        await stop(consumer)
+    }
+
     /// AC2: a pilot-prefixed base URL is the supported deployment shape — the client keeps the
     /// prefix on every route — so a `.jobs` client must reach both job routes with the prefix in
     /// front of them. The trace records the full percent-encoded path, so the prefixed lines are

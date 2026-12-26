@@ -18,6 +18,10 @@ import PhraseMatchCore
 // `UserDefaults` is itself thread-safe, so the storage needs no lock of its
 // own; the `@unchecked Sendable` is only for the wrapper, because
 // `UserDefaults` is not `Sendable`.
+//
+// `DeviceTokenStore` locks per instance, so a process should create one store
+// over this storage and pass that instance's `token()` as its
+// `DeviceTokenProvider`: two stores could each generate a token on first use.
 struct DefaultsDeviceTokenStorage: DeviceTokenStorage, @unchecked Sendable {
     /// The one defaults key the installation's device token lives under.
     static let tokenKey = "phrasematch.deviceToken"
