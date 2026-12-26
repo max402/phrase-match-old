@@ -1284,6 +1284,7 @@ class CardValidationTest {
             CodeCase(LookupStreamErrorCode.PROVIDER_TIMEOUT, "provider_timeout", true),
             CodeCase(LookupStreamErrorCode.PROVIDER_UNAVAILABLE, "provider_unavailable", true),
             CodeCase(LookupStreamErrorCode.STORAGE_FAILURE, "storage_failure", true),
+            CodeCase(LookupStreamErrorCode.PROVIDER_UNCERTAIN, "provider_uncertain", true),
         )
         assertEquals(table.size, LookupStreamErrorCode.entries.size, "the stream code set is closed")
         for (case in table) {
