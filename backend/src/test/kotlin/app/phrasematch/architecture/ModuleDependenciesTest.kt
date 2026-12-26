@@ -177,6 +177,10 @@ class ModuleDependenciesTest {
                 "app.phrasematch.provider.KnowledgeGenerationRequest",
                 "app.phrasematch.provider.KnowledgeGenerationResult",
                 "app.phrasematch.provider.KnowledgeGenerationFailure",
+                // GH-169: the worker configuration reads the live adapter's own selection
+                // rule so the worker and an ordinary live provider cannot both be on — the
+                // provider tree's settings document, not another provider implementation.
+                "app.phrasematch.provider.KnowledgeProviderConfiguration",
             ),
             // GH-155: the storage tree implements the session persistence seam
             // and reads back only what that seam defines; nothing else in
@@ -253,6 +257,10 @@ class ModuleDependenciesTest {
                 "app.phrasematch.lookup.JobResultCommit",
                 "app.phrasematch.lookup.ValidatedLookupResult",
                 "app.phrasematch.lookup.CommittedLookup",
+                // GH-169: claimNext answers the claim alone, so the ledger rather than the
+                // worker maps the claimed row's admission record: readAdmittedWork returns
+                // the JobWork (owner plus submitted request) the processing pipeline takes.
+                "app.phrasematch.lookup.JobWork",
             ),
             // GH-352: the embedding adapter is typed with the knowledge
             // tree's versioned vector value alone — the retrieval port and
@@ -634,6 +642,14 @@ class ModuleDependenciesTest {
                 allowed = true,
             ),
             Example(
+                "GH-169: JooqLookupJobStore may depend on the JobWork its readAdmittedWork " +
+                    "returns: the claimed row's own owner and submitted request, which " +
+                    "claimNext does not hand the worker",
+                "app.phrasematch.storage.JooqLookupJobStore",
+                "app.phrasematch.lookup.JobWork",
+                allowed = true,
+            ),
+            Example(
                 "GH-153: JooqLookupJobStore may not depend on LookupService: storage-to-lookup " +
                     "stays restricted to the job-store seam and its values, so no worker " +
                     "scheduling or provider type enters storage through it",
@@ -642,7 +658,7 @@ class ModuleDependenciesTest {
                 allowed = false,
             ),
             Example(
-                "GH-153: JooqLookupJobStore may not depend on LookupEventSink: the seam's four " +
+                "GH-153: JooqLookupJobStore may not depend on LookupEventSink: the seam's five " +
                     "operations carry event values, never a sink a caller could push to",
                 "app.phrasematch.storage.JooqLookupJobStore",
                 "app.phrasematch.lookup.LookupEventSink",
@@ -939,6 +955,21 @@ class ModuleDependenciesTest {
                     "request, result and failure values",
                 "app.phrasematch.lookup.GenerationPipeline",
                 "app.phrasematch.provider.FixtureKnowledgeGenerationProvider",
+                allowed = false,
+            ),
+            Example(
+                "GH-169: LookupWorkerConfiguration may depend on the KnowledgeProviderConfiguration " +
+                    "whose live selection rule the worker's own startup guard reuses: the settings " +
+                    "document, not a provider implementation",
+                "app.phrasematch.lookup.LookupWorkerConfiguration",
+                "app.phrasematch.provider.KnowledgeProviderConfiguration",
+                allowed = true,
+            ),
+            Example(
+                "GH-169: LookupWorkerConfiguration may not depend on LiveKnowledgeGenerationProvider: " +
+                    "the guard reads which adapter the settings select, it does not build one",
+                "app.phrasematch.lookup.LookupWorkerConfiguration",
+                "app.phrasematch.provider.LiveKnowledgeGenerationProvider",
                 allowed = false,
             ),
             Example(

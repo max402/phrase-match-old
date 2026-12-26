@@ -3,9 +3,12 @@ package app.phrasematch.storage
 import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.LookupRequest
 import app.phrasematch.domain.PhraseNormalization
+import app.phrasematch.domain.SourceLanguage
+import app.phrasematch.domain.TargetLanguage
 import app.phrasematch.identity.LookupOwnerId
 import app.phrasematch.lookup.AppendEventResult
 import app.phrasematch.lookup.JobClaim
+import app.phrasematch.lookup.JobWork
 import app.phrasematch.lookup.LookupJob
 import app.phrasematch.lookup.LookupJobEventData
 import app.phrasematch.lookup.LookupJobEvent
@@ -73,6 +76,11 @@ import org.springframework.stereotype.Repository
  *   took.
  * - [readEvents] is one ordered index read of the event primary key, exclusive
  *   of the cursor.
+ * - [readAdmittedWork] is one read of a job row's own admission record — its
+ *   owner and the request as submitted — the values [claimNext] does not return.
+ *   It is not a claim and takes no lock: the row is read as committed, and the
+ *   fencing that decides whether the caller may act on what it read is the
+ *   fencing on [append] and on the worker's commit, not this read.
  *
  * Clocks: `created_at`, `updated_at` and `recorded_at` are filled by the
  * database's own `CURRENT_TIMESTAMP`, which PostgreSQL holds constant for the
@@ -298,6 +306,27 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
         return claim
     }
 
+    override fun readAdmittedWork(jobId: UUID): JobWork? =
+        translatingFailures("the admitted lookup job was not read") {
+            // One read of the row's own admission record: the owner it was admitted
+            // under and the request exactly as §3 stored it, including the submitted
+            // spelling of the phrase and the target list in submitted order.
+            dsl.select(jobs.OWNER_ID, jobs.PHRASE, jobs.SOURCE_LANGUAGE, jobs.TARGET_LANGUAGES)
+                .from(jobs)
+                .where(jobs.ID.eq(jobId))
+                .fetchOne()
+                ?.let { row ->
+                    JobWork(
+                        owner = LookupOwnerId(row[jobs.OWNER_ID]),
+                        request = LookupRequest(
+                            phrase = row[jobs.PHRASE],
+                            sourceLanguage = sourceLanguageOf(row[jobs.SOURCE_LANGUAGE]),
+                            targetLanguages = row[jobs.TARGET_LANGUAGES].map { stored -> targetLanguageOf(stored) },
+                        ),
+                    )
+                }
+        }
+
     override fun append(claim: JobClaim, event: LookupJobEventData): AppendEventResult =
         translatingFailures("no lookup job event was appended") {
             dsl.transactionResult { configuration ->
@@ -439,6 +468,14 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
     private fun eventKindOf(stored: String): LookupJobEventKind =
         LookupJobEventKind.entries.firstOrNull { it.wireValue == stored }
             ?: error("stored event carries unknown type \"$stored\"")
+
+    private fun sourceLanguageOf(stored: String): SourceLanguage =
+        SourceLanguage.entries.firstOrNull { it.wireValue == stored }
+            ?: error("stored job carries unknown source language \"$stored\"")
+
+    private fun targetLanguageOf(stored: String): TargetLanguage =
+        TargetLanguage.entries.firstOrNull { it.wireValue == stored }
+            ?: error("stored job carries unknown target language \"$stored\"")
 
     /**
      * jOOQ reports a failed statement as its own `DataAccessException` (after its

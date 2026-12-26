@@ -90,13 +90,15 @@ import org.springframework.stereotype.Repository
  * `LookupJobEventData` is reused as the frame rule it is — one JSON object, one
  * line — so a payload this store could not replay is rejected before it is stored.
  *
- * Timestamps follow [forPostgres]: [ValidatedLookupResult.Completed]'s completion
- * instant is truncated to microseconds once and used for both rows it stamps —
- * the card's `updated_at` and history's `looked_up_at`, the same instant
- * [app.phrasematch.lookup.ValidatedLookupResult] documents — while a failed
- * attempt has no caller-supplied instant and is stamped by `CURRENT_TIMESTAMP`,
- * which PostgreSQL holds constant for the whole transaction, so its history row
- * and its terminal event carry one instant.
+ * Timestamps follow [forPostgres]: a completed attempt's completion instant is
+ * truncated to microseconds once and used for the card's `updated_at` only.
+ * History's `looked_up_at` is never that instant: §3's History makes it the
+ * *submitted* time, which is the job row's own `created_at` that [fencedJob]
+ * already locks, so both a completed and a failed attempt write it unchanged
+ * from admission — the card and the attempt are not stamped alike. A failed
+ * attempt files no card and has no caller-supplied completion instant; its
+ * terminal event is stamped by `CURRENT_TIMESTAMP`, which PostgreSQL holds
+ * constant for the whole transaction.
  *
  * Two things this seam does not do. It makes no provider call and takes no claim
  * — the parameters are finished values, so no model call can end up inside the
@@ -190,7 +192,7 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
      * another transaction was still committing, not a guess about an in-flight one.
      */
     private fun fencedJob(tx: DSLContext, claim: JobClaim): ClaimedJob? =
-        tx.select(jobs.PHRASE, jobs.SOURCE_LANGUAGE, jobs.NORMALIZED_PHRASE, jobs.OWNER_ID)
+        tx.select(jobs.PHRASE, jobs.SOURCE_LANGUAGE, jobs.NORMALIZED_PHRASE, jobs.OWNER_ID, jobs.CREATED_AT)
             .from(jobs)
             .where(jobs.ID.eq(claim.jobId))
             .and(jobs.STATUS.eq(LookupJobStatus.RUNNING.wireValue))
@@ -204,6 +206,7 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
                     sourceLanguage = row[jobs.SOURCE_LANGUAGE],
                     normalizedPhrase = row[jobs.NORMALIZED_PHRASE],
                     principalId = row[jobs.OWNER_ID],
+                    submittedAt = row[jobs.CREATED_AT],
                 )
             }
 
@@ -266,8 +269,9 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
                 "so a card for ${key.sourceLanguage.wireValue}/${key.normalizedPhrase} is not its outcome"
         }
 
-        // Microseconds once, before either row is stamped: the card's `updated_at`
-        // and history's `looked_up_at` are the same instant and both round-trip it.
+        // Microseconds once before the card is stamped: this instant is the card's
+        // `updated_at` only. History's `looked_up_at` comes from the job row's
+        // submitted time, not from here (§3's History).
         val completionInstant = submission.lookedUpAt.truncatedTo(ChronoUnit.MICROS)
         val completionStamp = completionInstant.atOffset(ZoneOffset.UTC)
         val cardId = UUID.randomUUID()
@@ -300,7 +304,6 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
             held = held,
             outcome = COMPLETED_OUTCOME,
             cardId = winner.id,
-            lookedUpAt = DSL.value(completionStamp),
         )
 
         val event = writeTerminalEvent(tx, claim.jobId, LookupJobEventKind.COMPLETE, DomainJson.mapper.writeValueAsString(LookupComplete(winner, servedFrom)))
@@ -326,11 +329,10 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
             held = held,
             outcome = error.code.wireValue,
             cardId = null,
-            // No caller-supplied instant exists for an attempt that produced no
-            // card, so the attempt is stamped by the same clock as its own event.
-            lookedUpAt = databaseNow,
         )
 
+        // The cardless attempt is recorded by its own event; its history row carries
+        // the job's submitted time, while this event is stamped by the database clock.
         val event = writeTerminalEvent(tx, claim.jobId, LookupJobEventKind.LOOKUP_ERROR, DomainJson.mapper.writeValueAsString(error))
         settleJob(tx, claim, LookupJobStatus.FAILED)
         return CommittedLookup.Failed(error, event)
@@ -338,24 +340,29 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
 
     /**
      * The job's one history row: the attempt as §3 admitted it (its submitted
-     * spelling, its source language, the owner the row is scoped to) plus this
-     * transaction's verdict on it. V4's `principal_id` gets the job's own owner, so
-     * the attempt is readable by whoever made it and moves with that owner the way
-     * #159's sign-in already moves the rows a session recorded.
+     * spelling, its source language, the owner the row is scoped to, and §3's
+     * submitted time — the job's own `created_at`, which [fencedJob] read with the
+     * row) plus this transaction's verdict on it. V4's `principal_id` gets the
+     * job's own owner, so the attempt is readable by whoever made it and moves with
+     * that owner the way #159's sign-in already moves the rows a session recorded.
+     *
+     * `looked_up_at` is the submitted instant [ClaimedJob.submittedAt] carries, not
+     * the completion time: §3's History records the submit as sent, and the card's
+     * `updated_at` — written elsewhere from the completion instant — is the row that
+     * names when the work finished.
      */
     private fun insertHistoryRow(
         tx: DSLContext,
         held: ClaimedJob,
         outcome: String,
         cardId: UUID?,
-        lookedUpAt: Field<OffsetDateTime>,
     ) {
         tx.insertInto(history)
             .set(history.CARD_ID, cardId)
             .set(history.PHRASE, held.submittedPhrase)
             .set(history.SOURCE_LANGUAGE, held.sourceLanguage)
             .set(history.PRINCIPAL_ID, held.principalId)
-            .set(history.LOOKED_UP_AT, lookedUpAt)
+            .set(history.LOOKED_UP_AT, DSL.value(held.submittedAt))
             .set(history.OUTCOME, outcome)
             .execute()
     }
@@ -500,15 +507,18 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
         }
 
     /**
-     * The fenced job row, in the three forms this commit needs it: the attempt as
+     * The fenced job row, in the four forms this commit needs it: the attempt as
      * submitted (its phrase and source language), its canonical lookup key (what a
-     * submission must match), and its owner (what the history row is scoped to).
+     * submission must match), its owner (what the history row is scoped to), and its
+     * submitted time — `created_at`, the instant §3's History writes to
+     * `looked_up_at` and which [fencedJob] reads with the row it locks.
      */
     private data class ClaimedJob(
         val submittedPhrase: String,
         val sourceLanguage: String,
         val normalizedPhrase: String,
         val principalId: UUID,
+        val submittedAt: OffsetDateTime,
     )
 
     private companion object {

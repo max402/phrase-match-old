@@ -110,6 +110,10 @@ enum class LookupStreamErrorCode(val wireValue: String, val retryable: Boolean) 
 
     @JsonProperty("storage_failure")
     STORAGE_FAILURE("storage_failure", true),
+
+    /** §7 row 3: a provider call whose outcome is unknown after worker death. */
+    @JsonProperty("provider_uncertain")
+    PROVIDER_UNCERTAIN("provider_uncertain", true),
     ;
 }
 

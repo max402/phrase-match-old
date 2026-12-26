@@ -108,9 +108,11 @@ sealed interface ValidatedLookupResult {
      * [submission] is
      * the content, its generated provenance and the instant the lookup
      * completed. The card is filed under the submission's canonical key — which
-     * must be the job's own — and [lookedUpAt] stamps both rows the completed
-     * commit writes, the card's `updated_at` and history's `looked_up_at`, the
-     * same instant [GeneratedCard] documents.
+     * must be the job's own — and [lookedUpAt] stamps the card's `updated_at`,
+     * the completion instant [GeneratedCard] documents. History's `looked_up_at`
+     * is not this instant: §3's History makes it the submitted time, the job
+     * row's own `created_at`, so a completed and a failed attempt write the same
+     * submitted instant to history while only the card carries the completion time.
      */
     data class Completed(val submission: GeneratedCard) : ValidatedLookupResult
 

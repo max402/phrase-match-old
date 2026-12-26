@@ -65,7 +65,7 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *
  * - AC1 — a completed generated job writes exactly one `lookup_history` row with
  *   `outcome` `completed` and a non-null `card_id`, together with its card (generated
- *   provenance, revision 1, the completion instant at stored precision on both rows)
+ *   provenance, revision 1, the completion instant at stored precision on the card)
  *   and its terminal `complete` frame, on a job row settled to `completed` with its
  *   lease released; the history row carries the attempt's own submitted spelling, its
  *   source language, and the owner the job was admitted under;
@@ -122,6 +122,12 @@ class JobResultCommitIntegrationTest {
         private val COMPLETION_STAMP: Instant = Instant.parse("2026-12-20T12:00:00.123456Z")
 
         private const val COMPLETION_WIRE = "2026-12-20T12:00:00.123456Z"
+
+        /** A submitted time fixed at microsecond precision, to prove §3's History writes it. */
+        private val SUBMITTED_INSTANT: Instant = Instant.parse("2026-12-20T11:59:00.654321Z")
+
+        /** §3's canonical UTC text of that submitted time. */
+        private const val SUBMITTED_WIRE = "2026-12-20T11:59:00.654321Z"
 
         /** §4's fixed wording for the code AC2 fails a job with, and the error built from it. */
         private const val TIMEOUT_MESSAGE = "Provider generation timed out."
@@ -220,7 +226,8 @@ class JobResultCommitIntegrationTest {
      * The history row is the attempt rather than the card: its phrase is the spelling
      * that was submitted (padding, case and U+00A0 included, §3), its source language
      * and owner come from the job's own admission record, and its `looked_up_at` is the
-     * same stored instant the card's `updated_at` carries.
+     * job's own submitted time — its `created_at` — while only the card's `updated_at`
+     * carries the completion instant (§3's History).
      */
     @Test
     fun completedJobWritesOneHistoryRowWithOutcomeCompleted() {
@@ -240,8 +247,9 @@ class JobResultCommitIntegrationTest {
         assertEquals(completed.card.id, row.cardId) { "the history row points at the card the result reports" }
         assertEquals(attempt.submittedPhrase, row.phrase) { "history keeps the submitted spelling, not the display form" }
         assertEquals("ru", row.sourceLanguage)
-        assertEquals(COMPLETION_STAMP, row.lookedUpAt) { "the attempt is stamped at the completion instant, at stored precision" }
-        assertEquals(COMPLETION_WIRE, CanonicalUtc.format(row.lookedUpAt)) { "§3's history timestamp is the canonical UTC text of that instant" }
+        val submitted = jobCreatedAt(attempt.jobId)
+        assertEquals(submitted, row.lookedUpAt) { "AC1: §3's History stamps the submitted time, not the completion instant" }
+        assertEquals(CanonicalUtc.format(submitted), CanonicalUtc.format(row.lookedUpAt)) { "§3's history timestamp is the canonical UTC text of the submitted time" }
         assertEquals(attempt.ownerId, row.principalId) { "the attempt is scoped to the owner the job was admitted under" }
 
         assertEquals(1, countRows("card_documents")) { "AC1: the completed job writes exactly one card" }
@@ -251,7 +259,7 @@ class JobResultCommitIntegrationTest {
         assertEquals(1L, card.revision)
         assertEquals("ru", card.sourceLanguage)
         assertEquals(attempt.normalizedPhrase, card.normalizedPhrase) { "the card is filed under the job's own canonical key" }
-        assertEquals(COMPLETION_STAMP, card.updatedAt) { "history's time and the card's are the same instant" }
+        assertEquals(COMPLETION_STAMP, card.updatedAt) { "the card's updated_at is the completion instant, at stored precision" }
         assertEquals(fixtureDocument(GENERATED_FIXTURE), DomainJson.readDocument(card.contentText)) {
             "the stored document is the submitted one as JSON values"
         }
@@ -323,10 +331,53 @@ class JobResultCommitIntegrationTest {
         assertEquals("failed", job.status)
         assertNull(job.leaseToken) { "the claim that committed the failure released its lease" }
 
-        // The row and its event carry one instant: a failed attempt has no
-        // caller-supplied completion instant, and `CURRENT_TIMESTAMP` is constant for
-        // the whole transaction.
-        assertEquals(events.last().recordedAt, row.lookedUpAt)
+        // §3's History stamps the submitted time: the row's looked_up_at is the job's
+        // created_at, while its terminal event is stamped by the commit's own clock —
+        // the attempt and its event no longer share one instant.
+        assertEquals(jobCreatedAt(attempt.jobId), row.lookedUpAt) { "AC2: the failed attempt's looked_up_at is the submitted time" }
+    }
+
+    // ------------------------------------------- AC4: the submitted time, both outcomes
+
+    /**
+     * AC4: §3's History makes `looked_up_at` the *submitted* time for both outcomes.
+     * Each job's `created_at` is pinned by SQL to 2026-12-20T11:59:00.654321Z before
+     * its commit, so the stored instant is fixed and visible at microsecond precision.
+     * A completed commit (completion instant 2026-12-20T12:00:00.123456789Z) writes
+     * that submitted time to history and the completion instant, truncated to
+     * microseconds, to the new card's `updated_at`; the same job failed with
+     * `provider_timeout` writes the same submitted time to history and no card.
+     */
+    @Test
+    fun historyTimeIsTheJobsSubmittedTimeForBothOutcomes() {
+        val content = contentOf(GENERATED_FIXTURE)
+
+        // Completed outcome: the card keeps the completion instant, history the submitted one.
+        val completedAttempt = admittedAndClaimed(submittedFormOf(content))
+        setJobSubmittedTime(completedAttempt.jobId, SUBMITTED_INSTANT)
+        val completed = assertInstanceOf(
+            CommittedLookup.Completed::class.java,
+            commit.commit(completedAttempt.claim, ValidatedLookupResult.Completed(generatedSubmission(content))),
+        ) { "a completed commit still completes the job" }
+        val completedHistory = historyRows().single()
+        assertEquals(SUBMITTED_INSTANT, completedHistory.lookedUpAt) { "AC4: a completed job's looked_up_at is the job's submitted time" }
+        assertEquals(SUBMITTED_WIRE, CanonicalUtc.format(completedHistory.lookedUpAt)) { "AC4: the submitted time round-trips in §3's canonical UTC text" }
+        assertEquals("completed", completedHistory.outcome)
+        assertEquals(COMPLETION_STAMP, cardRow(completed.card.id).updatedAt) { "AC4: the new card's updated_at stays the completion instant" }
+
+        // Failed outcome: the same submitted time, no card.
+        clearCardsHistoryAndJobLedger()
+        val failedAttempt = admittedAndClaimed(submittedFormOf(content))
+        setJobSubmittedTime(failedAttempt.jobId, SUBMITTED_INSTANT)
+        assertInstanceOf(
+            CommittedLookup.Failed::class.java,
+            commit.commit(failedAttempt.claim, ValidatedLookupResult.Failed(TIMEOUT_ERROR)),
+        ) { "a failed commit fails the job" }
+        val failedHistory = historyRows().single()
+        assertEquals(SUBMITTED_INSTANT, failedHistory.lookedUpAt) { "AC4: a failed job's looked_up_at is the same submitted time" }
+        assertEquals(SUBMITTED_WIRE, CanonicalUtc.format(failedHistory.lookedUpAt)) { "AC4: the failed attempt's submitted time round-trips too" }
+        assertEquals("provider_timeout", failedHistory.outcome)
+        assertEquals(0, countRows("card_documents")) { "AC4: a failed lookup files no card" }
     }
 
     // ------------------------------------------------------------------ AC3
@@ -668,6 +719,17 @@ class JobResultCommitIntegrationTest {
             "UPDATE lookup_jobs SET status = 'queued', lease_token = NULL, lease_expires_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
             jobId,
         )
+    }
+
+    /** The admitted job's own submitted time, read back from its row at stored precision. */
+    private fun jobCreatedAt(jobId: UUID): Instant {
+        val mapper = RowMapper<Instant> { rs, _ -> rs.getObject("created_at", OffsetDateTime::class.java).toInstant() }
+        return jdbc.query("SELECT created_at FROM lookup_jobs WHERE id = ?", mapper, jobId).single()
+    }
+
+    /** Pins a claimed job's `created_at` to [instant] so §3's submitted time is fixed and visible. */
+    private fun setJobSubmittedTime(jobId: UUID, instant: Instant) {
+        jdbc.update("UPDATE lookup_jobs SET created_at = ?::timestamptz WHERE id = ?", instant.toString(), jobId)
     }
 
     private fun contentOf(fixturePath: String): CardContent =
