@@ -228,6 +228,10 @@ public struct IdentityClient: Sendable {
     public func current(credential: String) async throws -> CurrentSession {
         var request = URLRequest(url: url(path: "/api/v1/sessions/current"))
         request.httpMethod = "GET"
+        // A cached 200 must not outlive a revoked session: the current
+        // route is always answered fresh (GH-350). No other request's
+        // cache policy changes.
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue(bearer(credential), forHTTPHeaderField: "Authorization")
         let (data, http) = try await send(request)

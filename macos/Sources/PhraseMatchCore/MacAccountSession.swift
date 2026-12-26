@@ -92,8 +92,8 @@ public struct GoogleIdTokenUnavailable: Error, Equatable, Sendable {
 /// key. `KeychainSessionCredentialStore` is the production implementation;
 /// tests substitute an in-memory fake.
 public protocol MacSessionCredentialStore: Sendable {
-    /// The session stored for `backendKey`, or nil when no session is
-    /// stored for it.
+    /// The session stored for `backendKey`, or nil when nothing is
+    /// stored for it or the stored value cannot be decoded as a session.
     func read(backendKey: String) throws -> StoredSession?
     /// Stores `session` as the session for `backendKey`, replacing
     /// whatever was stored for that key before.
@@ -106,8 +106,6 @@ public protocol MacSessionCredentialStore: Sendable {
 public enum KeychainStoreError: Error, Equatable, Sendable {
     /// A `SecItem*` call answered with an unexpected `OSStatus`.
     case unexpectedStatus(Int32)
-    /// The stored item could not be decoded as a `StoredSession`.
-    case undecodableStoredSession
 }
 
 /// The Keychain-backed session store: one generic-password item per
@@ -148,7 +146,13 @@ public final class KeychainSessionCredentialStore: MacSessionCredentialStore,
             do {
                 return try WireCoding.makeDecoder().decode(StoredSession.self, from: data)
             } catch {
-                throw KeychainStoreError.undecodableStoredSession
+                // An undecodable item is a damaged session, not a Keychain
+                // failure: it is dropped like a missing one (Android's
+                // `KeystoreSessionCredentialStore.read` does the same), so
+                // the next sign-in starts fresh instead of failing on the
+                // same item forever (GH-350).
+                try clear(backendKey: backendKey)
+                return nil
             }
         case errSecItemNotFound:
             return nil

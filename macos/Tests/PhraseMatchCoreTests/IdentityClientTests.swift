@@ -443,6 +443,8 @@ private let jsonHeaders = ["Content-Type": "application/json"]
         #expect(recorded.httpMethod == "GET")
         #expect(encodedPath(of: recorded.url) == "/api/v1/sessions/current")
         #expect(recorded.value(forHTTPHeaderField: "Authorization") == "Bearer cred-1")
+        // AC3 (GH-350): a cached 200 must not outlive a revoked session.
+        #expect(recorded.cachePolicy == .reloadIgnoringLocalCacheData)
         #expect(StubURLProtocol.recordedRequests.count == 1)
     }
 

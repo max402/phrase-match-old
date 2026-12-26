@@ -460,4 +460,43 @@ struct MacAccountSessionTests {
         try store.clear(backendKey: uniqueKey)
         #expect(try store.read(backendKey: uniqueKey) == nil)
     }
+
+    /// AC2 (GH-350): an undecodable Keychain item is a damaged session,
+    /// not a Keychain failure. `read` drops the item and returns nil
+    /// instead of throwing `undecodableStoredSession`, and a later write
+    /// and read round-trip a fresh session under the same backend key —
+    /// a later sign-in is not blocked by the damaged item forever.
+    @Test func keychainStoreDropsAnUndecodableSession() async throws {
+        let uniqueKey = "http://127.0.0.1:8080/\(UUID().uuidString)"
+        let store = KeychainSessionCredentialStore()
+        defer { try? store.clear(backendKey: uniqueKey) }
+
+        // A generic-password item under the store's service name whose
+        // value is not a `StoredSession` encoding at all.
+        let addStatus = SecItemAdd([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: KeychainSessionCredentialStore.serviceName,
+            kSecAttrAccount as String: uniqueKey,
+            kSecValueData as String: Data("not json".utf8),
+        ] as CFDictionary, nil)
+        try #require(addStatus == errSecSuccess)
+
+        // The damaged item reads as missing, and it is gone: a second
+        // read finds nothing to drop (no item, not a throw).
+        #expect(try store.read(backendKey: uniqueKey) == nil,
+                "an undecodable stored session must read as missing")
+        #expect(try store.read(backendKey: uniqueKey) == nil,
+                "the undecodable item was not cleared")
+
+        // The write-and-read round-trip proves the cleared key accepts a
+        // fresh session: a later sign-in works.
+        let session = StoredSession(principalId: "principal-2",
+                                    credential: "credential-2",
+                                    expiresAt: Date(timeIntervalSince1970: 1_893_456_000),
+                                    isAccount: false)
+        try store.write(backendKey: uniqueKey, session: session)
+
+        let stored = try #require(try store.read(backendKey: uniqueKey))
+        #expect(stored == session)
+    }
 }
