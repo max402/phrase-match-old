@@ -67,6 +67,8 @@ class LookupWorkerConfigurationTest {
         override fun append(claim: JobClaim, event: LookupJobEventData): AppendEventResult =
             AppendEventResult.ClaimLost
 
+        override fun findJob(jobId: UUID): LookupJob? = null
+
         override fun readEvents(jobId: UUID, after: Long): List<LookupJobEvent> = emptyList()
     }
 

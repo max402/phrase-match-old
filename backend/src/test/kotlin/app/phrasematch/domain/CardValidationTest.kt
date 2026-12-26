@@ -1228,12 +1228,18 @@ class CardValidationTest {
         data class CodeCase(val code: ApiErrorCode, val wire: String, val status: Int, val retryable: Boolean)
         val table = listOf(
             CodeCase(ApiErrorCode.INVALID_REQUEST, "invalid_request", 400, false),
+            CodeCase(ApiErrorCode.MISSING_IDEMPOTENCY_KEY, "missing_idempotency_key", 400, false),
+            CodeCase(ApiErrorCode.INVALID_EVENT_CURSOR, "invalid_event_cursor", 400, false),
             CodeCase(ApiErrorCode.UNAUTHORIZED, "unauthorized", 401, false),
+            CodeCase(ApiErrorCode.JOB_UNAUTHORIZED, "job_unauthorized", 401, false),
             CodeCase(ApiErrorCode.FORBIDDEN_ORIGIN, "forbidden_origin", 403, false),
             CodeCase(ApiErrorCode.ADMIN_REQUIRED, "admin_required", 403, false),
             CodeCase(ApiErrorCode.TERMS_REQUIRED, "terms_required", 403, false),
+            CodeCase(ApiErrorCode.JOB_FORBIDDEN, "job_forbidden", 403, false),
             CodeCase(ApiErrorCode.NOT_FOUND, "not_found", 404, false),
             CodeCase(ApiErrorCode.ACCOUNT_DELETION_PENDING, "account_deletion_pending", 409, false),
+            CodeCase(ApiErrorCode.IDEMPOTENCY_CONFLICT, "idempotency_conflict", 409, false),
+            CodeCase(ApiErrorCode.LOOKUP_IN_PROGRESS, "lookup_in_progress", 409, true),
             CodeCase(ApiErrorCode.STALE_BASE, "stale_base", 409, false),
             CodeCase(ApiErrorCode.PROPOSAL_ALREADY_DECIDED, "proposal_already_decided", 409, false),
             CodeCase(ApiErrorCode.REPORT_ALREADY_DECIDED, "report_already_decided", 409, false),
