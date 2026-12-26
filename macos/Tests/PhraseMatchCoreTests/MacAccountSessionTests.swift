@@ -481,11 +481,16 @@ struct MacAccountSessionTests {
         ] as CFDictionary, nil)
         try #require(addStatus == errSecSuccess)
 
-        // The damaged item reads as missing, and it is gone: a second
-        // read finds nothing to drop (no item, not a throw).
+        // The damaged item reads as missing...
         #expect(try store.read(backendKey: uniqueKey) == nil,
                 "an undecodable stored session must read as missing")
-        #expect(try store.read(backendKey: uniqueKey) == nil,
+        // ...and it is gone: a direct Keychain query, not another read
+        // through the recovery path, must find no item left to overwrite.
+        #expect(SecItemCopyMatching([
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: KeychainSessionCredentialStore.serviceName,
+            kSecAttrAccount as String: uniqueKey,
+        ] as CFDictionary, nil) == errSecItemNotFound,
                 "the undecodable item was not cleared")
 
         // The write-and-read round-trip proves the cleared key accepts a
