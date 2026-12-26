@@ -66,11 +66,12 @@ import dev.phrasematch.android.ui.VariantCard
  *
  *  Two further facts the state can carry (#262) render beside those states:
  *  each counterpart row carries its like toggle, tagged with the directed
- *  variant's own id — `like.<variantId>` — showing the server's state and
- *  disabled while its request runs, and an anonymous tap's `account.required`
- *  prompt with the way to Settings appears when the state says the account is
- *  required. A failed like says its own failure beside the rows; the like
- *  state itself never changes on a failure.
+ *  variant's own id — `like.<variantId>` — showing the server's state for the
+ *  current account, and every toggle is disabled while any like request runs,
+ *  because the view model holds one write slot; an anonymous tap's
+ *  `account.required` prompt with the way to Settings appears when the state
+ *  says the account is required. A failed like says its own failure beside the
+ *  rows; the like state itself never changes on a failure.
  *
  *  The screen scrolls, so five wrapped counterparts and their glosses stay
  *  readable on a phone-sized viewport at a large font scale, and Back is the
@@ -173,7 +174,12 @@ fun SenseScreen(
                             LikeToggle(
                                 variantId = counterpart.assertionId,
                                 like = state.likeStates[counterpart.assertionId],
-                                pending = state.likePendingId == counterpart.assertionId,
+                                // One write slot: while a like request runs,
+                                // every toggle is disabled, because a tap on
+                                // another row would be discarded anyway. The
+                                // counterpart's own navigation is a different
+                                // action and stays available.
+                                pending = state.likePendingId != null,
                                 onToggle = { onToggleLike(counterpart.assertionId) },
                             )
                         }
@@ -201,11 +207,13 @@ fun SenseScreen(
 
 /** The like toggle of one counterpart (#262): a named button tagged with the
  *  directed variant's own id — `like.<variantId>` — whose label states the
- *  writer's own like on that variant and whose enabled state says whether its
- *  request is running. [like] is the server's last answer for this variant, or
- *  null when none has arrived and the toggle shows unliked; the total is shown
- *  only once the server has answered with one. The tap is the host's action —
- *  this composable decides nothing about accounts or failures. */
+ *  writer's own like on that variant and which is disabled while any like
+ *  request runs: the view model holds one write slot, so a tap on another row
+ *  mid-request would be discarded, and every toggle says so together. [like] is
+ *  the server's last answer for this variant under the current account, or null
+ *  when none has arrived and the toggle shows unliked; the total is shown only
+ *  once the server has answered with one. The tap is the host's action — this
+ *  composable decides nothing about accounts or failures. */
 @Composable
 private fun LikeToggle(
     variantId: String,

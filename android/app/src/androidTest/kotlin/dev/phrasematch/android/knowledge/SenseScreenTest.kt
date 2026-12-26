@@ -9,7 +9,6 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -62,8 +61,10 @@ import org.junit.runner.RunWith
  * #262 adds the like toggle's renderer cases: each row carries its toggle
  * tagged `like.<variantId>` and a tap is the host's action naming the variant,
  * the server's like state renders as its label and count, a running request
- * disables its toggle, a failed like says its error beside the unchanged
- * state, and the `account.required` prompt offers the way to Settings.
+ * disables every toggle — the view model holds one write slot — while the
+ * counterpart's navigation stays available, a failed like says its error
+ * beside the unchanged state, and the `account.required` prompt offers the way
+ * to Settings.
  */
 @RunWith(AndroidJUnit4::class)
 class SenseScreenTest {
@@ -315,12 +316,18 @@ class SenseScreenTest {
             callbacks,
         )
 
-        // The toggle whose request runs is disabled; the other stays
-        // pressable, and pressing it is still the host's action.
+        // One write slot: while a like request runs, *both* toggles are
+        // disabled, because a tap on the other row would be discarded by the
+        // view model anyway — and no tap is passed on while they are dark.
         composeRule.onNodeWithTag("like.$EDGE_TO_DE_A").assertIsNotEnabled()
-        composeRule.onNodeWithTag("like.$EDGE_TO_DE_B").assertIsEnabled()
-        composeRule.onNodeWithTag("like.$EDGE_TO_DE_B").performClick()
-        assertEquals(listOf(EDGE_TO_DE_B), callbacks.likes)
+        composeRule.onNodeWithTag("like.$EDGE_TO_DE_B").assertIsNotEnabled()
+        assertEquals(0, callbacks.likes.size)
+
+        // The counterpart's navigation is a different action and stays
+        // available while the write runs: pressing the row is still the host's
+        // action to open that counterpart's sense.
+        composeRule.onNodeWithTag("counterpart.open.$EDGE_TO_DE_B").performClick()
+        assertEquals(listOf(DE_B_SENSE to INPUT_LANGUAGE), callbacks.opens)
     }
 
     @Test

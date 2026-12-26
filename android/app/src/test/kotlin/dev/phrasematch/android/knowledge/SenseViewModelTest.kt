@@ -1,13 +1,25 @@
 package dev.phrasematch.android.knowledge
 
+import dev.phrasematch.android.account.AccountSessionManager
+import dev.phrasematch.android.account.AccountState
+import dev.phrasematch.android.account.CurrentSession
+import dev.phrasematch.android.account.IdentityClient
+import dev.phrasematch.android.account.IssuedNonce
+import dev.phrasematch.android.account.IssuedSession
+import dev.phrasematch.android.account.SessionCredentialStore
+import dev.phrasematch.android.account.StoredSession
 import dev.phrasematch.android.community.Comment
 import dev.phrasematch.android.community.CommentThread
 import dev.phrasematch.android.community.CommunityClient
 import dev.phrasematch.android.community.LikeState
 import dev.phrasematch.android.lookup.MobileFailure
 import dev.phrasematch.android.network.ClientFailure
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -52,6 +64,16 @@ import org.junit.Test
 // the shown state and shows the server's answer; AC2's anonymous tap sends
 // nothing at all and puts the account-required state up; AC3's failed request
 // leaves the previous like state standing and reports the failure.
+//
+// The review round adds what the toggle's entry point owes a real app: the
+// account check reads the session owner's *stored* session, so a fresh owner
+// over a saved live account recognizes it on the first tap without a Settings
+// visit; the write slot is reserved before that check runs, so repeated taps
+// produce at most one write; the server's terms gate refuses a fresh account's
+// first like until the separately delivered terms flow has accepted, and the
+// next tap is the successful first write; and like state belongs to one
+// account — a changed account's first tap is a like, and a late answer from
+// the previous account is discarded.
 
 class SenseViewModelTest {
 
@@ -235,7 +257,7 @@ class SenseViewModelTest {
         harness.viewModel.open()
         advanceUntilIdle()
 
-        harness.signedIn = false
+        harness.accountKey = null
         harness.viewModel.toggleLike(LIKED_VARIANT)
         advanceUntilIdle()
 
@@ -248,7 +270,7 @@ class SenseViewModelTest {
 
         // Once the writer is signed in, the same tap earns the request and
         // clears the prompt.
-        harness.signedIn = true
+        harness.accountKey = ACCOUNT_KEY
         harness.community.enqueue(LikeAnswer.Of(LikeState(liked = true, count = 1)))
         harness.viewModel.toggleLike(LIKED_VARIANT)
         advanceUntilIdle()
@@ -309,6 +331,213 @@ class SenseViewModelTest {
         )
         assertNull(harness.state.likePendingId)
         assertEquals(MobileFailure.Timeout, harness.state.likeFailure)
+    }
+
+    // ---- #262 review: the entry point recognizes the saved account -----------
+
+    @Test
+    fun aSavedAccountIsRecognizedOnTheFirstTapWithoutSettings() = senseTest { harness ->
+        // A fresh session owner over a store that already holds a live account
+        // session — the state a relaunch starts from, before anything has
+        // visited Settings — wired exactly as the production factory wires it:
+        // refresh the stored session, then read the account it holds.
+        val store = FakeCredentialStore(
+            StoredSession(ACCOUNT_KEY, "credential-1", SAVED_EXPIRY, isAccount = true),
+        )
+        val manager = AccountSessionManager(BACKEND_KEY, UnusedIdentityClient(), store, pinnedClock())
+        val viewModel = SenseViewModel(
+            senseClient = harness.client,
+            senseId = REQUESTED_SENSE,
+            targetLanguage = INPUT_LANGUAGE,
+            communityClient = harness.community,
+            currentAccountKey = {
+                manager.refresh()
+                if (manager.state.value == AccountState.SignedIn) {
+                    manager.session().principalId
+                } else {
+                    null
+                }
+            },
+            emitLog = harness.log::add,
+        )
+        try {
+            harness.client.enqueue(Answer.Of(projection()))
+            viewModel.open()
+            advanceUntilIdle()
+
+            // No Settings visit: the tap reads the stored session, finds the
+            // saved account, and sends the like once. The identity client is
+            // never touched — a live stored session is reused with no request.
+            harness.community.enqueue(LikeAnswer.Of(LikeState(liked = true, count = 1)))
+            viewModel.toggleLike(LIKED_VARIANT)
+            advanceUntilIdle()
+
+            assertEquals(listOf(LIKED_VARIANT to true), harness.community.likeCalls)
+            assertEquals(
+                LikeState(liked = true, count = 1),
+                viewModel.state.value.likeStates[LIKED_VARIANT],
+            )
+            assertFalse(viewModel.state.value.accountRequired)
+            assertNull(viewModel.state.value.likeFailure)
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @Test
+    fun tapsWhileTheAccountCheckRunsProduceAtMostOneWrite() = senseTest { harness ->
+        harness.client.enqueue(Answer.Of(projection()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        // Park the account check itself — the stored-session read — and tap
+        // twice while it runs.
+        val gate = CompletableDeferred<Unit>()
+        harness.accountKeyGate = gate
+        harness.community.enqueue(LikeAnswer.Of(LikeState(liked = true, count = 1)))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        // The write slot is reserved *before* the check runs, so the second
+        // tap is refused here and the screen's toggles are disabled meanwhile:
+        // one write is the most the two taps can produce.
+        assertEquals(LIKED_VARIANT, harness.state.likePendingId)
+        assertEquals(0, harness.community.likeCalls.size)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf(LIKED_VARIANT to true), harness.community.likeCalls)
+        assertEquals(
+            LikeState(liked = true, count = 1),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
+        assertNull(harness.state.likePendingId)
+    }
+
+    // ---- #262 review: the terms gate and a fresh account's first like --------
+
+    @Test
+    fun aFirstLikeAfterTheTermsFlowReachesTheServer() = senseTest { harness ->
+        harness.client.enqueue(Answer.Of(projection()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        // A fresh account has not accepted the development terms: its first
+        // like is refused with the server's 403 terms_required — no decodable
+        // envelope, as the real client delivers it — and the refusal is the
+        // failure beside the unchanged, unliked state.
+        harness.community.termsGate = true
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertEquals(listOf(LIKED_VARIANT to true), harness.community.likeCalls)
+        assertNull(harness.state.likeStates[LIKED_VARIANT])
+        assertNull(harness.state.likePendingId)
+        assertEquals(MobileFailure.InvalidResponse, harness.state.likeFailure)
+
+        // The Android terms flow — the sense screen's comment section — files
+        // the acceptance on the shared community client; the like path itself
+        // never accepts terms.
+        harness.community.acceptTerms()
+        assertEquals(1, harness.community.termsAcceptCalls)
+
+        // The next tap is the successful first write: the like passes the now
+        // open gate, is shown liked, and the refusal's failure is cleared.
+        harness.community.enqueue(LikeAnswer.Of(LikeState(liked = true, count = 1)))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        // Two client calls: the first is the gate's refusal, the second the
+        // one successful setLike(id, true) the writer earned.
+        assertEquals(
+            listOf(LIKED_VARIANT to true, LIKED_VARIANT to true),
+            harness.community.likeCalls,
+        )
+        assertEquals(
+            LikeState(liked = true, count = 1),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
+        assertNull(harness.state.likePendingId)
+        assertNull(harness.state.likeFailure)
+    }
+
+    // ---- #262 review: like state belongs to one account -----------------------
+
+    @Test
+    fun anAccountChangeMakesTheNewAccountsFirstTapALike() = senseTest { harness ->
+        harness.client.enqueue(Answer.Of(projection()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        // The first account likes the counterpart, and the server's answer is
+        // what the toggle shows.
+        harness.community.enqueue(LikeAnswer.Of(LikeState(liked = true, count = 1)))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertEquals(
+            LikeState(liked = true, count = 1),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
+
+        // The writer changes account while the sense destination stands: the
+        // session owner now reports a different account.
+        harness.accountKey = OTHER_ACCOUNT_KEY
+
+        // The new account's first tap is a like, not an unlike of the previous
+        // account's row: the stale state is discarded before the tap decides.
+        harness.community.enqueue(LikeAnswer.Of(LikeState(liked = true, count = 5)))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(LIKED_VARIANT to true, LIKED_VARIANT to true),
+            harness.community.likeCalls,
+        )
+        assertEquals(
+            LikeState(liked = true, count = 5),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
+    }
+
+    @Test
+    fun aLateLikeResultFromThePreviousAccountIsDiscarded() = senseTest { harness ->
+        harness.client.enqueue(Answer.Of(projection()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        // The first account's like is in flight when the account changes under
+        // it.
+        harness.community.enqueue(LikeAnswer.Pending)
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+        assertEquals(LIKED_VARIANT, harness.state.likePendingId)
+
+        harness.accountKey = OTHER_ACCOUNT_KEY
+        harness.community.answerLike(LikeState(liked = true, count = 1))
+        advanceUntilIdle()
+
+        // The late answer belongs to the previous account: it changes no like
+        // state and leaves no request pending.
+        assertTrue(harness.state.likeStates.isEmpty())
+        assertNull(harness.state.likePendingId)
+        assertNull(harness.state.likeFailure)
+
+        // The new account's first tap is a like.
+        harness.community.enqueue(LikeAnswer.Of(LikeState(liked = true, count = 5)))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(LIKED_VARIANT to true, LIKED_VARIANT to true),
+            harness.community.likeCalls,
+        )
+        assertEquals(
+            LikeState(liked = true, count = 5),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
     }
 
     // ---- The read belongs to the view model that started it -------------------
@@ -383,16 +612,24 @@ class SenseViewModelTest {
         val community = FakeCommunityClient()
         val log = CopyOnWriteArrayList<String>()
 
-        /** Whether the writer holds an account session, as the production
-         *  wiring reads it from the session's account owner. */
-        var signedIn = true
+        /** The account the session owner reports for the writer, named by its
+         *  principal id — what the production wiring reads from the stored
+         *  session after refreshing it. Null is the anonymous writer. */
+        var accountKey: String? = ACCOUNT_KEY
+
+        /** Set to park the account check itself, so a test can act on a tap
+         *  while the stored session is still being read. */
+        var accountKeyGate: CompletableDeferred<Unit>? = null
 
         val viewModel = SenseViewModel(
             senseClient = client,
             senseId = REQUESTED_SENSE,
             targetLanguage = INPUT_LANGUAGE,
             communityClient = community,
-            isSignedIn = { signedIn },
+            currentAccountKey = {
+                accountKeyGate?.await()
+                accountKey
+            },
             emitLog = log::add,
         )
 
@@ -482,6 +719,18 @@ class SenseViewModelTest {
          *  `(variantId, liked)` pair it was made with. */
         val likeCalls = CopyOnWriteArrayList<Pair<String, Boolean>>()
 
+        /** When set, the fake stands in for the server's terms gate: every
+         *  like request is refused with the 403 `terms_required` refusal — an
+         *  HTTP 403 with no decodable envelope, as the real client delivers
+         *  it — until the terms-flow acceptance below has landed. */
+        var termsGate = false
+
+        /** Every terms acceptance the terms flow has filed here. */
+        var termsAcceptCalls = 0
+            private set
+
+        private var termsAccepted = false
+
         private val answers = ArrayDeque<LikeAnswer>()
         private var waiter: CancellableContinuation<LikeState>? = null
 
@@ -491,6 +740,9 @@ class SenseViewModelTest {
 
         override suspend fun setLike(variantId: String, liked: Boolean): LikeState {
             likeCalls.add(variantId to liked)
+            if (termsGate && !termsAccepted) {
+                throw ClientFailure.Http(HTTP_TERMS_REQUIRED, null)
+            }
             return when (val answer = answers.removeFirstOrNull()) {
                 is LikeAnswer.Of -> answer.state
                 is LikeAnswer.Err -> throw answer.failure
@@ -510,7 +762,10 @@ class SenseViewModelTest {
         }
 
         override suspend fun acceptTerms() {
-            throw AssertionError("the like toggle never accepts terms")
+            // The terms flow's own call — the like path never makes it: the
+            // server files the acceptance and the like gate opens.
+            termsAcceptCalls += 1
+            termsAccepted = true
         }
 
         override suspend fun thread(senseId: String): CommentThread {
@@ -519,6 +774,44 @@ class SenseViewModelTest {
 
         override suspend fun addComment(senseId: String, text: String): Comment {
             throw AssertionError("the like toggle never files a comment")
+        }
+    }
+
+    /** An in-memory [SessionCredentialStore]: the saved session a fresh
+     *  session owner starts from, and nothing else. */
+    private class FakeCredentialStore(private var stored: StoredSession?) : SessionCredentialStore {
+        override suspend fun read(backendKey: String): StoredSession? = stored
+
+        override suspend fun write(backendKey: String, session: StoredSession) {
+            stored = session
+        }
+
+        override suspend fun clear(backendKey: String) {
+            stored = null
+        }
+    }
+
+    /** The identity client the saved-session test is told about: every route
+     *  here would be a request, and the whole point is that a live stored
+     *  session is reused with none. */
+    private class UnusedIdentityClient : IdentityClient {
+        override suspend fun createAnonymous(): IssuedSession =
+            throw AssertionError("a live stored session needs no request")
+
+        override suspend fun current(credential: String): CurrentSession =
+            throw AssertionError("a live stored session needs no request")
+
+        override suspend fun googleNonce(credential: String): IssuedNonce =
+            throw AssertionError("a live stored session needs no request")
+
+        override suspend fun exchangeGoogle(credential: String, idToken: String): IssuedSession =
+            throw AssertionError("a live stored session needs no request")
+
+        override suspend fun restoreGoogle(credential: String, idToken: String): IssuedSession =
+            throw AssertionError("a live stored session needs no request")
+
+        override suspend fun deleteAccount(credential: String) {
+            throw AssertionError("a live stored session needs no request")
         }
     }
 
@@ -532,6 +825,31 @@ class SenseViewModelTest {
         /** The like's subject in the like tests: the directed variant (#151
          *  edge) the projection's first counterpart was projected through. */
         const val LIKED_VARIANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+
+        /** The account the harness's session owner reports by default, named
+         *  by its principal id — the saved account the relaunch test starts
+         *  from, too. */
+        const val ACCOUNT_KEY = "account-1"
+
+        /** A different account: the one the writer signs in as after the
+         *  account changed under the standing sense destination. */
+        const val OTHER_ACCOUNT_KEY = "account-2"
+
+        /** The backend key the saved-session test's owner reads its session
+         *  under. */
+        const val BACKEND_KEY = "backend-1"
+
+        /** The expiry of the saved live session: after the pinned clock's
+         *  instant, so the stored session is live and reused with no request. */
+        const val SAVED_EXPIRY = "2027-01-01T00:00:00Z"
+
+        /** The status of the server's missing-terms refusal on a like — the
+         *  403 `terms_required`, which the Android envelopeError set does not
+         *  carry, so it arrives as a bare status. */
+        const val HTTP_TERMS_REQUIRED = 403
+
+        /** The instant the saved-session test's clock is pinned to. */
+        fun pinnedClock(): Clock = Clock.fixed(Instant.parse("2026-06-01T00:00:00Z"), ZoneOffset.UTC)
 
         /** The projection the #151 fixture answers for [REQUESTED_SENSE]: its two
          *  approved German candidates, in the served order, with the edges that

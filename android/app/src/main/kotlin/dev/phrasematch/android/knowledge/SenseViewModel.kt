@@ -59,15 +59,19 @@ data class SenseScreenState(
 
     /** The server-confirmed like state of each counterpart's directed
      *  variant (#262), keyed by the counterpart's `assertionId` — the like's
-     *  subject, the #151 directed edge. A counterpart with no entry here is
-     *  shown unliked: the projection itself carries no like state, and the
-     *  only answer a like read gives is the one [SenseViewModel.toggleLike]
-     *  just made. */
+     *  subject, the #151 directed edge. The states belong to one account:
+     *  each is an answer that account's own successful [toggleLike] writes
+     *  earned, and a tap whose stored session names a different account
+     *  discards them before it decides anything, so a new account's first tap
+     *  on a row is a like, never an unlike of the previous account's work. A
+     *  counterpart with no entry here is shown unliked to the account that has
+     *  not liked it; the projection itself carries no like state. */
     val likeStates: Map<String, LikeState> = emptyMap(),
 
     /** The variant id whose like request is in flight, or null when no like
-     *  request runs. The screen disables the toggle whose id this is, and
-     *  [SenseViewModel.toggleLike] sends nothing while any request runs. */
+     *  request runs. One write slot: the screen disables every like toggle
+     *  while this is set, and [SenseViewModel.toggleLike] sends nothing while
+     *  any request runs. */
     val likePendingId: String? = null,
 
     /** What to tell the writer about a like toggle whose request failed. The
@@ -108,11 +112,22 @@ private const val SENSE_LOG_TAG = "PhraseMatchSense"
  * # Likes
  *
  * A like is one write on the #160 community route over the same backend, and
- * [toggleLike] is its only sender: an anonymous tap is refused here, before
- * any client call, and a signed-in tap sends exactly one [CommunityClient.setLike]
- * whose answer — the server's own [LikeState] — is what the toggle then shows.
- * A failed request changes no like state: the toggle keeps the state the last
- * successful answer gave it, and the failure is reported beside it.
+ * [toggleLike] is its only sender. The tap reserves its write slot first, then
+ * the account check runs against the session owner's *stored* session — so a
+ * saved live account is recognized on the first tap after a relaunch without a
+ * detour through Settings, taps that arrive while the check runs still produce
+ * at most one write, and an anonymous tap is refused before any client call,
+ * with the account-required state up. A signed-in tap sends exactly one
+ * [CommunityClient.setLike] whose answer — the server's own [LikeState] — is
+ * what the toggle then shows. A failed request changes no like state: the
+ * toggle keeps the state the last successful answer gave it, and the failure is
+ * reported beside it.
+ *
+ * Like state belongs to the account that earned it. A tap whose stored session
+ * names a different account than the one the current [SenseScreenState.likeStates]
+ * belongs to discards that state first, and a write's answer that lands after
+ * the account changed under it is discarded too: a changed account never shows
+ * the previous account's Liked labels and never unlikes its rows by accident.
  *
  * # Logging
  *
@@ -130,9 +145,13 @@ private const val SENSE_LOG_TAG = "PhraseMatchSense"
  * @param communityClient the #160 community route the like write runs on, or
  *  null when this session has no account owner at all — which is anonymous for
  *  every like: no tap ever reaches the client without one.
- * @param isSignedIn whether the writer holds an account session on this
- *  backend right now. Read on every like tap; false sends nothing and puts the
- *  screen's account-required state up instead.
+ * @param currentAccountKey the account the writer holds a session as on this
+ *  backend right now, named by its principal id, or null when the backend sees
+ *  no account session. The production wiring refreshes the session owner from
+ *  local storage before reading it, so a saved live account — and a changed
+ *  account — is recognized on the next tap without a detour through Settings.
+ *  Read on every like tap and once more when that tap's answer lands; a null
+ *  result sends nothing and puts the screen's account-required state up.
  * @param emitLog receives every line this type logs: progress only — situations,
  *  failure tokens and counts — never private writing.
  */
@@ -141,7 +160,7 @@ class SenseViewModel(
     private val senseId: String,
     private val targetLanguage: String,
     private val communityClient: CommunityClient?,
-    private val isSignedIn: () -> Boolean,
+    private val currentAccountKey: suspend () -> String?,
     private val emitLog: (String) -> Unit = { line -> Log.d(SENSE_LOG_TAG, line) },
 ) : ViewModel(), AutoCloseable {
 
@@ -164,6 +183,11 @@ class SenseViewModel(
 
     /** The job of the like request in flight, if any. */
     private var likeJob: Job? = null
+
+    /** The account — named by its principal id — that the current
+     *  [SenseScreenState.likeStates] belongs to: the account the last tap ran
+     *  under, or null when no like state belongs to an account yet. */
+    private var likeStateAccountKey: String? = null
 
     /** Ask for this sense's projection: the one read opening a sense earns.
      *
@@ -195,28 +219,33 @@ class SenseViewModel(
     /** Toggle the writer's like on the directed variant [variantId] (#262).
      *
      *  [variantId] is the counterpart's `assertionId` — the #151 directed
-     *  edge, the like's subject on the #160 route. An anonymous tap, or a tap
-     *  on a session with no community route at all, sends nothing: the state
-     *  says the account is required and the screen offers Settings. A tap
-     *  while another like request is still in flight sends nothing either —
-     *  one like is one request.
+     *  edge, the like's subject on the #160 route. The tap reserves its write
+     *  slot *first*: the account check that follows runs against the session
+     *  owner's stored session, and taps that arrive while that check runs — or
+     *  while another like request is in flight — send nothing, so repeated taps
+     *  produce at most one write.
+     *
+     *  An anonymous tap, or a tap on a session with no community route at all,
+     *  sends nothing: the state says the account is required and the screen
+     *  offers Settings.
      *
      *  A signed-in tap sends exactly one [CommunityClient.setLike] for the
      *  opposite of the state the toggle shows now, and the server's own
      *  [LikeState] answer is the only thing that changes what the toggle
      *  shows. A failure changes no like state — the toggle keeps the state
      *  the last successful answer gave it — and is reported as [FailureMapper]
-     *  categorises it, the same verdicts the read path gives. */
+     *  categorises it, the same verdicts the read path gives.
+     *
+     *  The like state belongs to one account: a tap whose stored session names
+     *  a different account than [SenseScreenState.likeStates] belongs to
+     *  discards that state before deciding, and an answer that lands after the
+     *  account changed under it is discarded with it. */
     fun toggleLike(variantId: String) {
         val current = _state.value
         if (current.likePendingId != null) return
-        val client = communityClient
-        if (client == null || !isSignedIn()) {
-            publish { it.copy(accountRequired = true) }
-            emitLog("like -> account required")
-            return
-        }
-        val liked = current.likeStates[variantId]?.liked == true
+        // Reserve the write slot before the account check, so a tap that
+        // arrives while the stored session is being read is refused here: one
+        // like is one request, and the screen disables every toggle meanwhile.
         publish {
             it.copy(
                 likePendingId = variantId,
@@ -224,25 +253,72 @@ class SenseViewModel(
                 likeFailure = null,
             )
         }
+        val client = communityClient
+        if (client == null) {
+            publish { it.copy(likePendingId = null, accountRequired = true) }
+            emitLog("like -> account required")
+            return
+        }
         likeJob = workScope.launch {
-            val state = try {
+            val accountKey = currentAccountKey()
+            if (accountKey == null) {
+                // Anonymous: no client call at all, and the account-required
+                // prompt with the reserved slot released.
+                publish { it.copy(likePendingId = null, accountRequired = true) }
+                emitLog("like -> account required")
+                return@launch
+            }
+            if (accountKey != likeStateAccountKey) {
+                // The account behind the screen changed: the previous account's
+                // like state says nothing about this account's rows, so it is
+                // discarded and this account starts from unliked.
+                publish { it.copy(likeStates = emptyMap(), likeFailure = null) }
+                likeStateAccountKey = accountKey
+            }
+            val liked = _state.value.likeStates[variantId]?.liked == true
+            val answer = try {
                 client.setLike(variantId, liked = !liked)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (failure: ClientFailure) {
                 val mapped = FailureMapper.from(failure)
-                publish { it.copy(likePendingId = null, likeFailure = mapped) }
-                emitLog("like -> failed retryable=${mapped.retryable}")
+                if (currentAccountKey() == likeStateAccountKey) {
+                    publish { it.copy(likePendingId = null, likeFailure = mapped) }
+                    emitLog("like -> failed retryable=${mapped.retryable}")
+                } else {
+                    discardStaleLikeState()
+                }
+                return@launch
+            }
+            if (currentAccountKey() != likeStateAccountKey) {
+                // The answer landed after the account changed under the write:
+                // it belongs to the previous account and is discarded.
+                discardStaleLikeState()
                 return@launch
             }
             publish {
                 it.copy(
                     likePendingId = null,
-                    likeStates = it.likeStates + (variantId to state),
+                    likeStates = it.likeStates + (variantId to answer),
                 )
             }
-            emitLog("like -> ok liked=${state.liked}")
+            emitLog("like -> ok liked=${answer.liked}")
         }
+    }
+
+    /** Drop the like state a late write result no longer belongs to: the
+     *  account changed under the request, so neither its answer nor the
+     *  previous account's states may decide this screen's next tap. */
+    private fun discardStaleLikeState() {
+        likeStateAccountKey = null
+        publish {
+            it.copy(
+                likePendingId = null,
+                likeStates = emptyMap(),
+                likeFailure = null,
+            )
+        }
+        emitLog("like -> discarded stale account state")
     }
 
     /** Cancel the read and the like request in flight, and stop this type

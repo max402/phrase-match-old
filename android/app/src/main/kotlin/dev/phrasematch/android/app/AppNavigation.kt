@@ -171,9 +171,12 @@ class CardEditorViewModelFactory(
  *
  *  The like write (#262) runs on the same backend's #160 community route —
  *  [OkHttpCommunityClient] over the session's own [AccountSessionManager], the
- *  owner of the credential the write authenticates with — and the writer is
- *  signed in exactly when that owner reports an account session. A session with
- *  no owner has no community route and no like: every tap is the anonymous one. */
+ *  owner of the credential the write authenticates with — and the tap's account
+ *  check refreshes that owner from local storage before reading its state, so a
+ *  saved live account is recognized on the first tap after a relaunch without a
+ *  detour through Settings, and a changed account is recognized on the next tap.
+ *  A session with no owner has no community route and no like: every tap is the
+ *  anonymous one. */
 class SenseViewModelFactory(
     private val endpoint: BackendEndpoint,
     private val senseId: String,
@@ -190,7 +193,22 @@ class SenseViewModelFactory(
             communityClient = account?.let {
                 OkHttpCommunityClient(ClientConfiguration(endpoint), it)
             },
-            isSignedIn = { account?.state?.value == AccountState.SignedIn },
+            currentAccountKey = {
+                val owner = account
+                if (owner == null) {
+                    null
+                } else {
+                    // Re-read the stored session before deciding anything: a
+                    // fresh owner starts Anonymous, and a saved live account
+                    // must not wait for a Settings visit to be recognized.
+                    owner.refresh()
+                    if (owner.state.value == AccountState.SignedIn) {
+                        owner.session().principalId
+                    } else {
+                        null
+                    }
+                }
+            },
         ) as T
 }
 
