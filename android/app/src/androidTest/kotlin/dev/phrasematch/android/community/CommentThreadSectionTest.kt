@@ -42,6 +42,12 @@ import org.junit.runner.RunWith
  *   of the input;
  * - AC5: the terms dialog shows the `terms_development_text` string and
  *   `terms.accept`.
+ *
+ * The report path (GH-265) is covered by reportDialogOffersThreeReasons —
+ * tapping `comment.report.<id>` shows the spam, abuse and other choices —
+ * with the two verdicts the dialog shows (`report.sent`, `report.error`) and
+ * the anonymous tap that leaves the `account.required` note pinned beside
+ * them.
  * The other cases prove the section's remaining read states — the read in
  * progress, the empty answer, the failure with its Retry — the served order
  * the list keeps, and the signed-in writer's row posting the draft it shows.
@@ -64,6 +70,11 @@ class CommentThreadSectionTest {
         val accepts = AtomicInteger()
         val dismissals = AtomicInteger()
         val retries = AtomicInteger()
+
+        /** Every report the section asked for, as the comment id and the
+         *  chosen reason. */
+        val reports = CopyOnWriteArrayList<Pair<Long, ReportReason>>()
+        val reportDismissals = AtomicInteger()
     }
 
     /** Render [CommentThreadSection] over an immutable state, counting every
@@ -77,6 +88,8 @@ class CommentThreadSectionTest {
                 onRetry = { callbacks.retries.incrementAndGet() },
                 onDraftChange = { text -> callbacks.drafts += text },
                 onDismissTerms = { callbacks.dismissals.incrementAndGet() },
+                onReport = { commentId, reason -> callbacks.reports += commentId to reason },
+                onDismissReport = { callbacks.reportDismissals.incrementAndGet() },
             )
         }
     }
@@ -295,6 +308,114 @@ class CommentThreadSectionTest {
         composeRule.onNodeWithTag("comment.send").assertIsDisplayed().assertIsNotEnabled()
         composeRule.onNodeWithTag("comment.send").performClick()
         assertEquals(0, callbacks.sends.size)
+    }
+
+    // ---- AC5 (#265): the report dialog offers the three reasons ----------
+
+    @Test
+    fun reportDialogOffersThreeReasons() {
+        val callbacks = Callbacks()
+        showSection(
+            CommentThreadState(
+                thread = CommentThread(items = listOf(OLDER_COMMENT), nextBefore = null),
+                signedIn = true,
+            ),
+            callbacks,
+        )
+
+        // Every comment carries its own report control; tapping it is the
+        // section's one act and it opens the dialog.
+        composeRule.onNodeWithTag("comment.report.${OLDER_COMMENT.id}").assertIsDisplayed()
+        composeRule.onNodeWithTag("report.dialog").assertDoesNotExist()
+        composeRule.onNodeWithTag("comment.report.${OLDER_COMMENT.id}").performClick()
+
+        // The dialog shows the three reasons the report route reads, each by
+        // its exact string, and nothing else's verdict — no attempt has been
+        // made, so no `report.sent` and no `report.error`.
+        composeRule.onNodeWithTag("report.dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("report.reason.spam").assertIsDisplayed()
+        composeRule.onNodeWithTag("report.reason.abuse").assertIsDisplayed()
+        composeRule.onNodeWithTag("report.reason.other").assertIsDisplayed()
+        composeRule.onNodeWithText("Spam").assertIsDisplayed()
+        composeRule.onNodeWithText("Abuse").assertIsDisplayed()
+        composeRule.onNodeWithText("Other").assertIsDisplayed()
+        composeRule.onNodeWithTag("report.sent").assertDoesNotExist()
+        composeRule.onNodeWithTag("report.error").assertDoesNotExist()
+        assertEquals(0, callbacks.reports.size)
+
+        // Choosing a reason is the host's action for this comment — the
+        // request behind it (and the retry after a failure) is pinned by
+        // CommentThreadViewModelTest.failedReportCanBeRetried.
+        composeRule.onNodeWithTag("report.reason.abuse").performClick()
+        assertEquals(listOf(OLDER_COMMENT.id to ReportReason.ABUSE), callbacks.reports)
+    }
+
+    @Test
+    fun reportVerdictsComeFromTheState() {
+        val sentCallbacks = Callbacks()
+        showSection(
+            CommentThreadState(
+                thread = CommentThread(items = listOf(OLDER_COMMENT), nextBefore = null),
+                signedIn = true,
+                reportSent = true,
+            ),
+            sentCallbacks,
+        )
+        composeRule.onNodeWithTag("comment.report.${OLDER_COMMENT.id}").performClick()
+
+        // A landed report — a 201 new answer or a 200 repeat alike — is said
+        // in the dialog with the `report.sent` string.
+        composeRule.onNodeWithTag("report.sent").assertIsDisplayed()
+        composeRule.onNodeWithText("Report sent. Thank you.").assertIsDisplayed()
+        composeRule.onNodeWithTag("report.error").assertDoesNotExist()
+    }
+
+    @Test
+    fun aFailedReportShowsTheErrorBesideTheReasons() {
+        val failedCallbacks = Callbacks()
+        showSection(
+            CommentThreadState(
+                thread = CommentThread(items = listOf(OLDER_COMMENT), nextBefore = null),
+                signedIn = true,
+                reportFailure = MobileFailure.Unreachable,
+            ),
+            failedCallbacks,
+        )
+        composeRule.onNodeWithTag("comment.report.${OLDER_COMMENT.id}").performClick()
+
+        // The failure's verdict is the `report.error` string beside the
+        // three reasons: choosing one again is the retry, and the reasons
+        // stay pressable.
+        composeRule.onNodeWithTag("report.error").assertIsDisplayed()
+        composeRule.onNodeWithText("The report could not be sent. Choose a reason again to retry.")
+            .assertIsDisplayed()
+        composeRule.onNodeWithTag("report.reason.spam").assertIsDisplayed()
+        composeRule.onNodeWithTag("report.reason.spam").performClick()
+        assertEquals(listOf(OLDER_COMMENT.id to ReportReason.SPAM), failedCallbacks.reports)
+    }
+
+    @Test
+    fun anAnonymousTapOnReportLeavesTheAccountRequiredNote() {
+        val callbacks = Callbacks()
+        showSection(
+            CommentThreadState(
+                thread = CommentThread(items = listOf(OLDER_COMMENT), nextBefore = null),
+                signedIn = false,
+            ),
+            callbacks,
+        )
+
+        // The account-required note stands in for the input the whole time,
+        // and it is still there after the tap: the section sends nothing
+        // itself — the tap is the host's action, and the view model answers
+        // an anonymous one with the same note and no client call
+        // (CommentThreadViewModelTest.anonymousReportSendsNothing).
+        composeRule.onNodeWithTag("account.required").assertIsDisplayed()
+        composeRule.onNodeWithTag("comment.report.${OLDER_COMMENT.id}").performClick()
+        composeRule.onNodeWithTag("report.reason.spam").performClick()
+
+        assertEquals(listOf(OLDER_COMMENT.id to ReportReason.SPAM), callbacks.reports)
+        composeRule.onNodeWithTag("account.required").assertIsDisplayed()
     }
 
     private companion object {

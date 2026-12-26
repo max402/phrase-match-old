@@ -698,6 +698,8 @@ private fun SenseDestination(
                     onAcceptTerms = threadViewModel::acceptTerms,
                     onDismissTerms = threadViewModel::dismissTerms,
                     onRetryThread = threadViewModel::retry,
+                    onReport = threadViewModel::report,
+                    onDismissReport = threadViewModel::dismissReport,
                 )
             }
         }

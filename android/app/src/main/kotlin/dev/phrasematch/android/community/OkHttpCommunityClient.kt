@@ -34,9 +34,10 @@ import okhttp3.Response
 //   are not in the Android envelopeError set, so those refusals are
 //   classified by their HTTP status, never by the envelope code;
 // - a success that is not the route's exact status (204 for the acceptance,
-//   200 for the like and the thread read, 201 for the comment POST), a body
-//   missing a required field, an unknown extra field, or an undecodable body
-//   is [ClientFailure.InvalidResponse];
+//   200 for the like and the thread read, 201 for the comment POST, and 200
+//   or 201 for the report, whose new and repeat answers are both success), a
+//   body missing a required field, an unknown extra field, or an undecodable
+//   body is [ClientFailure.InvalidResponse];
 // - the operation runs under the configuration's request deadline; expiry is
 //   [ClientFailure.Timeout], and an outer cancellation of the calling
 //   coroutine propagates unchanged.
@@ -136,6 +137,40 @@ class OkHttpCommunityClient(
         }
     }
 
+    override suspend fun report(target: ReportTarget, reason: ReportReason) {
+        val credential = sessions.session().credential
+        // The body is exactly {"targetType":…,"targetId":…,"reason":…} — the
+        // three strings' worth of fields the #162 route reads, nothing else.
+        val bytes = WIRE_JSON
+            .encodeToString(
+                ReportBody.serializer(),
+                ReportBody(target.type.wire, target.id, reason.wire),
+            )
+            .toByteArray(Charsets.UTF_8)
+        val request = Request.Builder()
+            .url(exchange.pathUrl(REPORTS_PATH))
+            .header("Accept", "application/json")
+            .header("Authorization", bearer(credential))
+            .post(OneShotJsonBody(bytes))
+            .build()
+        sendWithInvalidation(credential, request) { response ->
+            response.use {
+                // A new report answers 201 and a repeat by the same account
+                // answers 200 with the stored row; both carry
+                // {reportId, status} and both are success — the app acts on
+                // the status alone, and the row is decoded only to verify the
+                // route's exact shape.
+                if (!response.isSuccessful) {
+                    throw ClientFailure.Http(response.code, exchange.readError(response))
+                }
+                if (response.code != HTTP_OK && response.code != HTTP_CREATED) {
+                    throw ClientFailure.InvalidResponse
+                }
+                WIRE_JSON.decodeFromString(ReportResponseWire.serializer(), response.body.string())
+            }
+        }
+    }
+
     // ---- the 401 rule ---------------------------------------------------------
 
     /** Runs one authenticated request and, when the backend answers 401,
@@ -169,6 +204,12 @@ class OkHttpCommunityClient(
     private data class CommentBody(val body: String)
 
     @Serializable
+    private data class ReportBody(val targetType: String, val targetId: String, val reason: String)
+
+    @Serializable
+    private data class ReportResponseWire(val reportId: Long, val status: String)
+
+    @Serializable
     private data class LikeStateWire(val liked: Boolean, val count: Long)
 
     @Serializable
@@ -187,6 +228,7 @@ class OkHttpCommunityClient(
         const val TERMS_ACCEPTANCE_PATH = "api/v1/terms/acceptance"
         const val VARIANTS_PATH = "api/v1/variants"
         const val SENSES_PATH = "api/v1/senses"
+        const val REPORTS_PATH = "api/v1/reports"
 
         /** The development terms id the merged acceptance route offers. */
         const val DEVELOPMENT_TERMS_ID = "dev-1"

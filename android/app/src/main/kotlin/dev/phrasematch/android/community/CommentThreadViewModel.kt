@@ -41,6 +41,11 @@ import kotlinx.coroutines.launch
 // - [termsDialog] is the backend's missing-terms refusal (HTTP 403): the
 //   dialog is up, and accepting it runs acceptTerms and then sends the kept
 //   draft exactly once.
+// - [reporting], [reportSent] and [reportFailure] are the report path (#265):
+//   [report] files one chosen reason against one comment for a signed-in
+//   writer — an anonymous tap sends nothing — and the two verdicts are what
+//   the report dialog shows while it is up. Choosing a reason again after a
+//   failure is the retry.
 
 /** The whole state of one sense's comment thread section. */
 data class CommentThreadState(
@@ -69,6 +74,18 @@ data class CommentThreadState(
 
     /** Whether the terms dialog is up after a missing-terms refusal. */
     val termsDialog: Boolean = false,
+
+    /** Whether a report is in flight. */
+    val reporting: Boolean = false,
+
+    /** Whether the caller's last report landed — the report dialog says so
+     *  with `report.sent` while it is up, and a new attempt clears it. */
+    val reportSent: Boolean = false,
+
+    /** The failure from reporting, in the form [MobileFailure] gives it: the
+     *  dialog says it with `report.error`, and choosing a reason again — the
+     *  retry — clears it before it sends. */
+    val reportFailure: MobileFailure? = null,
 )
 
 /** The log tag every comment-thread transition is reported under. */
@@ -229,6 +246,34 @@ class CommentThreadViewModel(
         publish { it.copy(termsDialog = false) }
     }
 
+    /** File [reason] against the comment with id [commentId] (#265, the #162
+     *  report route).
+     *
+     *  An anonymous tap sends nothing at all: the account-required note the
+     *  section already shows is the ask, and no client call leaves. While a
+     *  report is in flight a second tap sends nothing. Every attempt starts
+     *  clean — the previous verdict, sent or failed, is cleared before the
+     *  request leaves — and a failure lands as [reportFailure]: choosing a
+     *  reason again is the retry, and it sends again. */
+    fun report(commentId: Long, reason: ReportReason) {
+        val current = _state.value
+        if (!current.signedIn) {
+            // The account-required note is the ask; nothing is sent to the
+            // backend, which would only answer 401 for an anonymous session.
+            emitLog("report -> account required")
+            return
+        }
+        if (current.reporting) return
+        publish { it.copy(reporting = true, reportSent = false, reportFailure = null) }
+        workScope.launch { runReport(commentId, reason) }
+    }
+
+    /** Close the report dialog: the verdict it showed — a landed report or a
+     *  failure — is spent, and the next dialog opens clean. */
+    fun dismissReport() {
+        publish { it.copy(reportSent = false, reportFailure = null) }
+    }
+
     /** Cancel the read in flight and stop this type starting another. This is
      *  the teardown [onCleared] runs, exposed so a caller that owns the
      *  lifetime by hand — a JVM test — can end the work it started. */
@@ -316,6 +361,25 @@ class CommentThreadViewModel(
             )
         }
         emitLog("comment send -> ok")
+    }
+
+    /** File the report and report what came back. A success is [reportSent] —
+     *  a 200 repeat is the same success as a 201 new report, because the
+     *  client already treats both as success — and any failure lands beside
+     *  the dialog as [reportFailure], where choosing a reason again retries. */
+    private suspend fun runReport(commentId: Long, reason: ReportReason) {
+        try {
+            client.report(ReportTarget(ReportTargetType.COMMENT, commentId.toString()), reason)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: ClientFailure) {
+            val mapped = FailureMapper.from(failure)
+            publish { it.copy(reporting = false, reportSent = false, reportFailure = mapped) }
+            emitLog("report -> failed${mapped.logTokenSuffix()}")
+            return
+        }
+        publish { it.copy(reporting = false, reportSent = true, reportFailure = null) }
+        emitLog("report -> ok comment=$commentId")
     }
 
     /** Publish one whole section state. Every mutation of [_state] runs here,

@@ -36,9 +36,28 @@ data class Comment(
  *  or null when this page reached the end of the thread. */
 data class CommentThread(val items: List<Comment>, val nextBefore: Long?)
 
-/** Contributes to the community over the #160 routes: accepts the
- *  development terms, sets or removes the caller's like on a directed
- *  variant, reads a sense's comment thread, and files a comment. Failures
+/** The kind of thing a report is filed against, with the wire value the
+ *  #162 route reads (#265, part of #4). */
+enum class ReportTargetType(val wire: String) {
+    COMMENT("comment"),
+    SENSE("sense"),
+}
+
+/** What a report is filed against: the target's kind and its id — a comment
+ *  by its decimal cursor, a sense by its dashed UUID, as opaque wire text. */
+data class ReportTarget(val type: ReportTargetType, val id: String)
+
+/** Why a target is reported, with the wire value the #162 route reads. */
+enum class ReportReason(val wire: String) {
+    SPAM("spam"),
+    ABUSE("abuse"),
+    OTHER("other"),
+}
+
+/** Contributes to the community over the #160 routes and the #162 report
+ *  route: accepts the development terms, sets or removes the caller's like
+ *  on a directed variant, reads a sense's comment thread, files a comment,
+ *  and reports a target. Failures
  *  surface as [dev.phrasematch.android.network.ClientFailure] — a
  *  non-success status as [dev.phrasematch.android.network.ClientFailure.Http],
  *  a success that does not carry the route's exact shape as
@@ -72,4 +91,11 @@ interface CommunityClient {
     /** POST /api/v1/senses/{senseId}/comments: files [text] as the caller's
      *  comment on the sense's thread and answers the stored comment. */
     suspend fun addComment(senseId: String, text: String): Comment
+
+    /** POST /api/v1/reports (#265, the #162 route): files the caller's report
+     *  of [target] for [reason]. A new report answers 201 and the same account
+     *  reporting the same target again answers 200 with the stored row — both
+     *  are success, and the route's answer carries no fact the caller acts on,
+     *  so this method ends without a value. */
+    suspend fun report(target: ReportTarget, reason: ReportReason)
 }

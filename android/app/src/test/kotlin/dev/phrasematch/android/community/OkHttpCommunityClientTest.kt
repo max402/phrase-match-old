@@ -40,7 +40,10 @@ import org.junit.Test
 // `terms_required` codes stay outside the envelopeError decoding, so those
 // refusals are classified by their HTTP status; plus the wrong-status and
 // unknown-field strictness and a recognized envelope code riding along on a
-// non-success status.
+// non-success status. The report route (GH-265) is covered by
+// reportSendsTargetAndReason and repeatedReportIsSuccess: one authenticated
+// POST carrying the contract's three fields, and both the 201 new and the
+// 200 repeat answers treated as success.
 //
 // The session is a real AccountSessionManager over a fake store holding one
 // live account session, and every collaborator call — store reads and clears,
@@ -207,6 +210,46 @@ class OkHttpCommunityClientTest {
 
         assertEquals(emptyList<Comment>(), page.items)
         assertNull(page.nextBefore)
+        assertEquals(1, server.requestCount)
+    }
+
+    // ---- the report (#265): one authenticated POST; 200 and 201 succeed -----
+
+    @Test
+    fun reportSendsTargetAndReason() = runBlocking {
+        // A new report answers 201 with the stored row.
+        server.enqueue(jsonResponse(201, """{"reportId":5,"status":"pending"}"""))
+
+        client().report(ReportTarget(ReportTargetType.COMMENT, "c1"), ReportReason.SPAM)
+
+        val request = takeRequest()
+        // One POST to the #162 route under the endpoint's prefix, the Bearer
+        // credential, and the body is exactly the three fields, in the
+        // contract's order.
+        assertEquals("POST", request.method)
+        assertEquals("/pm/api/v1/reports", request.url.encodedPath)
+        assertEquals("Bearer $CREDENTIAL", request.getHeader("Authorization"))
+        assertEquals("""{"targetType":"comment","targetId":"c1","reason":"spam"}""", request.body.readUtf8())
+        assertEquals("application/json", request.getHeader("Content-Type"))
+
+        // One request: no retries and no follow-up calls, and the credential
+        // came from the stored session with a single store read.
+        assertEquals(1, server.requestCount)
+        assertEquals(listOf("store read $BACKEND_KEY"), trace)
+    }
+
+    @Test
+    fun repeatedReportIsSuccess() = runBlocking {
+        // The same account reporting the same target again answers 200 with
+        // the stored row — a success, not a refusal: the call simply returns.
+        server.enqueue(jsonResponse(200, """{"reportId":5,"status":"pending"}"""))
+
+        client().report(ReportTarget(ReportTargetType.COMMENT, "c1"), ReportReason.ABUSE)
+
+        val request = takeRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/pm/api/v1/reports", request.url.encodedPath)
+        assertEquals("""{"targetType":"comment","targetId":"c1","reason":"abuse"}""", request.body.readUtf8())
         assertEquals(1, server.requestCount)
     }
 
