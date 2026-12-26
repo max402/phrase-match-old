@@ -19,11 +19,13 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
@@ -73,10 +75,12 @@ import okhttp3.ResponseBody
 // failure.
 //
 // The durable-job exchange (GH-285, [LookupTransport.Jobs]) is the same
-// streaming exchange with two calls instead of one — the submit and the events
-// stream — under one deadline, one collector cancellation, one failure typing
-// and the idempotency-key rule the owner settled on #152; the request-stream
-// path above is untouched and stays the default until #170.
+// streaming exchange with the submit and the events stream, where the events
+// call is replayed from its `Last-Event-ID` cursor when a stream ends before
+// its terminal event (#172) — all of it under one deadline, one collector
+// cancellation and one failure typing, plus the idempotency-key rule the owner
+// settled on #152; the request-stream path above is untouched and stays the
+// default until #170.
 
 /** The OkHttp-backed [PhraseMatchClient]: [configuration] decides the endpoint
  *  and the two operation budgets, [httpClient] is the transport they are
@@ -106,8 +110,10 @@ class OkHttpPhraseMatchClient(
      *  left behind and re-attaches to the job that key names, while a finished
      *  attempt — a delivered terminal event or any non-2xx answer — discards
      *  it, so the next collection draws a new one. In memory and thread-safe
-     *  only: reconnecting, persisting job ids and surviving process death are
-     *  #172's. */
+     *  only: a dropped events stream is resumed inside one collection (#172)
+     *  from the cursor that collection keeps, not from this map, which decides
+     *  nothing but the submit's key; persisting a job id or surviving process
+     *  death is neither ticket's. */
     private val idempotencyKeys = ConcurrentHashMap<String, String>()
 
     override suspend fun history(limit: Int, before: String?): HistoryPage =
@@ -164,25 +170,37 @@ class OkHttpPhraseMatchClient(
 
     /** The events call of one job (GH-285): the same Bearer credential as the
      *  submit — ownership of the job is proved by the token that submitted it —
-     *  and the stream requested by name. */
-    private fun jobEventsRequest(jobId: String, token: String): Request {
+     *  and the stream requested by name.
+     *
+     *  #172 adds the cursor: [lastEventId] is everything the previous connection
+     *  of this collection processed, so the answer starts one event later
+     *  (contract §5: "I have everything through n; send n+1 onward"). A first
+     *  connection — and a reconnect after a stream that carried no ids — sends
+     *  no cursor, which §5 reads as the whole log. */
+    private fun jobEventsRequest(jobId: String, token: String, lastEventId: String?): Request {
         val url = configuration.endpoint.baseUrl.newBuilder()
             .addEncodedPathSegments("$LOOKUP_JOBS_PATH/$jobId/events")
             .build()
-        return Request.Builder()
+        val builder = Request.Builder()
             .url(url)
             .header("Accept", EVENT_STREAM)
             .header("Authorization", "Bearer $token")
             .get()
-            .build()
+        if (lastEventId != null) builder.header(LAST_EVENT_ID_HEADER, lastEventId)
+        return builder.build()
     }
 
     // ---- the durable-job exchange -----------------------------------------------
 
     /** One collection of one durable-job lookup (GH-285): the submit and the
      *  events stream, one cancellable exchange under one [ClientConfiguration.
-     *  lookupDeadline], with the same failure typing, no-redirect and no-retry
-     *  policy the request-stream exchange runs on.
+     *  lookupDeadline], with the same failure typing and the same no-redirect,
+     *  no-cache and no-connection-retry policy the request-stream exchange runs
+     *  on — plus #172's replay of the events call: a stream that ends before its
+     *  terminal event, or a connection or read that breaks, is followed by
+     *  another events GET for the same job from the cursor this collection
+     *  keeps, at most [MAX_RECONNECTS] times and [RECONNECT_WAIT] apart, all
+     *  inside this one deadline and this one collector cancellation.
      *
      *  The idempotency key's lifecycle is the owner's (decision on #152 "Q1
      *  A"): the collection draws a fresh random key unless an unfinished
@@ -206,7 +224,9 @@ class OkHttpPhraseMatchClient(
         val currentCall = AtomicReference<Call?>(null)
         val reader = launch(Dispatchers.IO) {
             // A cancelled collector throws out of here, so the key stays: the
-            // job may still be running.
+            // job may still be running. Otherwise this is the last word of the
+            // whole collection — [runJobExchange] reports only what its final
+            // events connection ended as, not what the first one did (#172).
             val failure = typedOutcome(started) {
                 runJobExchange(jobs, body, key, started, currentCall)
             }
@@ -231,10 +251,12 @@ class OkHttpPhraseMatchClient(
      *  [ClientConfiguration.lookupDeadline] — measured from this collection's
      *  start — so a submit that consumed most of the budget cannot hand the
      *  events call a fresh one, and the elapsed-time checks here and in
-     *  [sendEvents] close the gaps between and inside the calls. The submit
-     *  answers 201 or 200 with the status document, of which only the UUID
-     *  jobId is used; any other status is the typed refusal it is, and a
-     *  2xx whose document carries no UUID jobId violated the contract. */
+     *  [sendEvents] close the gaps between and inside the calls, the reconnect
+     *  waits included. The submit answers 201 or 200 with the status document,
+     *  of which only the UUID jobId is used; any other status is the typed
+     *  refusal it is, and a 2xx whose document carries no UUID jobId violated
+     *  the contract. The events call is the only call this exchange repeats
+     *  (#172), and only ever from a cursor: see [streamOnce]. */
     private suspend fun ProducerScope<LookupEvent>.runJobExchange(
         jobs: LookupTransport.Jobs,
         body: OneShotJsonBody,
@@ -263,19 +285,84 @@ class OkHttpPhraseMatchClient(
             }
         }
 
-        val eventsRemaining = configuration.lookupDeadline - started.elapsedNow()
-        if (eventsRemaining <= Duration.ZERO) throw ClientFailure.Timeout
-        val eventsCall = streamClientFor(eventsRemaining)
-            .newCall(jobEventsRequest(jobId, token))
-        currentCall.set(eventsCall)
-        awaitHeaderBlock(eventsCall).use { response ->
-            requireEventStream(response)
-            sendEvents(response.body, started)
+        // The events phase, with #172's reconnects: one order guard and one
+        // cursor across every connection of this collection and a fresh parser
+        // per connection, so resuming repeats nothing the collector already
+        // saw and re-runs no order rule. At most [MAX_RECONNECTS] replays,
+        // [RECONNECT_WAIT] apart, and only for a stream that stopped or a
+        // connection that broke: a refusal, a contract violation, the deadline
+        // or a collector that went away ends the collection here, and the
+        // submit is never repeated.
+        val sequence = LookupSequence()
+        val cursor = ReplayCursor()
+        var reconnects = 0
+        while (true) {
+            val attempt = runCatching {
+                streamOnce(jobId, token, cursor, started, currentCall, sequence)
+            }
+            val failure = attempt.exceptionOrNull() ?: return
+            // A collector that went away outranks whatever the last attempt
+            // ended as, exactly as [typedOutcome] ranks it above the deadline.
+            if (!coroutineContext.isActive) {
+                throw CancellationException("the lookup was cancelled", failure)
+            }
+            // The deadline outranks the stream's own outcome too, and it is
+            // never answered by another connection.
+            if (started.elapsedNow() >= configuration.lookupDeadline) throw ClientFailure.Timeout
+            val interrupted = failure is SseIncompleteException ||
+                (failure is IOException && classify(failure) != ClientFailure.Timeout)
+            if (!interrupted || reconnects == MAX_RECONNECTS) throw failure
+            // The wait between connections is part of the same budget: one that
+            // cannot finish inside what is left is not taken, and what is left
+            // of the deadline is what this collection reports.
+            if (configuration.lookupDeadline - started.elapsedNow() <= RECONNECT_WAIT) {
+                throw ClientFailure.Timeout
+            }
+            reconnects += 1
+            delay(RECONNECT_WAIT)
         }
     }
 
-    /** [streamClient] re-armed with one exchange's remaining budget, keeping
-     *  the no-redirect, no-cache and no-retry policy it was built with. */
+    /** One events connection of one job: its header block, the stream check, and
+     *  its frames, delivered through the [sequence] this collection keeps and
+     *  recorded in the [cursor] it keeps, so the next connection starts where
+     *  this one stopped. A new parser per connection is the only state that
+     *  ends with the connection.
+     *
+     *  Throws whatever this attempt ended as and leaves it to [runJobExchange]
+     *  to say whether another connection may follow: [ClientFailure.Http] for a
+     *  status that is not a success, [ClientFailure.InvalidResponse] for a
+     *  success that is not this contract's stream or a status document that
+     *  broke it, [SseProtocolException] for a frame or an order that broke the
+     *  contract, [SseIncompleteException] for a stream that reached its end
+     *  before its terminal event, an [IOException] for a connection or read
+     *  that broke, and [ClientFailure.Timeout] when the budget is already
+     *  spent. */
+    private suspend fun ProducerScope<LookupEvent>.streamOnce(
+        jobId: String,
+        token: String,
+        cursor: ReplayCursor,
+        started: TimeMark,
+        currentCall: AtomicReference<Call?>,
+        sequence: LookupSequence,
+    ) {
+        val remaining = configuration.lookupDeadline - started.elapsedNow()
+        if (remaining <= Duration.ZERO) throw ClientFailure.Timeout
+        val eventsCall = streamClientFor(remaining)
+            .newCall(jobEventsRequest(jobId, token, cursor.lastEventId))
+        currentCall.set(eventsCall)
+        awaitHeaderBlock(eventsCall).use { response ->
+            requireEventStream(response)
+            sendEvents(response.body, started, sequence, cursor)
+        }
+    }
+
+    /** [streamClient] re-armed with what is left of one collection's budget,
+     *  keeping the no-redirect, no-cache and no-retry policy it was built with.
+     *  Every events connection of one collection is armed with the budget left
+     *  when that connection starts (#172), so [ClientConfiguration.lookupDeadline]
+     *  stays one budget for the submit, every connection and the waits between
+     *  them. */
     private fun streamClientFor(remaining: Duration): OkHttpClient =
         streamClient.newBuilder()
             .callTimeout(remaining)
@@ -316,10 +403,14 @@ class OkHttpPhraseMatchClient(
      *  the typed failure it ended as, or cleanly when its terminal event was
      *  delivered. */
     private suspend fun ProducerScope<LookupEvent>.readExchange(call: Call, started: TimeMark) {
+        // This exchange is one connection that is never repeated, so its order
+        // guard and its cursor live and die with it — and a stream this route
+        // answers carries no event ids at all, so the cursor stays empty.
+        val sequence = LookupSequence()
         val failure = typedOutcome(started) {
             awaitHeaderBlock(call).use { response ->
                 requireEventStream(response)
-                sendEvents(response.body, started)
+                sendEvents(response.body, started, sequence, ReplayCursor())
             }
         }
         close(failure)
@@ -376,16 +467,24 @@ class OkHttpPhraseMatchClient(
         }
 
     /** Reads [body] incrementally, [send]s every contract event in stream order,
-     *  and returns after the first valid terminal event.
+     *  and returns after the first valid terminal event or at the stream's end.
      *
-     *  The parser and the sequence guard belong to this stream alone: both hold
-     *  state across reads, and two collections of one Flow must not share them.
-     *  [started] is when this collection began — the lookup deadline is measured
-     *  from it for the whole exchange, so a server that keeps bytes arriving
-     *  cannot reset the budget the way an idle timeout resets. */
-    private suspend fun ProducerScope<LookupEvent>.sendEvents(body: ResponseBody, started: TimeMark) {
+     *  The parser belongs to this stream alone: it holds state across reads, and
+     *  two connections — or two collections of one Flow — must not share one.
+     *  [sequence] and [cursor] are the opposite: the durable-job exchange hands
+     *  the same pair to every connection of one collection (#172), so a stream
+     *  that resumes where the last one stopped repeats no event and re-runs no
+     *  order rule. [started] is when this collection began — the lookup deadline
+     *  is measured from it for the whole exchange, connections and the waits
+     *  between them included, so a server that keeps bytes arriving cannot reset
+     *  the budget the way an idle timeout resets. */
+    private suspend fun ProducerScope<LookupEvent>.sendEvents(
+        body: ResponseBody,
+        started: TimeMark,
+        sequence: LookupSequence,
+        cursor: ReplayCursor,
+    ) {
         val parser = SseParser()
-        val sequence = LookupSequence()
         val source = body.source()
         stream@ while (true) {
             if (started.elapsedNow() >= configuration.lookupDeadline) {
@@ -398,9 +497,15 @@ class OkHttpPhraseMatchClient(
             if (!source.request(1L)) break
             val chunk = source.buffer.readByteArray(minOf(source.buffer.size, CHUNK_BYTES))
             for (frame in parser.feed(chunk)) {
-                // Unknown event names decode to null and are skipped; a known
-                // name that the frame or order rules reject throws before any of
-                // that frame can reach the collector.
+                // The cursor has the first word on every frame: a frame another
+                // connection of this collection already processed is dropped
+                // before it can reach the order guard, where its second copy
+                // would look like a forbidden order.
+                if (cursor.alreadyProcessed(frame.id)) continue
+                // Unknown event names decode to null and are skipped — their ids
+                // counted all the same, so a stream that dropped after one is
+                // resumed past it. A known name that the frame or order rules
+                // reject throws before any of that frame can reach the collector.
                 val event = frame.decodeEvent() ?: continue
                 sequence.accept(event)
                 send(event)
@@ -408,8 +513,10 @@ class OkHttpPhraseMatchClient(
             }
         }
         // The stream's end. A pending frame whose dispatching blank line never
-        // arrived was discarded by the parser, and the guard turns a stream that
-        // stopped before its terminal event into SseIncompleteException.
+        // arrived was discarded by the parser — its id was never processed, so
+        // the cursor still stops at the last frame that arrived whole — and the
+        // guard turns a stream that stopped before its terminal event into
+        // SseIncompleteException.
         parser.finish()
         sequence.finish()
     }
@@ -489,7 +596,20 @@ class OkHttpPhraseMatchClient(
          *  it asks for and the media type a success must carry. */
         const val EVENT_STREAM = "text/event-stream"
 
+        /** The resume cursor of the events call (contract §5): everything the
+         *  connection before this one processed, so the answer starts one event
+         *  later. #172; absent on a first connection. */
+        const val LAST_EVENT_ID_HEADER = "Last-Event-ID"
+
         const val CHUNK_BYTES = 8192L
+
+        /** #172: how many times one collection may ask the same job for its
+         *  events again after a connection ended without its terminal event. */
+        const val MAX_RECONNECTS = 3
+
+        /** #172: the pause between two events connections of one collection,
+         *  paid out of the same lookup budget those connections run under. */
+        val RECONNECT_WAIT = 1.seconds
     }
 }
 
@@ -515,6 +635,48 @@ sealed interface LookupTransport {
      *  and its suspension is inside the collection's deadline and
      *  cancellation. */
     class Jobs(val deviceToken: suspend () -> String) : LookupTransport
+}
+
+/** Where one collection of the durable-job exchange has got to (#172): the id of
+ *  the last frame it processed, kept both exactly as the backend wrote it — the
+ *  cursor a reconnecting events call sends back as `Last-Event-ID`, which the
+ *  contract reads as "I have everything through this number" (§5) — and as that
+ *  number, so a frame arriving with a number this collection already passed can
+ *  be recognised as the replay it is.
+ *
+ *  One per collection, not per connection, and every processed frame counts:
+ *  including the `progress` frames the collector never saw, since a stream that
+ *  dropped after one must resume past it. A frame with no `id:` line, or an id
+ *  this client cannot read as a decimal number, leaves the cursor where it is —
+ *  §5 answers a non-decimal cursor with `400 invalid_event_cursor`, and a
+ *  reconnect after a stream that carried no ids belongs on the whole log anyway. */
+private class ReplayCursor {
+
+    /** The cursor to send on the next events call, as the backend wrote it, or
+     *  null when this collection has processed no numbered frame yet. */
+    var lastEventId: String? = null
+        private set
+
+    /** [lastEventId] read as a number, or null when no decimal id has arrived. */
+    private var number: Long? = null
+
+    /** Answers whether [id] names a frame this collection already processed —
+     *  in which case the caller drops it — and otherwise moves the cursor to it,
+     *  so a reconnect asks for what comes after it. Numbers decide the order
+     *  (`10` is one past `9`, not below it), never the text. */
+    fun alreadyProcessed(id: String?): Boolean {
+        val seen = id?.numberOrNull() ?: return false
+        val known = number
+        if (known != null && seen <= known) return true
+        lastEventId = id
+        number = seen
+        return false
+    }
+
+    /** This id text as a decimal number, or null when it is empty, signed, too
+     *  long for a [Long], or holds anything but decimal digits. */
+    private fun String.numberOrNull(): Long? =
+        if (isNotEmpty() && all { it in '0'..'9' }) toLongOrNull() else null
 }
 
 /** [source] re-armed as one PhraseMatch operation's client.

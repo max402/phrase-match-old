@@ -4,6 +4,8 @@ import dev.phrasematch.android.contract.FixtureLoader
 import dev.phrasematch.android.contract.WireJson
 import kotlinx.serialization.SerializationException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -25,7 +27,10 @@ import java.util.Random
  *  - the framing rules: LF and CRLF including a CRLF split across feeds,
  *    comments anywhere, one optional field space, unknown fields skipped,
  *    multiple data lines joined with LF, and a missing data line
- *    (crlf*, commentsAreIgnored*, *dataLine*, missingData*). */
+ *    (crlf*, commentsAreIgnored*, *dataLine*, missingData*);
+ *  - the `id:` line reaches its own frame and no other one, which is what the
+ *    client's reconnect cursor is built from (#172: framesCarryTheirEventId,
+ *    replayedOlderFramesStillCarryTheirOwnId). */
 class SseParserTest {
 
     // ---- AC1: fixture output is independent of chunk sizes ------------------
@@ -247,7 +252,7 @@ class SseParserTest {
             append("\n")
             append(": an inline comment between events\n")
             append(":another:comment:shape\n")
-            append("id: 5\n") // an unknown field, ignored (see the unknown-fields test)
+            append("id: 5\n") // this frame's own id, carried to SseFrame.id
             append("event: complete\n")
             append("data: {}\n")
             append("\n")
@@ -284,8 +289,8 @@ class SseParserTest {
             // default event name "message".
             append("data\n")
             append("\n")
-            // id, retry and unknown fields are skipped without disturbing
-            // the frame.
+            // retry and unknown fields are skipped without disturbing the
+            // frame.
             append("event: complete\n")
             append("retry: 1000\n")
             append("custom: ignored\n")
@@ -318,6 +323,97 @@ class SseParserTest {
         assertEquals(1, frames.size)
         assertEquals("preview", frames[0].event)
         assertEquals("{\"meaning\":\n\"m\"}", frames[0].data)
+    }
+
+    // ---- the id line: one frame's cursor, and that frame's only ---------------
+
+    @Test
+    fun framesCarryTheirEventId() {
+        // AC1: the durable-job fixtures number every frame, the request-tied
+        // fixtures carry no ids at all, and a frame with no `id:` line is null
+        // whatever an earlier frame carried.
+        val jobIds = mapOf(
+            "mvp/job-generated.sse" to listOf("1", "2", "3", "4", "5", "6", "7"),
+            "mvp/job-stored.sse" to listOf("1", "2", "3"),
+            "mvp/job-error.sse" to listOf("1", "2", "3"),
+        )
+        for ((path, ids) in jobIds) {
+            assertEquals(
+                "$path frame ids",
+                ids,
+                SseParser().feed(FixtureLoader.bytes(path)).map { it.id },
+            )
+        }
+        assertEquals(
+            "the request-tied wire fixtures carry no ids",
+            listOf<String?>(null, null, null),
+            SseParser().feed(FixtureLoader.bytes("wire/generated.sse")).map { it.id },
+        )
+
+        // The shapes around the id line: the contract's own field order, an id
+        // with no field space, a frame with no id line after one that has it, an
+        // id line whose value is empty, an id line arriving after the data line,
+        // and CRLF endings.
+        val accepted =
+            "event: accepted\ndata: {\"jobId\":\"0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4\"}"
+        val stream = buildString {
+            append("id: 1\n").append(accepted).append("\n\n")
+            append("id:2\n").append(accepted).append("\n\n")
+            append(": a comment between frames\n")
+            append(accepted).append("\n\n")
+            append("id:\n").append("event: heartbeat\ndata: {\"seconds\":1}\n\n")
+            append(accepted).append("\n\n")
+            append("data: {\"a\":1}\r\nid: 7\r\n\r\n")
+        }.toByteArray(Charsets.UTF_8)
+
+        val frames = SseParser().feed(stream)
+        assertEquals(
+            "an id line never splits or merges a frame",
+            listOf("accepted", "accepted", "accepted", "heartbeat", "accepted", "message"),
+            frames.map { it.event },
+        )
+        assertEquals(
+            "each frame carries its own id verbatim, and null when it carried none",
+            listOf<String?>("1", "2", null, "", null, "7"),
+            frames.map { it.id },
+        )
+
+        // Feeding one byte at a time — every id line split into single bytes —
+        // dispatches the identical frames with the identical ids.
+        val byByte = ArrayList<SseFrame>()
+        val parser = SseParser()
+        for (byte in stream) byByte.addAll(parser.feed(byteArrayOf(byte)))
+        parser.finish()
+        assertEquals("byte-by-byte ids", frames, byByte)
+
+        // EOF discards a frame whose blank line never arrived, its id with it:
+        // what dispatches afterwards carries no cursor from before the cut.
+        val cut = SseParser()
+        assertTrue(cut.feed("id: 9\n$accepted\n".toByteArray(Charsets.UTF_8)).isEmpty())
+        cut.finish()
+        val afterEof = cut.feed("$accepted\n\n".toByteArray(Charsets.UTF_8))
+        assertEquals(1, afterEof.size)
+        assertNull("EOF discards an unfinished frame's id with the frame", afterEof[0].id)
+    }
+
+    @Test
+    fun replayedOlderFramesStillCarryTheirOwnId() {
+        // The resume rule compares ids, so every frame the client is handed
+        // needs its own — including the ones a backend replays with numbers it
+        // already sent. The same transcript twice: the second copy arrives with
+        // the same numbers, each frame still dispatches once with its own id,
+        // and a replayed `accepted` still decodes through the caller's own
+        // boundary. Whether it is a replay stays the caller's comparison, not
+        // the parser's.
+        val text = FixtureLoader.text("mvp/job-generated.sse")
+        val events = listOf("accepted", "progress", "preview", "progress", "progress", "progress", "complete")
+        val ids = listOf("1", "2", "3", "4", "5", "6", "7")
+
+        val frames = SseParser().feed((text + text).toByteArray(Charsets.UTF_8))
+        assertEquals("the replayed transcript dispatches frame for frame", events + events, frames.map { it.event })
+        assertEquals("and keeps every frame's number", ids + ids, frames.map { it.id })
+        assertNotNull("a replayed accepted still decodes", frames[7].decodeEvent())
+        assertNotNull("and so does the replayed terminal frame", frames[13].decodeEvent())
     }
 
     @Test

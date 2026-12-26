@@ -24,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -621,6 +622,233 @@ class PhraseMatchClientTest {
         assertNull(recorded.getHeader("Idempotency-Key"))
         assertEquals(String(WireJson.encodeLookup(LookupRequest(phrase))), recorded.bodyText)
     }
+
+    // ---- #172: reconnecting to a running job's events stream -----------------------
+
+    /** The job transcript cut where contract §10's worked example cuts it: ids
+     *  1, 2 and 3 — `accepted`, the `progress` the collector never sees, and
+     *  `preview` — and then the connection ends without a terminal event. */
+    private fun firstThreeFrames(): String =
+        streamFrames("mvp/job-generated.sse").take(3).joinToString("")
+
+    /** The whole job-generated transcript from id 1: the shape of an answer that
+     *  ignores the cursor, which §5 says a reconnect can see — an event "stays in
+     *  the log and replays later, possibly visibly twice to one caller across a
+     *  reconnect". */
+    private fun jobStreamFromTheStart(): MockResponse =
+        eventStream(streamBody("mvp/job-generated.sse"))
+
+    @Test
+    fun droppedStreamResumesAfterTheLastEventId() {
+        // AC2, and contract §10's example: ids 1-3 arrive, the connection ends
+        // before any terminal event, and this collection's next events GET names
+        // where it stopped. The answer replays the log from id 1 — MockWebServer
+        // answers from its queue, and §5 says an already-seen event can replay
+        // twice to one caller across a reconnect — so the same run also shows the
+        // collector reaching its terminal event with each event delivered once.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(firstThreeFrames()))
+        server.enqueue(jobStreamFromTheStart())
+
+        val outcome = drain(jobClient())
+
+        assertNull("the resumed stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(fixtureEvents("mvp/job-generated.sse"), outcome.events)
+        assertEquals(3, outcome.events.size)
+        assertTrue(outcome.events[0] is LookupEvent.Accepted)
+        assertTrue(outcome.events[1] is LookupEvent.Preview)
+        assertTrue(outcome.events[2] is LookupEvent.Complete)
+
+        assertEquals("one submit, then two events connections", 3, server.requestCount)
+        val submit = takeRequest()
+        assertEquals("POST", submit.method)
+        assertEquals("/pm/api/v1/lookup-jobs", submit.url.encodedPath)
+
+        val first = takeRequest()
+        assertEquals("GET", first.method)
+        assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", first.url.encodedPath)
+        assertNull("a first events call sends no cursor", first.getHeader("Last-Event-ID"))
+
+        val resumed = takeRequest()
+        assertEquals("GET", resumed.method)
+        assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", resumed.url.encodedPath)
+        // §5's cursor is exclusive: everything through id 3 was processed — the
+        // skipped progress frame included — so the resume asks for 4 onward.
+        assertEquals("3", resumed.getHeader("Last-Event-ID"))
+        // A reconnect proves ownership with the same credential, and asks for
+        // the same stream.
+        assertEquals("Bearer $deviceToken", resumed.getHeader("Authorization"))
+        assertEquals("text/event-stream", resumed.getHeader("Accept"))
+    }
+
+    @Test
+    fun replayedFrameOlderThanTheCursorIsSkipped() {
+        // A backend that answers the resume from the start of the log hands back
+        // `accepted` — a name the order guard has already consumed — and every
+        // other frame the collector saw. Each frame's own id says so, and a
+        // frame the collection already processed reaches neither the guard nor
+        // the collector, so the lookup still ends on its one terminal event.
+        val replayedAccepted = "id: 1\nevent: accepted\ndata: {\"jobId\":\"$jobId\"}\n\n"
+        val replayedPreview = streamFrames("mvp/job-generated.sse")[2]
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(firstThreeFrames()))
+        server.enqueue(eventStream(replayedAccepted + replayedPreview + framesFrom(4)))
+
+        val outcome = drain(jobClient())
+
+        assertNull("the replaying stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(fixtureEvents("mvp/job-generated.sse"), outcome.events)
+        assertEquals(
+            "a replayed frame is dropped, not re-delivered and not an order violation",
+            listOf("accepted", "preview", "complete"),
+            outcome.events.map { event ->
+                when (event) {
+                    is LookupEvent.Accepted -> "accepted"
+                    is LookupEvent.Preview -> "preview"
+                    is LookupEvent.Complete -> "complete"
+                    is LookupEvent.LookupError -> "lookup_error"
+                }
+            },
+        )
+
+        assertEquals("one submit, then one replaying events connection", 3, server.requestCount)
+        val submit = takeRequest()
+        assertEquals("POST", submit.method)
+        val first = takeRequest()
+        assertEquals("GET", first.method)
+        assertNull("a first events call sends no cursor", first.getHeader("Last-Event-ID"))
+        val resumed = takeRequest()
+        assertEquals("GET", resumed.method)
+        assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", resumed.url.encodedPath)
+        assertEquals("3", resumed.getHeader("Last-Event-ID"))
+    }
+
+    @Test
+    fun reconnectsStopAfterThreeAttempts() {
+        // AC3: four connections, each ending at EOF without a terminal event —
+        // one submit, the events call three more times a second apart, all
+        // inside the one lookup deadline — and the collection ends as the last
+        // attempt's failure. The replayed frames change nothing the collector
+        // has already been handed.
+        server.enqueue(jobSubmitCreated())
+        repeat(4) { server.enqueue(eventStream(firstThreeFrames())) }
+
+        val started = TimeSource.Monotonic.markNow()
+        val outcome = drain(jobClient(), budget = 60.seconds)
+        val took = started.elapsedNow()
+
+        assertEquals(ClientFailure.Interrupted, outcome.typedFailure)
+        assertEquals(fixtureEvents("mvp/job-generated.sse").take(2), outcome.events)
+
+        assertEquals("one submit and four events connections", 5, server.requestCount)
+        val submit = takeRequest()
+        assertEquals("POST", submit.method)
+        assertEquals("/pm/api/v1/lookup-jobs", submit.url.encodedPath)
+        assertTrue("3 reconnects a second apart took only $took", took >= 3.seconds)
+        val events = ArrayList<RecordedRequest>()
+        repeat(4) { events.add(takeRequest()) }
+        events.forEachIndexed { attempt, request ->
+            assertEquals("GET", request.method)
+            assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", request.url.encodedPath)
+            assertEquals(
+                "connection ${attempt + 1} of a stream that stopped at id 3",
+                if (attempt == 0) null else "3",
+                request.getHeader("Last-Event-ID"),
+            )
+        }
+    }
+
+    @Test
+    fun refusedReconnectIsNotRetried() {
+        // AC4: the reconnect after the first drop answers 410 job_expired — the
+        // stream it was resuming is no longer resumable — and no fourth
+        // connection is made: the queued stream below stays unread.
+        val message = "This job's replay data has been removed. Look up the phrase again."
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(firstThreeFrames()))
+        server.enqueue(
+            errorResponse(410, """{"code":"job_expired","message":"$message","retryable":false}"""),
+        )
+        server.enqueue(jobStreamFromTheStart())
+
+        val outcome = drain(jobClient())
+
+        // The status is the verdict and the envelope's code is not carried:
+        // `job_expired` is outside the published `envelopeError` code set this
+        // client decodes against (contract/wire-schemas.mjs), so the body
+        // decodes to no API error.
+        assertEquals(ClientFailure.Http(410, null), outcome.typedFailure)
+        assertEquals(fixtureEvents("mvp/job-generated.sse").take(2), outcome.events)
+        assertEquals("a refused reconnect starts no further connection", 3, server.requestCount)
+        val submit = takeRequest()
+        assertEquals("POST", submit.method)
+        val first = takeRequest()
+        assertEquals("GET", first.method)
+        assertNull("a first events call sends no cursor", first.getHeader("Last-Event-ID"))
+        val refused = takeRequest()
+        assertEquals("GET", refused.method)
+        assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", refused.url.encodedPath)
+        assertEquals("3", refused.getHeader("Last-Event-ID"))
+    }
+
+    @Test
+    fun cancellingDuringTheReconnectWaitSendsNothing() {
+        // AC5: the first stream ends without its terminal event, so another
+        // events GET is due a second later. The callEnd callback fires when that
+        // stream's body has been read to its end, so cancelling 100 ms after it
+        // is cancelling inside the wait, and the quiet window afterwards is
+        // longer than the rest of the wait plus the request it would have made.
+        val eventsStreamEnded = CountDownLatch(1)
+        val ended = object : EventListener() {
+            override fun callEnd(call: Call) {
+                if (call.request().method == "GET") eventsStreamEnded.countDown()
+            }
+        }
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(firstThreeFrames()))
+        server.enqueue(jobStreamFromTheStart())
+
+        val seen = CopyOnWriteArrayList<LookupEvent>()
+        val surfaced = ArrayList<Throwable>()
+        runBlocking {
+            val collector = launch(Dispatchers.Default) {
+                runCatching {
+                    jobClient(eventListener = ended).lookup(phrase).collect { seen.add(it) }
+                }.onFailure { surfaced.add(it) }
+            }
+            val submit = takeRequest()
+            assertEquals("POST", submit.method)
+            val events = takeRequest()
+            assertEquals("GET", events.method)
+            assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", events.url.encodedPath)
+            assertTrue(
+                "the first events connection never ended, so no reconnect was due",
+                eventsStreamEnded.await(10, TimeUnit.SECONDS),
+            )
+            delay(100.milliseconds)
+            collector.cancelAndJoin()
+            assertTrue("the collecting job did not end cancelled", collector.isCancelled)
+            delay(3.seconds)
+        }
+
+        // The stream's end is what makes a reconnect due, so the events that
+        // arrived before it were delivered.
+        assertEquals(fixtureEvents("mvp/job-generated.sse").take(2), seen.toList())
+        // Cancellation is not a failure.
+        assertEquals(
+            emptyList<ClientFailure>(),
+            surfaced.filterIsInstance<ClientFailure>(),
+        )
+        assertEquals(
+            "a collector that went away during the reconnect wait sent no further request",
+            2,
+            server.requestCount,
+        )
+    }
+
+    /** The job-generated frames from [firstId] on, each with its own id line. */
+    private fun framesFrom(firstId: Int): String =
+        streamFrames("mvp/job-generated.sse").drop(firstId - 1).joinToString("")
 
     // ---- AC4: the whole-operation deadline ----------------------------------------
 
