@@ -16,7 +16,7 @@ import java.util.UUID
  * length and claim budget, and §3's key length.
  *
  * The ledger owns claims and event sequencing; network activity belongs to the
- * worker (issue #153's Context), so this seam has four operations and no
+ * worker (issue #153's Context), so this seam has five operations and no
  * provider call anywhere in them:
  *
  * - [submit] is §3's admission: find-or-create under the owner's own
@@ -26,6 +26,11 @@ import java.util.UUID
  *   `lookup_in_progress` — and admits nothing, this key included.
  * - [claimNext] is §7's claim: `queued → running`, `attempt + 1`, and a fresh
  *   lease token and expiry, atomically, for one caller only.
+ * - [readAdmittedWork] reads one claimed job's own admission record — the owner
+ *   and the submitted request the job row holds — back for the worker, since
+ *   [claimNext] answers the [JobClaim] alone and #169's processing pipeline needs
+ *   that pair before it can run the claim. It is a plain read: it takes no lease,
+ *   writes nothing, and fences nothing.
  * - [append] is §5's numbered write under §7's fencing: it writes only while the
  *   job row still carries the calling claim's token and that lease has not
  *   expired, and it assigns the job's next number inside the same transaction.
@@ -171,6 +176,25 @@ interface LookupJobStore {
      * long after its worker dies.
      */
     fun claimNext(now: Instant): JobClaim?
+
+    /**
+     * The admission record of the job [jobId] names — its owner and its request
+     * exactly as the job row holds them — read back for the worker that has
+     * [claimNext]'s claim in hand. §7's claim answers the [JobClaim] alone, and
+     * the processing pipeline runs the job against the row's own values, so the
+     * ledger rather than the caller maps the row (#169).
+     *
+     * This is a read and not a claim: it takes no lease, spends no part of the
+     * job's claim budget, and checks no ownership. A caller whose claim lapsed
+     * between the claim and this read reads the same values either way, and it is
+     * the fencing on the *writes* — [append] and
+     * [app.phrasematch.storage.JooqJobResultCommit]'s commit — that decides
+     * whether anything it does with them is stored.
+     *
+     * `null` is the answer for a job row that is not there: never admitted, or
+     * gone with §6's purge.
+     */
+    fun readAdmittedWork(jobId: UUID): JobWork?
 
     /**
      * §5's numbered append, fenced by §7: the write happens only if the job row
