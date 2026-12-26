@@ -17,8 +17,11 @@ import kotlin.test.assertTrue
  * allowed. GH-164 adds the moderation and audit trees: the administration
  * controller routes to the moderation service, the moderation service is
  * typed with the identity admin principal and the community proposal value,
- * storage implements both new seams and touches only them and the values
- * they are typed with, and the audit tree has no outgoing cross-tree edge.
+ * storage implements the moderation seam and touches only it and the values
+ * it is typed with, and the audit tree has no outgoing cross-tree edge.
+ * GH-351 retires the audit-write seam: the audit tree keeps only the
+ * AuditEntry value, and storage's insertAuditEntry writes it on the audited
+ * action's transaction.
  * Twelve of the edges are further restricted to named types (including their
  * nested types) in [RESTRICTED_EDGES], and the http and lookup trees may not
  * reach into the live provider implementation at all. GH-160 adds the
@@ -96,9 +99,11 @@ class ModuleDependenciesTest {
             // it implements the session, principal-data, account and job-store
             // seams — the interface lives on the caller's side and the
             // implementation reaches only it and the values it is typed with.
-            // GH-164: storage implements the audit-write seam and the
-            // proposal-moderation seam the same way — JooqAuditStore writes
-            // the audit entry inside the decision's one transaction.
+            // GH-164: storage implements the proposal-moderation seam the
+            // same way, and writes the audit entry inside the decision's one
+            // transaction. GH-351: the audit-write seam is gone — the audit
+            // tree keeps only the AuditEntry value, and storage's
+            // insertAuditEntry writes it on the audited action's transaction.
             "storage" to setOf("domain", "identity", "lookup", "community", "moderation", "audit"),
             // GH-156: the identity tree's principal-data value types
             // (UserPreferences and the PrincipalDataStore seam) are typed
@@ -264,17 +269,16 @@ class ModuleDependenciesTest {
                 "app.phrasematch.community.ReportTargetType",
                 "app.phrasematch.community.ReportReason",
             ),
-            // GH-164: JooqAuditStore implements the audit-write seam and the
-            // proposal-moderation seam and touches only the seams and the
-            // values it is typed with — the decision input, the outcome
-            // verdicts, and the action vocabulary the audit action and the
-            // status transition are spelled with. The moderation service and
-            // its route verdicts (ModerationResult, ProposalDecision) never
-            // enter storage through this edge. GH-165 extends the same edge
-            // by exactly the report-moderation and content-moderation seams
-            // JooqCommunityStore and JooqKnowledgeStore implement, and the
-            // decision, command, outcome, target and action values they are
-            // typed with.
+            // GH-164: JooqAuditStore implements the proposal-moderation seam
+            // and touches only the seam and the values it is typed with — the
+            // decision input, the outcome verdicts, and the action vocabulary
+            // the audit action and the status transition are spelled with.
+            // The moderation service and its route verdicts (ModerationResult,
+            // ProposalDecision) never enter storage through this edge.
+            // GH-165 extends the same edge by exactly the report-moderation
+            // and content-moderation seams JooqCommunityStore and
+            // JooqKnowledgeStore implement, and the decision, command,
+            // outcome, target and action values they are typed with.
             ("storage" to "moderation") to listOf(
                 "app.phrasematch.moderation.ProposalModerationStore",
                 "app.phrasematch.moderation.ModerationDecision",
@@ -296,10 +300,11 @@ class ModuleDependenciesTest {
                 "app.phrasematch.moderation.ModerationTarget",
                 "app.phrasematch.moderation.ModerationTargetType",
             ),
-            // GH-164: JooqAuditStore implements the audit-write seam and
-            // touches only the seam and the entry it is typed with.
+            // GH-164: storage's audit writer touches only the entry value it
+            // is typed with. GH-351: the audit-write seam is gone — storage's
+            // insertAuditEntry writes the AuditEntry the stores are typed
+            // with, and nothing else in the audit tree may enter storage.
             ("storage" to "audit") to listOf(
-                "app.phrasematch.audit.AuditStore",
                 "app.phrasematch.audit.AuditEntry",
             ),
             // GH-164: the moderation service is typed with the identity
@@ -868,8 +873,8 @@ class ModuleDependenciesTest {
                 allowed = false,
             ),
             Example(
-                "GH-164: JooqAuditStore may depend on the AuditStore and ProposalModerationStore " +
-                    "seams it implements and the values it is typed with",
+                "GH-164: JooqAuditStore may depend on the ProposalModerationStore seam it " +
+                    "implements and the AuditEntry value it is typed with",
                 "app.phrasematch.storage.JooqAuditStore",
                 "app.phrasematch.audit.AuditEntry",
                 allowed = true,
@@ -892,7 +897,7 @@ class ModuleDependenciesTest {
             Example(
                 "GH-164: the audit tree may not depend on the community proposal value: " +
                     "audit's outgoing cross-tree edges are none at all",
-                "app.phrasematch.audit.AuditStore",
+                "app.phrasematch.audit.AuditEntry",
                 "app.phrasematch.community.Proposal",
                 allowed = false,
             ),
@@ -964,7 +969,7 @@ class ModuleDependenciesTest {
             Example(
                 "GH-165: the audit tree may not depend on the moderation target types: " +
                     "audit's outgoing cross-tree edges are still none at all",
-                "app.phrasematch.audit.AuditStore",
+                "app.phrasematch.audit.AuditEntry",
                 "app.phrasematch.moderation.ModerationTarget",
                 allowed = false,
             ),

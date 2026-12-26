@@ -99,10 +99,6 @@ class CommunityController(
                 "the terms id is not one this service offers; the development terms are " +
                     "\"${CommunityService.DEVELOPMENT_TERMS_ID}\"",
             )
-        } catch (failure: DataAccessException) {
-            storageFailure()
-        } catch (failure: TransactionException) {
-            storageFailure()
         }
     }
 
@@ -135,10 +131,6 @@ class CommunityController(
             return termsRequired()
         } catch (failure: UnknownVariantException) {
             return notFound("no directed variant is filed under the id \"$variantId\"")
-        } catch (failure: DataAccessException) {
-            return storageFailure()
-        } catch (failure: TransactionException) {
-            return storageFailure()
         }
         return ResponseEntity
             .ok()
@@ -186,10 +178,6 @@ class CommunityController(
             return apiErrorEnvelope(ApiErrorCode.INVALID_REQUEST, failure.message)
         } catch (failure: UnknownSenseException) {
             return notFound("no stored sense is filed under the id \"$senseId\"")
-        } catch (failure: DataAccessException) {
-            return storageFailure()
-        } catch (failure: TransactionException) {
-            return storageFailure()
         }
         return ResponseEntity
             .status(201)
@@ -217,10 +205,6 @@ class CommunityController(
             community.readThread(senseId, cursor)
         } catch (failure: UnknownSenseException) {
             return notFound("no stored sense is filed under the id \"$senseId\"")
-        } catch (failure: DataAccessException) {
-            return storageFailure()
-        } catch (failure: TransactionException) {
-            return storageFailure()
         }
         return ResponseEntity
             .ok()
@@ -239,6 +223,15 @@ class CommunityController(
             "\"${failure.name}\" is not a value the contract accepts for this request " +
                 "(expected ${failure.requiredType?.simpleName ?: "the contract's type"})",
         )
+
+    /**
+     * A storage or transaction failure anywhere in a handler — including the
+     * session resolution in [principalOf], which runs outside every per-route
+     * try block — is the retryable `503 storage_failure`, the same verdict the
+     * handlers return for it.
+     */
+    @ExceptionHandler(DataAccessException::class, TransactionException::class)
+    fun handleStorageFailure(failure: Exception): ResponseEntity<String> = storageFailure()
 
     /**
      * The caller's resolved principal, or `null` for every refusal — the
@@ -265,10 +258,6 @@ class CommunityController(
             null
         } catch (failure: NotAnAccountException) {
             unauthorized()
-        } catch (failure: DataAccessException) {
-            storageFailure()
-        } catch (failure: TransactionException) {
-            storageFailure()
         }
 
     /** The write refusal for an absent credential or a non-account session. */

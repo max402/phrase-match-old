@@ -24,7 +24,6 @@ import app.phrasematch.moderation.ReportDecisionKind
 import app.phrasematch.moderation.ReportModerationStore
 import app.phrasematch.storage.jooq.tables.DirectedAssertions
 import app.phrasematch.storage.jooq.tables.GoogleAccounts
-import app.phrasematch.storage.jooq.tables.ModerationAudit
 import app.phrasematch.storage.jooq.tables.Reports
 import app.phrasematch.storage.jooq.tables.SenseComments
 import app.phrasematch.storage.jooq.tables.Senses
@@ -119,16 +118,16 @@ class JooqCommunityStore(dataSource: DataSource) :
 
     private val reports = Reports.REPORTS
 
-    private val audits = ModerationAudit.MODERATION_AUDIT
-
     override fun isAccount(principalId: UUID): Boolean =
         translatingFailures("the account check failed") {
             dsl.fetchCount(accounts.where(accounts.PRINCIPAL_ID.eq(principalId))) > 0
         }
 
-    override fun hasAcceptedTerms(principalId: UUID): Boolean =
+    override fun hasAcceptedTerms(principalId: UUID, termsId: String): Boolean =
         translatingFailures("the terms check failed") {
-            dsl.fetchCount(acceptances.where(acceptances.PRINCIPAL_ID.eq(principalId))) > 0
+            dsl.fetchCount(
+                acceptances.where(acceptances.PRINCIPAL_ID.eq(principalId).and(acceptances.TERMS_ID.eq(termsId))),
+            ) > 0
         }
 
     override fun acceptTerms(principalId: UUID, termsId: String, acceptedAt: Instant) {
@@ -414,7 +413,7 @@ class JooqCommunityStore(dataSource: DataSource) :
                     .set(reports.STATUS, command.kind.statusValue)
                     .where(reports.ID.eq(command.reportId))
                     .execute()
-                insertAudit(tx, audit)
+                insertAuditEntry(tx, audit)
 
                 DecideReportOutcome.Decided(report.copy(status = command.kind.statusValue))
             }
@@ -577,7 +576,7 @@ class JooqCommunityStore(dataSource: DataSource) :
                             .set(comments.BODY, body)
                             .where(comments.ID.eq(command.commentId))
                             .execute()
-                        insertAudit(
+                        insertAuditEntry(
                             tx,
                             AuditEntry(
                                 actorPrincipalId = command.actorPrincipalId,
@@ -601,7 +600,7 @@ class JooqCommunityStore(dataSource: DataSource) :
                                 .set(comments.REMOVED_AT, command.actedAt.atOffset(ZoneOffset.UTC))
                                 .where(comments.ID.eq(command.commentId))
                                 .execute()
-                            insertAudit(
+                            insertAuditEntry(
                                 tx,
                                 AuditEntry(
                                     actorPrincipalId = command.actorPrincipalId,
@@ -618,23 +617,6 @@ class JooqCommunityStore(dataSource: DataSource) :
                 }
             }
         }
-
-    /**
-     * One audit row on [context], the V14 shape's writer this class shares
-     * with `JooqAuditStore`: exactly one of the bigint and uuid target
-     * names is set, and V15's shape CHECK pins it.
-     */
-    private fun insertAudit(context: DSLContext, entry: AuditEntry) {
-        context.insertInto(audits)
-            .set(audits.ACTOR_PRINCIPAL_ID, entry.actorPrincipalId)
-            .set(audits.ACTION, entry.action)
-            .set(audits.TARGET_KIND, entry.targetKind)
-            .set(audits.TARGET_ID, entry.targetId)
-            .set(audits.TARGET_UUID, entry.targetUuid)
-            .set(audits.REASON, entry.reason)
-            .set(audits.CREATED_AT, entry.createdAt.atOffset(ZoneOffset.UTC))
-            .execute()
-    }
 
     /** One stored row as the [Report] value, the stored instant as it is. */
     private fun readReport(row: Record): Report =

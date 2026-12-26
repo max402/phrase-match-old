@@ -1,20 +1,16 @@
 package app.phrasematch.storage
 
 import app.phrasematch.audit.AuditEntry
-import app.phrasematch.audit.AuditStore
 import app.phrasematch.community.Proposal
 import app.phrasematch.moderation.DecideProposalOutcome
 import app.phrasematch.moderation.ModerationAction
 import app.phrasematch.moderation.ModerationDecision
 import app.phrasematch.moderation.ProposalModerationStore
 import app.phrasematch.storage.jooq.tables.CommunityProposals
-import app.phrasematch.storage.jooq.tables.ModerationAudit
 import app.phrasematch.storage.jooq.tables.Senses
 import java.sql.SQLException
 import java.time.Instant
-import java.time.ZoneOffset
 import javax.sql.DataSource
-import org.jooq.DSLContext
 import org.jooq.Record
 import org.jooq.SQLDialect
 import org.jooq.impl.DSL
@@ -23,16 +19,14 @@ import org.springframework.jdbc.UncategorizedSQLException
 import org.springframework.stereotype.Repository
 
 /**
- * #164: the audit table and the proposal decision transaction on jOOQ
- * against PostgreSQL, using the same generated models (#147) and the same
- * `DSL.using(dataSource)` pattern as [JooqProposalStore] and
- * [JooqCommunityStore], and translating jOOQ's own `DataAccessException`
- * into Spring's hierarchy at this boundary exactly as both of them do.
+ * #164: the proposal decision transaction on jOOQ against PostgreSQL, using
+ * the same generated models (#147) and the same `DSL.using(dataSource)`
+ * pattern as [JooqProposalStore] and [JooqCommunityStore], and translating
+ * jOOQ's own `DataAccessException` into Spring's hierarchy at this boundary
+ * exactly as both of them do.
  *
- * This is both seams' implementation: [AuditStore], the audit-write seam,
- * and [ProposalModerationStore], the decision seam. [append] is a
- * standalone write on this store's own DSL handle. [decide] writes the
- * same audit row through [insertAudit] on the transaction DSL. The
+ * This is the [ProposalModerationStore] implementation. [decide] writes the
+ * audit row through [insertAuditEntry] on the transaction DSL. The
  * decision is the ticket's one-transaction rule made literal: the
  * proposal row lock, the state check, the sense's published base revision
  * check and update, the status transition, and the audit insert are a
@@ -50,23 +44,13 @@ import org.springframework.stereotype.Repository
  * written as UTC offsets.
  */
 @Repository
-class JooqAuditStore(dataSource: DataSource) : AuditStore, ProposalModerationStore {
+class JooqAuditStore(dataSource: DataSource) : ProposalModerationStore {
 
     private val dsl = DSL.using(dataSource, SQLDialect.POSTGRES)
-
-    private val audits = ModerationAudit.MODERATION_AUDIT
 
     private val proposals = CommunityProposals.COMMUNITY_PROPOSALS
 
     private val senses = Senses.SENSES
-
-    override fun append(entry: AuditEntry): Unit =
-        translatingFailures("the audit entry was not stored") {
-            // Standalone write: this handle is not decide()'s transaction
-            // DSL, so a caller that needs the audit row to join a decision
-            // must go through decide(), which inserts on that transaction.
-            insertAudit(dsl, entry)
-        }
 
     override fun pendingQueue(): List<Proposal> =
         translatingFailures("the proposal queue could not be read") {
@@ -156,7 +140,7 @@ class JooqAuditStore(dataSource: DataSource) : AuditStore, ProposalModerationSto
                     ModerationAction.APPROVE -> AuditEntry.ACTION_APPROVE
                     ModerationAction.REJECT -> AuditEntry.ACTION_REJECT
                 }
-                insertAudit(
+                insertAuditEntry(
                     tx,
                     AuditEntry(
                         actorPrincipalId = decision.actorPrincipalId,
@@ -171,26 +155,6 @@ class JooqAuditStore(dataSource: DataSource) : AuditStore, ProposalModerationSto
                 DecideProposalOutcome.Applied(proposal.copy(status = decision.action.statusValue), publishedRevision)
             }
         }
-
-    /**
-     * One audit row on [context]. [append] passes the store's standalone
-     * handle; [decide] passes the transaction DSL so the insert joins the
-     * decision.
-     */
-    private fun insertAudit(context: DSLContext, entry: AuditEntry) {
-        context.insertInto(audits)
-            .set(audits.ACTOR_PRINCIPAL_ID, entry.actorPrincipalId)
-            .set(audits.ACTION, entry.action)
-            .set(audits.TARGET_KIND, entry.targetKind)
-            // GH-165: exactly one of the two target names is set — the
-            // bigint identity a comment or report carries, or the dashed
-            // UUID a sense carries — and V15's shape CHECK pins it.
-            .set(audits.TARGET_ID, entry.targetId)
-            .set(audits.TARGET_UUID, entry.targetUuid)
-            .set(audits.REASON, entry.reason)
-            .set(audits.CREATED_AT, entry.createdAt.atOffset(ZoneOffset.UTC))
-            .execute()
-    }
 
     /** One stored row as the [Proposal] value, the stored instant as it is. */
     private fun readProposal(row: Record): Proposal =

@@ -106,8 +106,8 @@ interface CommunityStore {
     /** Whether `google_accounts` carries [principalId]: the V5 rule that a principal is an account. */
     fun isAccount(principalId: UUID): Boolean
 
-    /** Whether `terms_acceptances` carries any acceptance for [principalId]. */
-    fun hasAcceptedTerms(principalId: UUID): Boolean
+    /** Whether `terms_acceptances` carries [principalId]'s acceptance of [termsId]. */
+    fun hasAcceptedTerms(principalId: UUID, termsId: String): Boolean
 
     /** Files one acceptance; a principal who already holds one keeps the stored row. */
     fun acceptTerms(principalId: UUID, termsId: String, acceptedAt: Instant)
@@ -210,7 +210,7 @@ class CommunityService(
     }
 
     private fun requireTerms(actor: SessionPrincipal) {
-        if (!store.hasAcceptedTerms(actor.principalId)) throw TermsRequiredException()
+        if (!store.hasAcceptedTerms(actor.principalId, DEVELOPMENT_TERMS_ID)) throw TermsRequiredException()
     }
 
     /** The stored instant: the clock's, truncated to the microseconds timestamptz keeps. */

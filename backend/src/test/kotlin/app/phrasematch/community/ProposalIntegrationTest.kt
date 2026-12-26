@@ -91,7 +91,9 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   caller's own proposals newest first and never another account's.
  *
  * Plus the route's other pinned verdicts: a jOOQ storage failure on the
- * write and on the read is the retryable 503 storage_failure envelope.
+ * write and on the read is the retryable 503 storage_failure envelope, and
+ * the same text against a newer sense revision is a new proposal
+ * (`sameTextAgainstANewRevisionIsANewProposal`).
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -480,6 +482,41 @@ class ProposalIntegrationTest {
             assertEquals("pending", mapper.readTree(response.contentAsByteArray).path("status").asText())
         }
         assertEquals(1, countRows("community_proposals"), "overlapping identical submissions leave exactly one row")
+    }
+
+    /**
+     * GH-351: the same text against a newer sense revision is a new
+     * proposal, not the stale pending row — #164's approval advances the
+     * revision, so the duplicate rule names the base revision too: the
+     * revision-1 row stays pending, the revision-2 submission answers 201
+     * with a new id, and two rows are stored.
+     */
+    @Test
+    fun sameTextAgainstANewRevisionIsANewProposal() {
+        val account = signInAccount("synthetic:writer-proposal-revision")
+        acceptTerms(account.credential)
+
+        val first = postProposal(
+            account.credential, proposedSense, baseRevision = 1, label = "tighten the screws", expectStatus = 201,
+        )
+        assertEquals("pending", first.path("status").asText())
+
+        jdbc.update("UPDATE senses SET revision = 2 WHERE id = ?", proposedSense)
+
+        val second = postProposal(
+            account.credential, proposedSense, baseRevision = 2, label = "tighten the screws", expectStatus = 201,
+        )
+        assertTrue(
+            second.path("id").asLong() != first.path("id").asLong(),
+            "the same text against a new revision is a new proposal with its own id",
+        )
+        assertEquals(2, second.path("baseRevision").asInt(), "the new proposal names the new base revision")
+        assertEquals("pending", second.path("status").asText())
+        assertEquals(
+            2,
+            countRows("community_proposals"),
+            "the new proposal is stored beside the pending revision-1 row",
+        )
     }
 
     // ── AC5: the list is the caller's own proposals, newest first ────────────

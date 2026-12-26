@@ -47,9 +47,9 @@ import org.springframework.web.bind.annotation.RestController
  *
  * A new proposal answers `201` with the stored row `{id, senseId,
  * baseRevision, label, note, status, createdAt}`; the same proposer, sense,
- * label and note while the earlier proposal is still pending answers `200`
- * with the stored row it repeats. The list is the caller's own proposals,
- * newest first, as `{items:[proposal]}`.
+ * base revision, label and note while the earlier proposal is still pending
+ * answers `200` with the stored row it repeats. The list is the caller's own
+ * proposals, newest first, as `{items:[proposal]}`.
  */
 @RestController
 @RequestMapping("/api/v1/proposals")
