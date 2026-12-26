@@ -12,6 +12,7 @@ import app.phrasematch.community.ReportResult
 import app.phrasematch.community.ReportTarget
 import app.phrasematch.community.ReportTargetType
 import app.phrasematch.community.ReportingStore
+import app.phrasematch.domain.TargetLanguage
 import app.phrasematch.moderation.CommentModerationCommand
 import app.phrasematch.moderation.CommentModerationStore
 import app.phrasematch.moderation.ContentActionKind
@@ -736,6 +737,6 @@ class JooqCommunityStore(dataSource: DataSource) :
     private companion object {
         /** The MVP's fixed target pair — the two approved languages the
          *  projection's eligibility read spans (#380). */
-        val APPROVED_TARGET_LANGUAGES = listOf("de", "en")
+        val APPROVED_TARGET_LANGUAGES = TargetLanguage.entries.map { it.wireValue }
     }
 }

@@ -745,7 +745,7 @@ class CommunityIntegrationTest {
         assertEnvelopeCode(unknown, "unauthorized")
 
         // An expired credential: every session's expiry moves into the past.
-        val expiring = anonymousSession()
+        val expiring = signInAccount("synthetic:reader-expired").credential
         jdbc.execute(
             "UPDATE anonymous_sessions SET created_at = now() - interval '2 days', " +
                 "expires_at = now() - interval '1 day'",
