@@ -2,6 +2,7 @@ package app.phrasematch.http
 
 import app.phrasematch.community.CommentBodyRejectedException
 import app.phrasematch.community.CommunityService
+import app.phrasematch.community.CounterpartLike
 import app.phrasematch.community.NotAnAccountException
 import app.phrasematch.community.TermsRequiredException
 import app.phrasematch.community.UnknownSenseException
@@ -13,6 +14,7 @@ import app.phrasematch.identity.SessionPrincipal
 import app.phrasematch.identity.SessionService
 import java.util.UUID
 import org.springframework.dao.DataAccessException
+import org.springframework.http.HttpHeaders
 import org.springframework.http.InvalidMediaTypeException
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
@@ -32,9 +34,10 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 
 /**
  * #160: the community contribution routes — `POST /api/v1/terms/acceptance`,
- * `PUT|DELETE /api/v1/variants/{variantId}/like`, and
- * `GET|POST /api/v1/senses/{senseId}/comments` — under `/api/v1` like the
- * rest of the authenticated surface and behind the same
+ * `PUT|DELETE /api/v1/variants/{variantId}/like`,
+ * `GET|POST /api/v1/senses/{senseId}/comments`, and #380's account-scoped
+ * `GET /api/v1/senses/{senseId}/counterpart-likes` — under `/api/v1` like
+ * the rest of the authenticated surface and behind the same
  * [ApiRequestGuard] registration as every other API route.
  *
  * The conventions are the principal-scoped routes' ([PrincipalDataController],
@@ -186,6 +189,36 @@ class CommunityController(
     }
 
     /**
+     * #380: the account's existing counterpart likes on the sense —
+     * `{"items":[{"variantId":…,"liked":…,"count":…}]}` with one entry per
+     * accepted outgoing variant, sorted by variant id. The route is
+     * account-only and answers `Cache-Control: no-store` on success: the
+     * like states are the caller's, and a cached answer would outlive the
+     * account's next write. No terms acceptance is required for this read.
+     * An absent or removed sense is 404 `not_found` after the account
+     * check; a malformed sense id is the 400 `invalid_request` the path
+     * binding answers.
+     */
+    @GetMapping("/senses/{senseId}/counterpart-likes")
+    fun readCounterpartLikes(
+        @RequestHeader(name = "Authorization", required = false) authorization: String?,
+        @PathVariable senseId: UUID,
+    ): ResponseEntity<String> {
+        val principal = principalOf(authorization) ?: return unauthorized()
+        refuseNonAccount(principal)?.let { return it }
+        val items = try {
+            community.readCounterpartLikes(principal, senseId)
+        } catch (failure: UnknownSenseException) {
+            return notFound("no stored sense is filed under the id \"$senseId\"")
+        }
+        return ResponseEntity
+            .ok()
+            .contentType(MediaType.APPLICATION_JSON)
+            .header(HttpHeaders.CACHE_CONTROL, "no-store")
+            .body(wireBody(CounterpartLikePage(items)))
+    }
+
+    /**
      * One page of the sense's thread, newest first — `{items, nextBefore}`
      * with the service's page size — and no credential of any kind: an
      * anonymous reader may read. A malformed `before` is 400
@@ -309,6 +342,9 @@ class CommunityController(
 
     /** The comment route's body: one body string, nothing else. */
     private data class CommentRequest(val body: String)
+
+    /** #380's counterpart-like read's answer: the required items array. */
+    private data class CounterpartLikePage(val items: List<CounterpartLike>)
 
     private companion object {
         private const val BEARER_PREFIX = "Bearer "

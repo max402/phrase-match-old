@@ -55,6 +55,15 @@ import org.junit.Test
 // identity-client calls — is recorded into one shared trace, so "the
 // credential came from the stored session", "no second request" and "only the
 // 401 clears" are proved by the exact trace sequences.
+//
+// The counterpart-like read (#380) is covered by
+// readCounterpartLikesUsesAccountAndPreservesPrefix,
+// counterpartLikeReadRejectsMalformedSuccess and
+// counterpartLikeReadInvalidatesOnUnauthorizedWithoutRetry: one prefixed
+// authenticated GET decoded into the ID-keyed map, the three malformed 200
+// bodies (a missing liked field, a duplicate variantId, a negative count)
+// each an InvalidResponse, and a 401 invalidating the used credential with
+// no second request.
 
 class OkHttpCommunityClientTest {
 
@@ -289,6 +298,111 @@ class OkHttpCommunityClientTest {
         assertEquals("/pm/api/v1/reports", request.url.encodedPath)
         assertEquals("""{"targetType":"comment","targetId":"c1","reason":"abuse"}""", request.body.readUtf8())
         assertEquals(1, server.requestCount)
+    }
+
+    // ---- #380: the account's existing counterpart likes --------------------------
+
+    @Test
+    fun readCounterpartLikesUsesAccountAndPreservesPrefix() = runBlocking {
+        server.enqueue(
+            jsonResponse(
+                200,
+                """{"items":[{"variantId":"$VARIANT_ID","liked":true,"count":2},""" +
+                    """{"variantId":"$VARIANT_ID_TWO","liked":false,"count":0}]}""",
+            )
+        )
+
+        val states = client().readCounterpartLikes(SENSE_ID)
+
+        // The stubbed entries decode into the ID-keyed map, each with the
+        // server's liked value and count.
+        assertEquals(
+            mapOf(
+                VARIANT_ID to LikeState(liked = true, count = 2),
+                VARIANT_ID_TWO to LikeState(liked = false, count = 0),
+            ),
+            states,
+        )
+
+        // One GET to the route under the endpoint's path prefix, with the
+        // account bearer: the prefix survives and the credential is the
+        // stored account's.
+        val request = takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/pm/api/v1/senses/$SENSE_ID/counterpart-likes", request.url.encodedPath)
+        assertEquals("Bearer $CREDENTIAL", request.getHeader("Authorization"))
+        assertEquals(1, server.requestCount)
+
+        // The credential came from the stored session: one store read, and
+        // the identity client was never asked for one.
+        assertEquals(listOf("store read $BACKEND_KEY"), trace)
+    }
+
+    @Test
+    fun counterpartLikeReadRejectsMalformedSuccess() = runBlocking {
+        // A missing `liked` field …
+        server.enqueue(jsonResponse(200, """{"items":[{"variantId":"$VARIANT_ID","count":1}]}"""))
+        // … a duplicate variantId …
+        server.enqueue(
+            jsonResponse(
+                200,
+                """{"items":[{"variantId":"$VARIANT_ID","liked":true,"count":1},""" +
+                    """{"variantId":"$VARIANT_ID","liked":false,"count":0}]}""",
+            )
+        )
+        // … and a negative count, each in its own 200 body.
+        server.enqueue(jsonResponse(200, """{"items":[{"variantId":"$VARIANT_ID","liked":true,"count":-1}]}"""))
+
+        val client = client()
+        assertThrows(ClientFailure.InvalidResponse::class.java) {
+            runBlocking { client.readCounterpartLikes(SENSE_ID) }
+        }
+        assertThrows(ClientFailure.InvalidResponse::class.java) {
+            runBlocking { client.readCounterpartLikes(SENSE_ID) }
+        }
+        assertThrows(ClientFailure.InvalidResponse::class.java) {
+            runBlocking { client.readCounterpartLikes(SENSE_ID) }
+        }
+        assertEquals(3, server.requestCount)
+
+        // None of these is a 401, so nothing is invalidated.
+        assertEquals(3, trace.count { it == "store read $BACKEND_KEY" })
+    }
+
+    @Test
+    fun counterpartLikeReadInvalidatesOnUnauthorizedWithoutRetry() = runBlocking {
+        server.enqueue(
+            jsonResponse(
+                401,
+                """{"code":"unauthorized","message":"this route needs an account session credential in the Authorization: Bearer header","retryable":false}""",
+            )
+        )
+
+        val failure = assertThrows(ClientFailure.Http::class.java) {
+            runBlocking { client().readCounterpartLikes(SENSE_ID) }
+        }
+
+        assertEquals(401, failure.status)
+        // `unauthorized` is outside the envelopeError set: the status is the verdict.
+        assertNull(failure.error)
+
+        val request = takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/pm/api/v1/senses/$SENSE_ID/counterpart-likes", request.url.encodedPath)
+        assertEquals("Bearer $CREDENTIAL", request.getHeader("Authorization"))
+
+        // No second request: the invalidation is not a retry.
+        assertEquals(1, server.requestCount)
+
+        // The credential the request used was invalidated: one store read for
+        // the account credential, then the read-and-clear the manager's
+        // invalidate runs — and nothing written back.
+        assertEquals(
+            listOf("store read $BACKEND_KEY", "store read $BACKEND_KEY", "store clear $BACKEND_KEY"),
+            trace,
+        )
+        assertNull(store.snapshot())
+        assertEquals(AccountState.Anonymous, manager.state.value)
     }
 
     // ---- AC3: a 401 invalidates the used credential, once -----------------------
@@ -551,6 +665,7 @@ class OkHttpCommunityClientTest {
 
         const val ACCOUNT_PRINCIPAL = "22222222-2222-2222-2222-222222222222"
         const val VARIANT_ID = "33333333-3333-3333-3333-333333333333"
+        const val VARIANT_ID_TWO = "55555555-5555-5555-5555-555555555555"
         const val SENSE_ID = "44444444-4444-4444-4444-444444444444"
     }
 }

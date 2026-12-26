@@ -286,9 +286,13 @@ class ModuleDependenciesTest {
             // JooqCommunityStore implements ReportingStore and touches only
             // the seam and the target, reason, report and result values it is
             // typed with.
+            // #380 extends the community seam again: JooqCommunityStore
+            // implements the counterpart-like read and is typed with the
+            // CounterpartLike value the seam answers.
             ("storage" to "community") to listOf(
                 "app.phrasematch.community.CommunityStore",
                 "app.phrasematch.community.LikeState",
+                "app.phrasematch.community.CounterpartLike",
                 "app.phrasematch.community.Comment",
                 "app.phrasematch.community.CommentPage",
                 "app.phrasematch.community.ProposalStore",
