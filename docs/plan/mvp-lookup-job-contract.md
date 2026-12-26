@@ -66,6 +66,21 @@ Required headers:
   collide on it. Missing it is `400` with
   `{"code":"missing_idempotency_key","message":"Idempotency-Key header is required.","retryable":false}`.
 
+Optional header (#297):
+
+- `X-Session-Credential: <account session credential>` — a signed-in writer's account session
+  credential, read exactly as the session routes read one. When the header is present it must name
+  a **current account session**: a credential that resolves to a session whose principal `google_accounts`
+  carries. An unknown credential, an expired one, or one that resolves to an anonymous (non-account)
+  session is refused `401 {"code":"unauthorized","message":"The X-Session-Credential header must name a current account session credential.","retryable":false}`
+  before admission — no job, no events, and the `Idempotency-Key` stays unused. When the header is
+  present and valid, the job stores that account's `principal_id` beside the device-token owner it
+  already carries, and the job's one `lookup_history` row takes the same owner, so a signed-in
+  writer's lookups come back from the server as the account's. When the header is absent, the job
+  and its history row are owned by the device-token digest alone and the stored `principal_id`
+  stays null; attaching those digest-owned rows to an account at sign-in is a separate ticket. The
+  credential is used to resolve the principal and is never stored.
+
 ### Idempotency scope
 
 The key is scoped to the caller and this route — the triple (device token, route
@@ -74,7 +89,9 @@ until that job is purged with its replay data 24 hours after its terminal event 
 window the key always resolves to the same job. After the purge the same string is a fresh key and creates a new job.
 A resubmission after a terminal failure therefore uses a **new** key; the old key keeps pointing
 at the failed job until the purge, so a blind retry of the original request replays the failure
-instead of silently starting a second provider call.
+instead of silently starting a second provider call. An idempotent replay keeps the first submit's
+owner (#297): a replay writes nothing, so it never rewrites the job's stored `principal_id` or
+device-token owner, whatever credential the replaying submit presents.
 
 ### Equivalent-request comparison
 
@@ -201,6 +218,12 @@ with the idempotency-key binding and with the tombstone (§6) — so a copied da
 presented as the token. An installation owns exactly the jobs whose stored digest matches the token
 it presents; no accounts are needed. An installation that loses the token loses access to its own
 jobs, which age out like anyone else's, and simply generates a new one.
+
+**Account ownership (#297).** A job submitted under a valid `X-Session-Credential` (§3) additionally
+carries that account's `principal_id`, and its history row is scoped to the account as well, so a
+signed-in writer gets those lookups back from the server. The ordered check below is unchanged and
+still runs on the device token alone — the account is an owner recorded beside it, not a second way
+to read a job — and an anonymous submit leaves the account `principal_id` null.
 
 **One ordered check, shared by this status route and the replay route (§5), where `token` means
 the device token that submitted the job.** Evaluate in this order and stop at the first match;

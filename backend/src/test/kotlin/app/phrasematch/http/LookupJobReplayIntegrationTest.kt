@@ -604,7 +604,14 @@ class LookupJobReplayIntegrationTest {
 
         val tail = LookupJobEventStream(racing)
         try {
-            val mvc = MockMvcBuilders.standaloneSetup(LookupJobController(racing, tail)).build()
+            val mvc = MockMvcBuilders.standaloneSetup(
+                LookupJobController(
+                    racing,
+                    tail,
+                    application.getBean(app.phrasematch.identity.SessionService::class.java),
+                    application.getBean(app.phrasematch.identity.AccountDeletionStore::class.java),
+                ),
+            ).build()
             val result = mvc.perform(
                 MockMvcRequestBuilders.get("/api/v1/lookup-jobs/$jobId/events")
                     .header("Authorization", "Bearer $token")

@@ -5,7 +5,9 @@ import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.LookupRequest
 import app.phrasematch.domain.PhraseNormalization
 import app.phrasematch.domain.RequestValidator
+import app.phrasematch.identity.AccountDeletionStore
 import app.phrasematch.identity.LookupOwnerId
+import app.phrasematch.identity.SessionService
 import app.phrasematch.lookup.LookupJob
 import app.phrasematch.lookup.LookupJobEvent
 import app.phrasematch.lookup.LookupJobEventKind
@@ -92,6 +94,8 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter
 class LookupJobController(
     private val jobStore: LookupJobStore,
     private val eventStreams: LookupJobEventStream,
+    private val sessions: SessionService,
+    private val accounts: AccountDeletionStore,
 ) {
 
     /**
@@ -110,19 +114,29 @@ class LookupJobController(
      * `idempotency_conflict`; and an unused key whose canonical lookup key is
      * already held by a live job gives §3's `lookup_in_progress`, retryable, with
      * that job's id only for the caller who can follow it.
+     *
+     * #297's `X-Session-Credential` is checked right after the device token,
+     * while both are still answers about *who the caller is*: a present header
+     * that is not a current account session is `401 unauthorized` before any
+     * body is read and before the ledger runs, so it creates no job and leaves
+     * the key unused, and a valid one admits the job under the caller's account
+     * principal ([accountOwner], below). An absent header admits the job under
+     * the device-token owner alone.
      */
     @PostMapping("/lookup-jobs")
     fun submit(
         @RequestHeader(name = "Content-Type", required = false) contentType: String?,
         @RequestHeader(name = IDEMPOTENCY_KEY_HEADER, required = false) idempotencyKey: String?,
+        @RequestHeader(name = SESSION_CREDENTIAL_HEADER, required = false) sessionCredential: String?,
         request: HttpServletRequest,
     ): ResponseEntity<String> {
         val owner = deviceOwner(request)
+        val accountPrincipal = accountOwner(sessionCredential)
         requireJsonContentType(contentType)
         val validated = validatedRequest(readBody(request))
         val key = requireIdempotencyKey(idempotencyKey)
 
-        return when (val decision = jobStore.submit(owner, key, validated.request)) {
+        return when (val decision = jobStore.submit(owner, key, validated.request, accountPrincipal)) {
             is SubmitJobResult.Created ->
                 ResponseEntity
                     .created(URI.create("$JOB_ROUTE${decision.job.id}"))
@@ -194,6 +208,36 @@ class LookupJobController(
         val token = bearerCredential(request)
             ?: throw ApiException(ApiErrorCode.JOB_UNAUTHORIZED, DEVICE_TOKEN_MESSAGE)
         return DeviceTokenOwner.of(token)
+    }
+
+    /**
+     * #297: the account behind an `X-Session-Credential` header, or `null` when
+     * the header is absent — the anonymous submit, whose job is owned by the
+     * device-token digest alone.
+     *
+     * A present header must name a **current account session**: the credential
+     * resolves through [SessionService.resolve] like every session route reads
+     * one, and the resolved principal must be an account — a principal
+     * `google_accounts` carries, the read-only check [AccountDeletionStore]
+     * already answers for the account routes. An unknown credential, an expired
+     * one, and one that resolves to an anonymous installation are one answer,
+     * `401 unauthorized`, the session surface's own convention: the job submit
+     * creates nothing and binds no key, so the caller's key is still spendable.
+     * The credential itself is used to resolve the principal and is then dropped,
+     * exactly as the device token is: the job row carries only the principal id
+     * derived from it.
+     */
+    private fun accountOwner(rawCredential: String?): UUID? {
+        val credential = rawCredential?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val principal = sessions.resolve(credential)
+            ?: throw ApiException(ApiErrorCode.UNAUTHORIZED, SESSION_CREDENTIAL_MESSAGE)
+        if (!accounts.isAccount(principal.principalId)) {
+            // The credential resolved, but its principal is an anonymous
+            // installation, not an account: the same refusal as an unknown or
+            // expired one, before any body is read and before admission.
+            throw ApiException(ApiErrorCode.UNAUTHORIZED, SESSION_CREDENTIAL_MESSAGE)
+        }
+        return principal.principalId
     }
 
     /**
@@ -434,6 +478,9 @@ class LookupJobController(
         /** §5's replay cursor header, whose value is a frame's `id:`. */
         const val LAST_EVENT_ID_HEADER: String = "Last-Event-ID"
 
+        /** #297's optional header naming the caller's account session credential. */
+        const val SESSION_CREDENTIAL_HEADER: String = "X-Session-Credential"
+
         /** The route a submit's `Location` names, and the tree both reads hang under. */
         const val JOB_ROUTE: String = "/api/v1/lookup-jobs/"
 
@@ -445,6 +492,10 @@ class LookupJobController(
 
         /** §8's fixed, user-safe messages, worded as §3, §4 and §8 word them. */
         const val DEVICE_TOKEN_MESSAGE: String = "Provide the caller's device token."
+
+        /** #297's fixed refusal for an `X-Session-Credential` that is not a current account session. */
+        const val SESSION_CREDENTIAL_MESSAGE: String =
+            "The X-Session-Credential header must name a current account session credential."
         const val MISSING_KEY_MESSAGE: String = "Idempotency-Key header is required."
         const val JOB_FORBIDDEN_MESSAGE: String = "This caller does not own the job."
         const val CONFLICT_MESSAGE: String = "This Idempotency-Key was already used for a different lookup request."

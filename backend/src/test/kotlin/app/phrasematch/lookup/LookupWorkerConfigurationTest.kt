@@ -57,7 +57,7 @@ class LookupWorkerConfigurationTest {
         configuration.lookupJobWorker(EmptyJobStore, LostClaimCommit, { JobExecutionOutcome.StorageFailure }, Clock.systemUTC(), environment)
 
     private object EmptyJobStore : LookupJobStore {
-        override fun submit(owner: LookupOwnerId, key: String, request: LookupRequest): SubmitJobResult =
+        override fun submit(owner: LookupOwnerId, key: String, request: LookupRequest, accountPrincipal: UUID?): SubmitJobResult =
             SubmitJobResult.LookupInProgress(null)
 
         override fun claimNext(now: Instant): JobClaim? = null

@@ -1,0 +1,32 @@
+-- #297: a signed-in writer's lookup jobs carry their account principal.
+--
+-- V8 keys a job by `owner_id`, which the submit route derives from the
+-- caller's device token (the SHA-256 of the token, first sixteen bytes,
+-- stamped version 8 — the digest the contract stores in place of the token
+-- itself), and every submit must present that token, so `owner_id` is never
+-- null and remains the job's device-token owner. #297 lets the same submit
+-- also name the account behind it: the optional `X-Session-Credential` header
+-- carries an account session credential, and a job admitted under a valid one
+-- stores that account's `principal_id` in this new column beside its
+-- device-token owner.
+--
+-- The column is nullable because the anonymous submit — the only other kind —
+-- leaves it null and is owned by the device-token digest alone. That is the
+-- owner's settled answer to this ticket's open question: anonymous rows are
+-- keyed by the SHA-256 of the device token with `principal_id` null, and
+-- sign-in attaching those rows to the account is a separate ticket (out of
+-- scope here, like the history GET route that reads them back).
+--
+-- The job's history row takes the same owner: #158's commit writes
+-- `lookup_history.principal_id` from the job row, and now takes this column
+-- when it is set and `owner_id` otherwise, so a signed-in writer's lookup is
+-- scoped to the account and comes back from the server as the account's, while
+-- an anonymous writer's history keeps the digest owner it has today. An
+-- idempotent replay writes nothing, so the first submit's owner is kept by
+-- construction.
+--
+-- No index is added here: a job's own reads are by its id or by V8's
+-- (owner_id, idempotency_key) pair, and the reads scoped by principal belong
+-- to the history ticket that is out of scope for this migration.
+
+ALTER TABLE lookup_jobs ADD COLUMN principal_id uuid;

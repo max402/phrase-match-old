@@ -153,12 +153,20 @@ interface LookupJobStore {
      * The key is compared byte-exactly and is scoped to [owner]: the same string
      * under another owner is a fresh key, so no caller can spend another's.
      *
+     * #297: [accountPrincipal] is the account behind a signed-in submit — the
+     * principal of the account session credential the route accepted on
+     * `X-Session-Credential` — or `null` for an anonymous submit. When set, the
+     * job row stores it in its nullable `principal_id` column beside the
+     * device-token [owner] it already carries, and the job's history row takes
+     * the same owner. An idempotent replay writes nothing, so it keeps the
+     * first submit's owner whatever credential the replaying submit presents.
+     *
      * @throws IllegalArgumentException when [key] is empty or longer than
      * [MAX_KEY_CODE_POINTS] code points, or when `request.phrase` normalizes to
      * nothing and so has no canonical key — a request the route would have
      * refused before admission, which is why it creates no job.
      */
-    fun submit(owner: LookupOwnerId, key: String, request: LookupRequest): SubmitJobResult
+    fun submit(owner: LookupOwnerId, key: String, request: LookupRequest, accountPrincipal: UUID? = null): SubmitJobResult
 
     /**
      * The job row [jobId] names, as stored, or `null` when no row carries it —
