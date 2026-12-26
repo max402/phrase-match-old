@@ -23,9 +23,13 @@ import okhttp3.Response
 // The writes authenticate as the caller's session: the credential comes from
 // [AccountSessionManager.session], and a 401 answer invalidates exactly that
 // credential through [AccountSessionManager.invalidate] — the backend no
-// longer knows it — with no second request of any kind. The thread read
-// carries no credential at all: the merged route takes none, and anonymous
-// readers may read.
+// longer knows it — with no second request of any kind. The report (#265) is
+// the one write that resolves its credential through
+// [AccountSessionManager.accountCredential] instead: the route is account-
+// only, so an expired account fails locally as a 401 before any request is
+// built, rather than minting an anonymous session the route refuses. The
+// thread read carries no credential at all: the merged route takes none, and
+// anonymous readers may read.
 //
 // Verdicts, on the identity client's ladder:
 // - a non-success status (4xx, 5xx, or a 3xx the shared client never follows)
@@ -138,7 +142,14 @@ class OkHttpCommunityClient(
     }
 
     override suspend fun report(target: ReportTarget, reason: ReportReason) {
-        val credential = sessions.session().credential
+        // The route is account-only, so this method resolves a live account
+        // credential with no anonymous fallback: [sessions.session] would
+        // mint an anonymous session for an expired account and submit a POST
+        // the route refuses, and this way the manager has already republished
+        // the anonymous state when the local failure is thrown — the same 401
+        // verdict the route itself answers, before any request is built.
+        val credential = sessions.accountCredential()
+            ?: throw ClientFailure.Http(HTTP_UNAUTHORIZED, null)
         // The body is exactly {"targetType":…,"targetId":…,"reason":…} — the
         // three strings' worth of fields the #162 route reads, nothing else.
         val bytes = WIRE_JSON

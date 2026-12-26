@@ -154,6 +154,13 @@ class CommentThreadViewModel(
     /** The job of the thread read in flight, if any. */
     private var loadJob: Job? = null
 
+    /** The report dialog's generation (#265). [report] captures the current
+     *  generation with the attempt it starts, and [dismissReport] spends it;
+     *  [runReport] publishes a verdict only while the generation still
+     *  matches, so a response that lands after its dialog was dismissed is
+     *  dropped instead of appearing under a later comment's dialog. */
+    private var reportGeneration = 0L
+
     init {
         // The signed-in fact mirrors the session owner, collected from
         // construction: a sign-in that lands while the screen is up is
@@ -249,28 +256,33 @@ class CommentThreadViewModel(
     /** File [reason] against the comment with id [commentId] (#265, the #162
      *  report route).
      *
-     *  An anonymous tap sends nothing at all: the account-required note the
-     *  section already shows is the ask, and no client call leaves. While a
+     *  An anonymous tap sends nothing at all: the account-required prompt the
+     *  section's dialog shows is the ask, and no client call leaves. While a
      *  report is in flight a second tap sends nothing. Every attempt starts
      *  clean — the previous verdict, sent or failed, is cleared before the
      *  request leaves — and a failure lands as [reportFailure]: choosing a
-     *  reason again is the retry, and it sends again. */
+     *  reason again is the retry, and it sends again. The attempt carries the
+     *  report dialog's generation: a response that lands after the dialog was
+     *  dismissed is dropped, and the next dialog opens clean. */
     fun report(commentId: Long, reason: ReportReason) {
         val current = _state.value
         if (!current.signedIn) {
-            // The account-required note is the ask; nothing is sent to the
+            // The account-required prompt is the ask; nothing is sent to the
             // backend, which would only answer 401 for an anonymous session.
             emitLog("report -> account required")
             return
         }
         if (current.reporting) return
+        val generation = reportGeneration
         publish { it.copy(reporting = true, reportSent = false, reportFailure = null) }
-        workScope.launch { runReport(commentId, reason) }
+        workScope.launch { runReport(commentId, reason, generation) }
     }
 
     /** Close the report dialog: the verdict it showed — a landed report or a
-     *  failure — is spent, and the next dialog opens clean. */
+     *  failure — is spent, the next dialog opens clean, and a report still in
+     *  flight for this dialog can no longer publish its verdict here. */
     fun dismissReport() {
+        reportGeneration += 1
         publish { it.copy(reportSent = false, reportFailure = null) }
     }
 
@@ -366,19 +378,36 @@ class CommentThreadViewModel(
     /** File the report and report what came back. A success is [reportSent] —
      *  a 200 repeat is the same success as a 201 new report, because the
      *  client already treats both as success — and any failure lands beside
-     *  the dialog as [reportFailure], where choosing a reason again retries. */
-    private suspend fun runReport(commentId: Long, reason: ReportReason) {
+     *  the dialog as [reportFailure], where choosing a reason again retries.
+     *
+     *  The verdict belongs to the dialog the attempt started from: when
+     *  [dismissReport] spent its generation while the request was in flight,
+     *  the response is dropped — only the in-flight flag is released, so no
+     *  later dialog can say "report sent" for an attempt it did not make. */
+    private suspend fun runReport(commentId: Long, reason: ReportReason, generation: Long) {
         try {
             client.report(ReportTarget(ReportTargetType.COMMENT, commentId.toString()), reason)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (failure: ClientFailure) {
             val mapped = FailureMapper.from(failure)
-            publish { it.copy(reporting = false, reportSent = false, reportFailure = mapped) }
+            publish { current ->
+                current.copy(
+                    reporting = false,
+                    reportSent = false,
+                    reportFailure = if (generation == reportGeneration) mapped else null,
+                )
+            }
             emitLog("report -> failed${mapped.logTokenSuffix()}")
             return
         }
-        publish { it.copy(reporting = false, reportSent = true, reportFailure = null) }
+        publish { current ->
+            current.copy(
+                reporting = false,
+                reportSent = generation == reportGeneration,
+                reportFailure = null,
+            )
+        }
         emitLog("report -> ok comment=$commentId")
     }
 

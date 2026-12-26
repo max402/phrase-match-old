@@ -52,9 +52,12 @@ import org.junit.Test
 // - AC4: after a failed thread load, Retry reloads it.
 //
 // The report path (GH-265) is covered by failedReportCanBeRetried — a failed
-// report sets the report error and choosing a reason again sends again — and
-// anonymousReportSendsNothing, where an anonymous tap makes no client call
-// and the account-required note is the ask.
+// report sets the report error and choosing a reason again sends again — by
+// aDismissedReportsLateVerdictIsDroppedAndTheNextReportPublishesItsOwn, where
+// a report that answers after its dialog was dismissed is dropped and the
+// next attempt publishes its own result, and anonymousReportSendsNothing,
+// where an anonymous tap makes no client call and the account-required
+// prompt is the ask.
 // The other cases prove the opening rule the read runs under — one request
 // per opening, and an opening after a verdict sends nothing — the non-
 // retryable verdict that offers no Retry, and the dismissed dialog that keeps
@@ -416,6 +419,63 @@ class CommentThreadViewModelTest {
     }
 
     @Test
+    fun aDismissedReportsLateVerdictIsDroppedAndTheNextReportPublishesItsOwn() = commentTest { harness ->
+        harness.store.seed(accountSession())
+        harness.client.enqueueThread(ThreadAnswer.Of(thread()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+        assertTrue(harness.state.signedIn)
+
+        // The first report's answer is held: the request is in flight while
+        // the reader dismisses its dialog.
+        val reportGate = CompletableDeferred<Unit>()
+        harness.client.reportGate = reportGate
+        harness.client.enqueueReport(ReportAnswer.Err(ClientFailure.Unreachable))
+        harness.viewModel.report(OLDER_COMMENT.id, ReportReason.SPAM)
+        advanceUntilIdle()
+        assertTrue(harness.state.reporting)
+
+        // The dismissal spends the verdict the dialog showed; the request in
+        // flight still holds the in-flight flag until it answers.
+        harness.viewModel.dismissReport()
+        assertFalse(harness.state.reportSent)
+        assertNull(harness.state.reportFailure)
+        assertTrue(harness.state.reporting)
+
+        // The late failure lands after the dismissal: it is dropped — no
+        // `report.error` appears for a dialog that is no longer up — and the
+        // in-flight flag is still released when the request finishes.
+        reportGate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(harness.state.reporting)
+        assertFalse(harness.state.reportSent)
+        assertNull(harness.state.reportFailure)
+
+        // A subsequent report records its own result: it sends again and its
+        // success — `report.sent` — is the verdict published.
+        harness.client.enqueueReport(ReportAnswer.Landed)
+        harness.viewModel.report(OLDER_COMMENT.id, ReportReason.ABUSE)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                "store read $BACKEND_KEY",
+                "client thread $SENSE_ID",
+                "client report comment:${OLDER_COMMENT.id}:spam",
+                "client report comment:${OLDER_COMMENT.id}:abuse",
+            ),
+            harness.trace,
+        )
+        assertEquals(
+            listOf("comment:${OLDER_COMMENT.id}:spam", "comment:${OLDER_COMMENT.id}:abuse"),
+            harness.client.reports,
+        )
+        assertTrue(harness.state.reportSent)
+        assertNull(harness.state.reportFailure)
+        assertFalse(harness.state.reporting)
+    }
+
+    @Test
     fun anonymousReportSendsNothing() = commentTest { harness ->
         // No session is seeded: the session owner sees an anonymous session.
         harness.client.enqueueThread(ThreadAnswer.Of(thread()))
@@ -512,6 +572,7 @@ class CommentThreadViewModelTest {
         var acceptTermsFailure: ClientFailure? = null
         var threadGate: CompletableDeferred<Unit>? = null
         var commentGate: CompletableDeferred<Unit>? = null
+        var reportGate: CompletableDeferred<Unit>? = null
 
         /** Every `report` call as `targetType:targetId:reason`, in order. */
         val reports = mutableListOf<String>()
@@ -567,6 +628,7 @@ class CommentThreadViewModelTest {
             val call = "${target.type.wire}:${target.id}:${reason.wire}"
             trace += "client report $call"
             reports += call
+            reportGate?.await()
             when (val answer = reportReplies.removeFirstOrNull()) {
                 is ReportAnswer.Landed -> Unit
                 is ReportAnswer.Err -> throw answer.failure

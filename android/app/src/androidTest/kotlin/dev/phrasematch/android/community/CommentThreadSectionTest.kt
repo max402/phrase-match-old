@@ -45,9 +45,9 @@ import org.junit.runner.RunWith
  *
  * The report path (GH-265) is covered by reportDialogOffersThreeReasons —
  * tapping `comment.report.<id>` shows the spam, abuse and other choices —
- * with the two verdicts the dialog shows (`report.sent`, `report.error`) and
- * the anonymous tap that leaves the `account.required` note pinned beside
- * them.
+ * with the two verdicts the dialog shows (`report.sent`, `report.error`), and
+ * by the anonymous tap, which presents the `account.required` prompt inside
+ * the dialog with its reasons disabled and fires no report callback.
  * The other cases prove the section's remaining read states — the read in
  * progress, the empty answer, the failure with its Retry — the served order
  * the list keeps, and the signed-in writer's row posting the draft it shows.
@@ -405,17 +405,34 @@ class CommentThreadSectionTest {
             callbacks,
         )
 
-        // The account-required note stands in for the input the whole time,
-        // and it is still there after the tap: the section sends nothing
-        // itself — the tap is the host's action, and the view model answers
-        // an anonymous one with the same note and no client call
-        // (CommentThreadViewModelTest.anonymousReportSendsNothing).
+        // The account-required note stands in for the input before the tap.
         composeRule.onNodeWithTag("account.required").assertIsDisplayed()
         composeRule.onNodeWithTag("comment.report.${OLDER_COMMENT.id}").performClick()
+
+        // The modal covers the underlying note, so the ask lives in the
+        // active UI: the report dialog itself carries the account-required
+        // prompt, tagged `account.required`, and it is the only node with
+        // that tag while the dialog is up.
+        composeRule
+            .onNode(hasTestTag("account.required") and hasAnyAncestor(isDialog()), useUnmergedTree = true)
+            .assertIsDisplayed()
+
+        // The three reasons are shown but disabled: an anonymous selection
+        // submits nothing, so pressing one invokes no callback — the section
+        // sends nothing itself, and the view model's own guard keeps the
+        // client call out too (CommentThreadViewModelTest.anonymousReportSendsNothing).
+        composeRule.onNodeWithTag("report.reason.spam").assertIsDisplayed().assertIsNotEnabled()
+        composeRule.onNodeWithTag("report.reason.abuse").assertIsNotEnabled()
+        composeRule.onNodeWithTag("report.reason.other").assertIsNotEnabled()
         composeRule.onNodeWithTag("report.reason.spam").performClick()
 
-        assertEquals(listOf(OLDER_COMMENT.id to ReportReason.SPAM), callbacks.reports)
-        composeRule.onNodeWithTag("account.required").assertIsDisplayed()
+        // The callback trace is empty of any report: the disabled selection
+        // invokes nothing. The one dismissal callback is the tap itself —
+        // opening a fresh dialog spends any verdict the state still carries,
+        // so a dialog recreated without an explicit dismissal starts clean.
+        assertEquals(0, callbacks.reports.size)
+        assertEquals(0, callbacks.sends.size)
+        assertEquals(1, callbacks.reportDismissals.get())
     }
 
     private companion object {

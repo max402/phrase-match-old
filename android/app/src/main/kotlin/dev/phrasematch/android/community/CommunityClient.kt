@@ -96,6 +96,11 @@ interface CommunityClient {
      *  of [target] for [reason]. A new report answers 201 and the same account
      *  reporting the same target again answers 200 with the stored row — both
      *  are success, and the route's answer carries no fact the caller acts on,
-     *  so this method ends without a value. */
+     *  so this method ends without a value.
+     *
+     *  The route is account-only: the implementation resolves a live account
+     *  credential from the session owner with no anonymous fallback, and ends
+     *  as [dev.phrasematch.android.network.ClientFailure.Http] with status
+     *  401 — without sending any request — when there is no live account. */
     suspend fun report(target: ReportTarget, reason: ReportReason)
 }

@@ -15,6 +15,7 @@ import dev.phrasematch.android.network.ClientFailure
 import dev.phrasematch.android.network.newHttpClient
 import java.time.Clock
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
@@ -43,7 +44,10 @@ import org.junit.Test
 // non-success status. The report route (GH-265) is covered by
 // reportSendsTargetAndReason and repeatedReportIsSuccess: one authenticated
 // POST carrying the contract's three fields, and both the 201 new and the
-// 200 repeat answers treated as success.
+// 200 repeat answers treated as success — and by
+// anExpiredAccountSendsNoReportAndStaysAnonymous, where the account expires
+// and the report fails locally as a 401 with no request and no anonymous
+// session created.
 //
 // The session is a real AccountSessionManager over a fake store holding one
 // live account session, and every collaborator call — store reads and clears,
@@ -239,6 +243,39 @@ class OkHttpCommunityClientTest {
     }
 
     @Test
+    fun anExpiredAccountSendsNoReportAndStaysAnonymous() = runBlocking {
+        // The account session the app believed in expires while the thread is
+        // open: the clock advances to the session's own expiry, which is
+        // already gone — the backend's sessions are valid *until* that instant.
+        val clock = MutableClock(Instant.parse(NOW))
+        val expiredStore = FakeSessionStore(trace, StoredSession(ACCOUNT_PRINCIPAL, CREDENTIAL, LATER, isAccount = true))
+        val expiredIdentity = FakeIdentityClient(trace)
+        val expiredManager = AccountSessionManager(BACKEND_KEY, expiredIdentity, expiredStore, clock)
+        val configuration = ClientConfiguration(endpoint)
+        val expiredClient = OkHttpCommunityClient(configuration, expiredManager, newHttpClient(configuration))
+
+        // The reader's account expires while the thread is open: equality
+        // with the expiry is already gone.
+        clock.now = Instant.parse(LATER)
+
+        val failure = assertThrows(ClientFailure.Http::class.java) {
+            runBlocking { expiredClient.report(ReportTarget(ReportTargetType.COMMENT, "c1"), ReportReason.SPAM) }
+        }
+
+        // The local account-required failure: the 401 the account-only route
+        // itself answers, and no request of any kind reached the server — no
+        // anonymous session was minted to carry it.
+        assertEquals(401, failure.status)
+        assertEquals(0, server.requestCount)
+
+        // The manager read the store once, republished the anonymous state,
+        // wrote nothing back, and never asked the identity client for one.
+        assertEquals(listOf("store read $BACKEND_KEY"), trace)
+        assertEquals(AccountState.Anonymous, expiredManager.state.value)
+        assertEquals(StoredSession(ACCOUNT_PRINCIPAL, CREDENTIAL, LATER, isAccount = true), expiredStore.snapshot())
+    }
+
+    @Test
     fun repeatedReportIsSuccess() = runBlocking {
         // The same account reporting the same target again answers 200 with
         // the stored row — a success, not a refusal: the call simply returns.
@@ -418,6 +455,16 @@ class OkHttpCommunityClientTest {
     }
 
     // ---- fakes --------------------------------------------------------------------
+
+    /** A clock the test moves: [instant] returns whatever [now] holds, so a
+     *  session's expiry can be crossed without waiting for it. */
+    private class MutableClock(initial: Instant) : Clock() {
+        var now: Instant = initial
+
+        override fun withZone(zone: ZoneId): Clock = this
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+        override fun instant(): Instant = now
+    }
 
     /** The identity client the manager would only need for a session the
      *  store does not hold; every call is recorded, so an unexpected one
