@@ -788,7 +788,7 @@ warnings are 0–3 and `usageNotes` 0–4. Dictionary prose (glosses, etymologie
 | `targets[].variants[].register` | Validate ≤60 chars, single-line | Choose the human-readable label (dataset gives none) | Default to a neutral label, flag for review |
 | `targets[].variants[].closenessNote` | — | Write the semantic-fit / trade-off note (pure editorial); **required on every variant** | Always drafted — an absent note makes the card schema-invalid, so it is never left empty |
 | `targets[].variants[].example` | Validate single-line, non-empty, ≤400 | Author a natural target-language sentence | Draft; review for naturalness |
-| `targets[].warnings[].phrase` | Project a **rejected/false-friend** counterpart once review names it (0–3 per target) | Decide which tempting literal deserves a warning | Empty array is valid — but H3/H6 show tempting calques that **no** source links, so warnings must be authored, not only mined |
+| `targets[].warnings[].phrase` | Project an **accepted** counterpart of kind `warning` (0–3 per target). A `rejected` candidate is never projected by itself; a reviewer must create a separate warning record. | Decide which tempting literal deserves a warning | Empty array is valid — but H3/H6 show tempting calques that **no** source links, so warnings must be authored, not only mined |
 | `targets[].warnings[].note` | — | Explain the wrong meaning and the different situation; required field | Draft; never omit |
 | `usageNotes[]` | Copy an opposite/contrast line only if a reviewed source states it (in original wording) | Editorial; array length 0–4 so absence is explicit | Empty array is valid |
 | `origin.status` | Project `imagery` only when the imagery is transparent from the expression; otherwise `unknown` (enum) | Judge whether an origin is assertable | Prefer `unknown` over inventing |
@@ -803,7 +803,9 @@ re-satisfy them before persistence, exactly as §4's evidence/review model requi
 
 ### 3.1 Shared setup
 
-- **Prompt version:** `cardcontent-ru-de-en-v1`, identical for both arms. The system
+- **Prompt version:** `cardcontent-ru-de-en-v1`, identical for both arms. This is a
+  research-only prompt written for this spike. It is not the privately configured D1 draft
+  prompt, which stays outside the repository. The system
   prompt is the following block (the quoted text is the prompt; sha256 over its UTF-8
   bytes including the final newline: `3ec6113b1679e8451c62e3dfd39b5b831a2d0951efcad09bc4e6fc170b246c67`):
 
@@ -937,6 +939,8 @@ an explicit reviewer-assigned integer (1 = best) carried by accepted variant edg
 data, not the arrival order of query results. Counterpart edges are **directed from one
 language's sense to another's**; there is no undirected "equivalence," and no edge may be
 inferred by reversing or chaining other edges — only an explicit, sourced edge exists.
+`rejected` removes a record from every projection; only `accepted` records of kind `warning`
+fill the warning slot.
 
 ### 4.1 Worked Russian → German → English example
 
@@ -1011,7 +1015,11 @@ view of those records. The experiment shows equal retrieval and ranks from equal
    records with evidence, rank and warning kind. A flat relational table can hold the
    facts in §4. The adjacency representation is useful when querying outbound relations.
    Compare completed, reviewed and validated cards in a follow-up using §2.5 as the
-   retrieval baseline.
+   retrieval baseline. The PoC card holds one sense per `(source_language, normalized_phrase)`.
+   A projection must therefore start from exactly one reviewer-selected `sourceSenseId`.
+   For an ambiguous input (H2, H4), hold the card until a reviewer selects the sense, and
+   never merge edges from different senses. Serving several senses per phrase needs a
+   separate contract and key decision.
 
 ## 6. Privacy / publication check
 
