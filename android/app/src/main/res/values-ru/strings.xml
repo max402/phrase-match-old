@@ -150,6 +150,17 @@
     <string name="terms_accept">Принять</string>
     <string name="terms_cancel">Не сейчас</string>
 
+    <!-- The comment report (GH-265): the control on every comment that opens
+         the reason dialog, the three reasons the report route reads, and the
+         two verdicts the dialog shows for the attempt. -->
+    <string name="comment_report">Пожаловаться</string>
+    <string name="report_reason_spam">Спам</string>
+    <string name="report_reason_abuse">Оскорбления</string>
+    <string name="report_reason_other">Другое</string>
+    <string name="report_sent">Отчёт отправлен. Спасибо.</string>
+    <string name="report_error">Не удалось отправить отчёт. Выберите причину ещё раз, чтобы повторить.</string>
+    <string name="report_error_signed_out">Не удалось отправить отчёт.</string>
+
     <!-- The card-correction editor (GH-128, part of #58). The source and the
          list structure are readonly; the form binds every approved editable
          field of the draft, and the failure wording is shared with the lookup

@@ -139,6 +139,21 @@ class AccountSessionManager(
      *  get the same session: only the first one creates it. */
     suspend fun session(): StoredSession = mutex.withLock { obtainSession() }
 
+    /** The credential of a *live account* session, or null — with no
+     *  anonymous fallback (#265's report route, which an anonymous session
+     *  would be refused by).
+     *
+     *  Reads the store and republishes [state] under the [Mutex] exactly the
+     *  way [refresh] does, making no request: an expired account session is
+     *  published as [AccountState.Anonymous] before the caller learns there
+     *  is no credential, and the credential is returned only while the stored
+     *  session belongs to an account and its expiry still lies ahead. */
+    suspend fun accountCredential(): String? = mutex.withLock {
+        val stored = store.read(backendKey)
+        publish(stored)
+        stored?.takeIf { it.isAccount && isLive(it) }?.credential
+    }
+
     /** Turn this backend's session into the caller's account session.
      *
      *  [session] first, then the nonce for that credential, then [idToken] with

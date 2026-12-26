@@ -146,6 +146,19 @@
     <string name="terms_accept">Accept</string>
     <string name="terms_cancel">Not now</string>
 
+    <!-- Reporting a comment (GH-265): the control on every comment that opens
+         the reason dialog, the three reasons the report route reads, and the
+         two verdicts the dialog shows for the attempt — a landed report
+         (a 200 repeat is the same success) or a failure, where choosing a
+         reason again is the retry. -->
+    <string name="comment_report">Report</string>
+    <string name="report_reason_spam">Spam</string>
+    <string name="report_reason_abuse">Abuse</string>
+    <string name="report_reason_other">Other</string>
+    <string name="report_sent">Report sent. Thank you.</string>
+    <string name="report_error">The report could not be sent. Choose a reason again to retry.</string>
+    <string name="report_error_signed_out">The report could not be sent.</string>
+
     <!-- The card-correction editor (GH-128, part of #58). The source and the
          list structure are readonly; the form binds every approved editable
          field of the draft, and the failure wording is shared with the lookup

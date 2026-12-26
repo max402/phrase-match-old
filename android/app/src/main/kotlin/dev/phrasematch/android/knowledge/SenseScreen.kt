@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.community.CommentThreadSection
 import dev.phrasematch.android.community.CommentThreadState
+import dev.phrasematch.android.community.ReportReason
 import dev.phrasematch.android.ui.FailureMessage
 import dev.phrasematch.android.ui.OpenableCounterpart
 import dev.phrasematch.android.ui.VariantCard
@@ -77,6 +78,8 @@ fun SenseScreen(
     onAcceptTerms: () -> Unit = {},
     onDismissTerms: () -> Unit = {},
     onRetryThread: () -> Unit = {},
+    onReport: (commentId: Long, reason: ReportReason) -> Unit = { _, _ -> },
+    onDismissReport: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -151,6 +154,8 @@ fun SenseScreen(
                 onRetry = onRetryThread,
                 onDraftChange = onDraftChange,
                 onDismissTerms = onDismissTerms,
+                onReport = onReport,
+                onDismissReport = onDismissReport,
             )
         }
     }

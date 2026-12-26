@@ -17,6 +17,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -56,8 +60,19 @@ import dev.phrasematch.android.ui.FailureMessage
 // raises the terms dialog: the owner's development-terms placeholder
 // (`terms.development.text`) with the `terms.accept` button that runs
 // [onAcceptTerms], which accepts and sends the kept draft once. Cancelling
-// the dialog answers nothing: the draft stays. Stateless: it sends nothing,
-// requests nothing and remembers nothing.
+// the dialog answers nothing: the draft stays.
+//
+// Every comment carries its own report control (#265): `comment.report.<id>`
+// opens a dialog with the three reasons the report route reads —
+// `report.reason.spam`, `report.reason.abuse`, `report.reason.other` — and
+// the dialog shows the attempt's verdict from the state, `report.sent` or
+// `report.error`, where choosing a reason again is the retry. Opening a
+// fresh dialog spends any verdict the state still carries, so the dialog
+// shows only the verdict of an attempt made from it. An anonymous reader
+// gets the `account.required` prompt inside the dialog with its three
+// reasons disabled — the modal covers the underlying note, so the ask has
+// to live in the active UI. The section sends nothing itself and requests
+// nothing; the only thing it remembers is which comment's dialog is open.
 
 /** The height cap of the thread's lazy list inside its section: the list
  *  scrolls on its own, and the writer's row below it stays on screen whatever
@@ -73,6 +88,8 @@ fun CommentThreadSection(
     onRetry: () -> Unit,
     onDraftChange: (String) -> Unit = {},
     onDismissTerms: () -> Unit = {},
+    onReport: (commentId: Long, reason: ReportReason) -> Unit = { _, _ -> },
+    onDismissReport: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -80,6 +97,11 @@ fun CommentThreadSection(
             .testTag("comment.thread"),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        // The comment whose report dialog is open, held here because opening
+        // and closing the dialog is this section's own UI fact; every verdict
+        // the dialog shows comes from [state].
+        var reportCommentId by remember { mutableStateOf<Long?>(null) }
+
         Text(
             text = stringResource(R.string.comment_thread_title),
             style = MaterialTheme.typography.titleMedium,
@@ -115,13 +137,36 @@ fun CommentThreadSection(
                 // The page's own order — the server serves newest first, and
                 // nothing here reorders it.
                 items(comments) { comment ->
-                    Text(
-                        text = comment.body,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("comment.body"),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = comment.body,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("comment.body"),
+                        )
+                        // Every comment carries its own report control (#265):
+                        // tapping it is the host's action for this comment, and
+                        // it opens the reason dialog below. Anonymous writers
+                        // see it too — the dialog itself carries the
+                        // account-required prompt with disabled reasons.
+                        // Opening also spends any verdict the state still
+                        // carries, so a dialog recreated without an explicit
+                        // dismissal starts clean.
+                        TextButton(
+                            onClick = {
+                                reportCommentId = comment.id
+                                onDismissReport()
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("comment.report.${comment.id}"),
+                        ) { Text(stringResource(R.string.comment_report)) }
+                    }
                 }
             }
         }
@@ -156,7 +201,9 @@ fun CommentThreadSection(
             }
         } else {
             // Anonymous writers may read; writing needs an account, and this
-            // note stands in for the input rather than disabling it.
+            // note stands in for the input rather than disabling it. While
+            // the report dialog is up, the `account.required` tag belongs to
+            // the prompt inside that dialog, so exactly one node carries it.
             Text(
                 text = stringResource(R.string.comment_account_required),
                 style = MaterialTheme.typography.bodyMedium,
@@ -164,7 +211,70 @@ fun CommentThreadSection(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 4.dp)
-                    .testTag("account.required"),
+                    .then(if (reportCommentId == null) Modifier.testTag("account.required") else Modifier),
+            )
+        }
+
+        reportCommentId?.let { reportedCommentId ->
+            // The report dialog (#265): the three reasons the #162 route
+            // reads, and the verdict of the attempt this dialog shows —
+            // `report.sent` for a landed report (a 200 repeat is the same
+            // success), `report.error` for a failure, where choosing a reason
+            // again is the retry. The dialog stays up across attempts; only
+            // its dismissal spends the verdict. An anonymous reader gets the
+            // `account.required` prompt inside the active UI — the modal
+            // covers the note on the underlying screen — with the three
+            // reasons disabled, so a selection submits nothing.
+            AlertDialog(
+                onDismissRequest = {
+                    reportCommentId = null
+                    onDismissReport()
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!state.signedIn) {
+                            Text(
+                                text = stringResource(R.string.comment_account_required),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.testTag("account.required"),
+                            )
+                        }
+                        if (state.reportSent) {
+                            Text(
+                                text = stringResource(R.string.report_sent),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.testTag("report.sent"),
+                            )
+                        }
+                        state.reportFailure?.let {
+                            val errorText = if (state.signedIn) {
+                                R.string.report_error
+                            } else {
+                                R.string.report_error_signed_out
+                            }
+                            Text(
+                                text = stringResource(errorText),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.testTag("report.error"),
+                            )
+                        }
+                        val reasonsEnabled = state.signedIn && !state.reporting
+                        ReportChoice("report.reason.spam", R.string.report_reason_spam, reasonsEnabled) {
+                            onReport(reportedCommentId, ReportReason.SPAM)
+                        }
+                        ReportChoice("report.reason.abuse", R.string.report_reason_abuse, reasonsEnabled) {
+                            onReport(reportedCommentId, ReportReason.ABUSE)
+                        }
+                        ReportChoice("report.reason.other", R.string.report_reason_other, reasonsEnabled) {
+                            onReport(reportedCommentId, ReportReason.OTHER)
+                        }
+                    }
+                },
+                confirmButton = {},
+                modifier = Modifier.testTag("report.dialog"),
             )
         }
 
@@ -207,6 +317,23 @@ fun CommentThreadSection(
             )
         }
     }
+}
+
+/** One reason choice of the report dialog (#265): a 48 × 48 dp minimum target
+ *  whose press is the host's action — the report of the dialog's comment for
+ *  this reason. Pressing it sends; the dialog stays up and shows the verdict
+ *  the host puts into the state. Disabled while an anonymous reader is
+ *  looking at the dialog or a report is in flight, so the press cannot fire. */
+@Composable
+private fun ReportChoice(tag: String, label: Int, enabled: Boolean, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag(tag),
+    ) { Text(stringResource(label)) }
 }
 
 /** The in-progress row of a thread read that has not answered yet: explicit
