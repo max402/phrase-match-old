@@ -91,7 +91,7 @@ class IncomingTextIntegrationTest {
     @Test
     fun anExplicitSharedSubmissionLeavesTheMainActivityDraftIntact() {
         val (fixture, _) = startFixture()
-        fixture.enqueueFixture("wire/stored.sse")
+        fixture.enqueueFixture("mvp/job-stored.sse")
 
         val main = ActivityScenario.launch(MainActivity::class.java)
         scenarios += main
@@ -117,10 +117,10 @@ class IncomingTextIntegrationTest {
         // a `lookup.submit`, so the press picks the one on the shared
         // screen's own root.
         pressOnTheSharedScreen("lookup.submit")
-        composeRule.waitUntil(10_000) { fixture.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { fixture.requestCount >= 2 }
         fixture.releaseTerminal()
         composeRule.waitUntil(10_000) { exists("lookup.complete") }
-        assertEquals(1, fixture.requestCount)
+        assertEquals(2, fixture.requestCount)
 
         press("shared.done")
 
@@ -132,7 +132,7 @@ class IncomingTextIntegrationTest {
             val texts = fieldTexts()
             texts.contains(DRAFT) && texts.none { it.contains(SHARE_PHRASE) }
         }
-        assertEquals(1, fixture.requestCount)
+        assertEquals(2, fixture.requestCount)
 
         // The shared screen is fully gone before the test returns, so the
         // next test in the suite starts from a quiet activity stack.
@@ -170,7 +170,7 @@ class IncomingTextIntegrationTest {
     @Test
     fun aCompletedSharedLookupReturnsNoReplacementTextToTheOrigin() {
         val (fixture, _) = startFixture()
-        fixture.enqueueFixture("wire/stored.sse")
+        fixture.enqueueFixture("mvp/job-stored.sse")
 
         // A caller that wants a result back — which is how a text-selection
         // menu starts the compact activity.
@@ -184,10 +184,10 @@ class IncomingTextIntegrationTest {
         // question is what leaving returns *after* there is something to
         // return.
         press("lookup.submit")
-        composeRule.waitUntil(10_000) { fixture.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { fixture.requestCount >= 2 }
         fixture.releaseTerminal()
         composeRule.waitUntil(10_000) { exists("lookup.complete") }
-        assertEquals(1, fixture.requestCount)
+        assertEquals(2, fixture.requestCount)
 
         press("shared.done")
         composeRule.waitUntil(30_000) { runCatching { scenario.result }.isSuccess }

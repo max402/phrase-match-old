@@ -157,8 +157,10 @@ class LookupScreenTest {
     private fun exists(tag: String): Boolean =
         composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
 
+    /** Wait for the job exchange's two requests — the submit and the events
+     *  call — to have reached the fixture backend. */
     private fun awaitRequest(backend: FixtureBackend) {
-        composeRule.waitUntil(10_000) { backend.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { backend.requestCount >= 2 }
     }
 
     private fun typePhrase(phrase: String) {
@@ -535,7 +537,7 @@ class LookupScreenTest {
     @Test
     fun activityRecreationPreservesTheLookupWithoutASecondPost() {
         val (backend, _) = startFixture()
-        backend.enqueueFixture("wire/generated.sse")
+        backend.enqueueFixture("mvp/job-generated.sse")
         val scenario = launchApp()
 
         typePhrase(PHRASE)
@@ -549,17 +551,18 @@ class LookupScreenTest {
         scenario.recreate()
         composeRule.waitUntil(10_000) { exists("lookup.input") }
 
-        // The same lookup is still on screen, and it was not sent again.
+        // The same lookup is still on screen, and it was not sent again:
+        // its job exchange is the submit and the events call, both here.
         composeRule.onNodeWithTag("lookup.input").assertTextContains(PHRASE)
         composeRule.onNodeWithTag("lookup.progress").assertExists()
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
 
         // Frames go out in order: the terminal frame waits behind the
         // preview gate even when the test never asserts on the preview.
         backend.releasePreview()
         backend.releaseTerminal()
         composeRule.waitUntil(10_000) { exists("lookup.complete") }
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
     }
 
     @Test
@@ -604,7 +607,7 @@ class LookupScreenTest {
     @Test
     fun targetVisibilityChangePreservesTheActiveViewModel() {
         val (backend, container) = startFixture()
-        backend.enqueueFixture("wire/generated.sse")
+        backend.enqueueFixture("mvp/job-generated.sse")
         launchApp()
 
         typePhrase(PHRASE)
@@ -627,9 +630,10 @@ class LookupScreenTest {
         backend.releaseTerminal()
         composeRule.waitUntil(10_000) { exists("lookup.complete") }
 
-        // The one request completed on the preserved ViewModel — no second
-        // POST — and the visibility change is live on the completed card.
-        assertEquals(1, backend.requestCount)
+        // The one job exchange completed on the preserved ViewModel — no
+        // second submit — and the visibility change is live on the completed
+        // card.
+        assertEquals(2, backend.requestCount)
         assertEquals(listOf("German"), taggedTexts("card.target.heading"))
     }
 
@@ -638,7 +642,7 @@ class LookupScreenTest {
     @Test
     fun backendReplacementRemovesThePriorSessionsVisibleContent() {
         val (backend, container) = startFixture()
-        backend.enqueueFixture("wire/generated.sse")
+        backend.enqueueFixture("mvp/job-generated.sse")
         launchApp()
 
         typePhrase(PHRASE)
@@ -665,7 +669,7 @@ class LookupScreenTest {
     @Test
     fun navigationArgumentsCarryUuidsOnlyForCardDestinations() {
         val (backend, _) = startFixture()
-        backend.enqueueFixture("wire/generated.sse")
+        backend.enqueueFixture("mvp/job-generated.sse")
         launchApp()
 
         typePhrase(PHRASE)
@@ -711,7 +715,7 @@ class LookupScreenTest {
     @Test
     fun pasteThenLookUpShowsProgressPreviewAndTheCompletedCard() {
         val (backend, _) = startFixture()
-        backend.enqueueFixture("wire/generated.sse")
+        backend.enqueueFixture("mvp/job-generated.sse")
         launchApp()
 
         // Paste: an editable input and zero requests.
@@ -731,13 +735,13 @@ class LookupScreenTest {
         backend.releaseTerminal()
         composeRule.waitUntil(10_000) { exists("lookup.complete") }
         composeRule.onNodeWithTag("card.source.phrase").assertTextContains(PHRASE)
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
     }
 
     @Test
     fun storedHitStreamsStraightToACompletedCard() {
         val (backend, _) = startFixture()
-        backend.enqueueFixture("wire/stored.sse")
+        backend.enqueueFixture("mvp/job-stored.sse")
         launchApp()
 
         typePhrase(PHRASE)

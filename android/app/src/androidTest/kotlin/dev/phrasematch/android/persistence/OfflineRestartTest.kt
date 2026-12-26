@@ -89,7 +89,7 @@ class OfflineRestartTest {
             initiallyOffline = false,
         )
         containers += container
-        fixture.enqueueFixture("wire/stored.sse")
+        fixture.enqueueFixture("mvp/job-stored.sse")
 
         val main = ActivityScenario.launch(MainActivity::class.java)
         scenarios += main
@@ -97,12 +97,12 @@ class OfflineRestartTest {
 
         composeRule.onNodeWithTag("lookup.input").performTextInput(PHRASE)
         composeRule.onNodeWithTag("lookup.submit").performClick()
-        composeRule.waitUntil(10_000) { fixture.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { fixture.requestCount >= 2 }
         // The stored fixture carries no preview at all: releasing the terminal
         // gate is the whole exchange.
         fixture.releaseTerminal()
         composeRule.waitUntil(10_000) { exists("lookup.complete") }
-        assertEquals(1, fixture.requestCount)
+        assertEquals(2, fixture.requestCount)
 
         // The completion's own write, landed: it and the card snapshot are
         // what the reopened container must still hold.
@@ -160,7 +160,7 @@ class OfflineRestartTest {
         composeRule.onNodeWithTag("card.meaning").assertTextContains(MEANING)
 
         // The device answered itself: nothing left the device.
-        assertEquals(1, fixture.requestCount)
+        assertEquals(2, fixture.requestCount)
     }
 
     // ---- Helpers -----------------------------------------------------------------

@@ -3,6 +3,7 @@ package dev.phrasematch.android
 import android.app.Application
 import android.os.Build
 import dev.phrasematch.android.account.AccountSessionManager
+import dev.phrasematch.android.account.KeystoreDeviceTokenStore
 import dev.phrasematch.android.account.KeystoreSessionCredentialStore
 import dev.phrasematch.android.account.OkHttpIdentityClient
 import dev.phrasematch.android.app.AppContainer
@@ -18,8 +19,9 @@ import dev.phrasematch.android.persistence.RoomCardStore
 
 /** The process home of the application-owned [AppContainer]: one settings
  *  store, one Room database, one network monitor, one Keystore-backed session
- *  store and one session owner, created here so both activities — and every
- *  ViewModel they build — share them for the life of the process.
+ *  store, one Keystore-backed device token store and one session owner,
+ *  created here so both activities — and every ViewModel they build — share
+ *  them for the life of the process.
  *
  *  The first-launch defaults are computed once, here: a Debug build on
  *  emulator hardware points at `http://127.0.0.1:8080` for `adb reverse`
@@ -53,12 +55,19 @@ class PhraseMatchApplication : Application() {
             // key, so every backend's session owner reads and writes its own
             // session through the same Keystore-protected store.
             val sessionStore = KeystoreSessionCredentialStore(application)
+            // One device token store for the process, so every client the
+            // factory builds — for any backend — proves ownership of the jobs
+            // it submits with the same Keystore-protected installation token.
+            val deviceTokenStore = KeystoreDeviceTokenStore(application)
             return AppContainer(
                 settingsStore = DataStoreSettingsStore.createDefault(application, defaults),
                 networkMonitor = AndroidNetworkMonitor(application),
                 networkPolicy = NetworkPolicy.installed(BuildConfig.PM_LOCAL_HTTP_HOSTS),
                 clientFactory = { endpoint ->
-                    OkHttpPhraseMatchClient(ClientConfiguration(endpoint))
+                    OkHttpPhraseMatchClient(
+                        ClientConfiguration(endpoint),
+                        deviceToken = deviceTokenStore::token,
+                    )
                 },
                 storeFactory = { database, backendKey -> RoomCardStore(checkNotNull(database), backendKey) },
                 database = PhraseMatchDatabase.open(application),

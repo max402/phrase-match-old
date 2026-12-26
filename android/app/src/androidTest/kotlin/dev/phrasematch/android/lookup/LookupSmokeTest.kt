@@ -107,13 +107,13 @@ class LookupSmokeTest {
             endpoint = BackendEndpoint.parse(endpoint.toString()),
             initiallyOffline = false,
         )
-        fixture.enqueueFixture("wire/generated.sse")
+        fixture.enqueueFixture("mvp/job-generated.sse")
         launchApp()
 
         // Submit the generated fixture in the main activity.
         typePhrase(PHRASE)
         composeRule.onNodeWithTag("lookup.submit").performClick()
-        composeRule.waitUntil(10_000) { backend!!.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { backend!!.requestCount >= 2 }
 
         // Progress first: both gates are still closed, so neither the preview
         // nor the completion can have gone out, and the cancellation control
@@ -149,7 +149,7 @@ class LookupSmokeTest {
             "the English variant is missing from the completed card: $completedVariants",
             completedVariants.any { it.contains(ENGLISH_VARIANT) },
         )
-        assertEquals(1, fixture.requestCount)
+        assertEquals(2, fixture.requestCount)
 
         // The completion's own write, landed in the device store: it is the
         // history item the offline reopen below opens.
@@ -199,7 +199,7 @@ class LookupSmokeTest {
             "the reopened card lost the English variant: $reopenedVariants",
             reopenedVariants.any { it.contains(ENGLISH_VARIANT) },
         )
-        assertEquals(1, fixture.requestCount)
+        assertEquals(2, fixture.requestCount)
     }
 
     // ---- Helpers ----------------------------------------------------------------

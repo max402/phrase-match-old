@@ -37,15 +37,16 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-// GH-129: the lookup surface's JVM integration cases — the *actual*
-// [LookupViewModel] over the *actual* [OkHttpPhraseMatchClient] (built the way
-// the application builds it), against a controlled loopback MockWebServer, with
-// the harness's counted [FakeStore], [FakeNetwork] and [PinnedClock] reused as
-// the store and connectivity seams. No backend, no emulator, no clock the test
-// waits on: every response the loopback server sends is one the test queued.
+// GH-129; the durable-job switch (#360): the lookup surface's JVM integration
+// cases — the *actual* [LookupViewModel] over the *actual*
+// [OkHttpPhraseMatchClient] (built the way the application builds it), against
+// a controlled loopback MockWebServer, with the harness's counted [FakeStore],
+// [FakeNetwork] and [PinnedClock] reused as the store and connectivity seams.
+// No backend, no emulator, no clock the test waits on: every response the
+// loopback server sends is one the test queued.
 //
 // What this file proves, with operation counts and visible outcomes:
-// - a plain submission sends exactly one POST and records exactly one
+// - a plain submission submits exactly one job and records exactly one
 //   completion, and the completed card is what the screen shows;
 // - supersession over the real transport: a second submission retires the
 //   first call underneath it, and the superseded lookup — whose `complete` the
@@ -61,9 +62,13 @@ class LookupIntegrationTest {
 
     // ---- harness -------------------------------------------------------------
 
-    private class Harness(val server: MockWebServer) {
+    /** The installation's device token the client presents, standing in for
+     *  the Keystore store the application injects. */
+    private val deviceToken = "b1af4d0c9e5a4f7081d6c3b5a7e9f012"
+
+    private inner class Harness(val server: MockWebServer) {
         val endpoint: BackendEndpoint = BackendEndpoint.parse(server.url("/pm").toString())
-        val client = OkHttpPhraseMatchClient(ClientConfiguration(endpoint))
+        val client = OkHttpPhraseMatchClient(ClientConfiguration(endpoint)) { deviceToken }
         val store = FakeStore()
         val network = FakeNetwork(connected = true)
         val clock = PinnedClock(Instant.parse("2026-12-22T10:00:00Z"))
@@ -143,6 +148,13 @@ class LookupIntegrationTest {
 
     private fun streamBody(name: String): String = streamFrames(name).joinToString("")
 
+    /** The 201 a new-key submit answers with: the mvp fixture's status
+     *  document, of which the client uses the jobId alone. */
+    private fun jobSubmitCreated(): MockResponse = MockResponse()
+        .setResponseCode(201)
+        .setHeader("Content-Type", "application/json")
+        .setBody(FixtureLoader.text("mvp/job-submit.json"))
+
     private fun eventStream(body: String): MockResponse = MockResponse()
         .setResponseCode(200)
         .setHeader("Content-Type", "text/event-stream")
@@ -155,12 +167,13 @@ class LookupIntegrationTest {
 
     // ---- the plain path, counted ------------------------------------------------
 
-    /** One submission: exactly one POST carrying the phrase as submitted, one
-     *  completion write, and the stream's own card visible as the result. */
+    /** One submission: exactly one job submit carrying the phrase as submitted,
+     *  one completion write, and the stream's own card visible as the result. */
     @Test
-    fun oneSubmissionSendsOnePostAndRecordsOneCompletionWithTheDeliveredCardVisible() = integrationTest { harness ->
+    fun oneSubmissionSubmitsOneJobAndRecordsOneCompletionWithTheDeliveredCardVisible() = integrationTest { harness ->
         val server = harness.server
-        server.enqueue(eventStream(streamBody("wire/stored.sse")))
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-stored.sse")))
 
         val delivered = completeCard(wireEvents("stored.sse"))!!
         harness.viewModel.submit(submittedPhrase)
@@ -177,14 +190,17 @@ class LookupIntegrationTest {
         assertFalse(state.isRefreshing)
         assertEquals("complete", state.lookup.scenarioName)
 
-        assertEquals("one submission is one POST", 1, server.requestCount)
-        val recorded = server.takeRequest(10, TimeUnit.SECONDS)!!
-        assertEquals("POST", recorded.method)
-        assertEquals("/pm/api/v1/lookups", recorded.requestUrl?.encodedPath)
+        assertEquals("one submission is one job exchange", 2, server.requestCount)
+        val submit = server.takeRequest(10, TimeUnit.SECONDS)!!
+        assertEquals("POST", submit.method)
+        assertEquals("/pm/api/v1/lookup-jobs", submit.requestUrl?.encodedPath)
+        assertEquals("Bearer $deviceToken", submit.getHeader("Authorization"))
         assertEquals(
             String(WireJson.encodeLookup(LookupRequest(submittedPhrase))),
-            recorded.bodyText(),
+            submit.bodyText(),
         )
+        val events = server.takeRequest(10, TimeUnit.SECONDS)!!
+        assertEquals("GET", events.method)
 
         assertEquals("the completion is recorded exactly once", 1, harness.store.completions.size)
         val completion = harness.store.completions.single()
@@ -207,11 +223,13 @@ class LookupIntegrationTest {
     fun aSupersededLookupCannotWriteItsCompletion() = integrationTest { harness ->
         val server = harness.server
         // The first lookup answers slowly enough to still be in flight when the
-        // second is submitted: 32 bytes every 100 ms puts its `complete` about
-        // ten seconds after its request, well after the supersession below.
-        val slowBody = streamBody("wire/generated.sse")
+        // second is submitted: 32 bytes every 100 ms puts its `complete` many
+        // seconds after its request, well after the supersession below.
+        val slowBody = streamBody("mvp/job-generated.sse")
+        server.enqueue(jobSubmitCreated())
         server.enqueue(trickling(slowBody, 32, 100.milliseconds))
-        server.enqueue(eventStream(streamBody("wire/stored.sse")))
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-stored.sse")))
 
         harness.viewModel.submit(submittedPhrase)
         harness.awaitState("the first lookup's preview on screen") { it.lookup is LookupState.Provisional }
@@ -224,14 +242,22 @@ class LookupIntegrationTest {
         }
         val newerCard = completeCard(wireEvents("stored.sse"))!!
         assertEquals(newerCard, (newer.lookup as LookupState.Complete).result.card)
-        assertEquals(2, server.requestCount)
+        assertEquals(4, server.requestCount)
+
+        // The two job submits, in order, each carrying its phrase as submitted;
+        // the events calls between them carry no body.
+        val firstSubmit = server.takeRequest(10, TimeUnit.SECONDS)!!
+        assertEquals("POST", firstSubmit.method)
         assertEquals(
             String(WireJson.encodeLookup(LookupRequest(submittedPhrase))),
-            server.takeRequest(10, TimeUnit.SECONDS)!!.bodyText(),
+            firstSubmit.bodyText(),
         )
+        assertEquals("GET", server.takeRequest(10, TimeUnit.SECONDS)!!.method)
+        val secondSubmit = server.takeRequest(10, TimeUnit.SECONDS)!!
+        assertEquals("POST", secondSubmit.method)
         assertEquals(
             String(WireJson.encodeLookup(LookupRequest(replacementPhrase))),
-            server.takeRequest(10, TimeUnit.SECONDS)!!.bodyText(),
+            secondSubmit.bodyText(),
         )
 
         // Wait out the superseded stream's whole delivery — its `complete`
@@ -248,7 +274,7 @@ class LookupIntegrationTest {
             listOf("submitting", "provisional", "submitting", "complete"),
             harness.log.stateNames(),
         )
-        assertEquals(2, server.requestCount)
+        assertEquals(4, server.requestCount)
     }
 
     // ---- backend switching --------------------------------------------------------
@@ -256,12 +282,13 @@ class LookupIntegrationTest {
     /** Replacing the backend cancels the old session's scope: the in-flight
      *  lookup over the old transport stops without writing, and the new session
      *  serves the next submission against the new address. The old backend sees
-     *  its one request and nothing else; the screen that ends on the new
+     *  its one job exchange and nothing else; the screen that ends on the new
      *  backend's card was written once. */
     @Test
     fun switchingBackendsStopsTheOldLookupAndTheNewBackendServesTheNextSubmission() = integrationTest { harness ->
         val oldServer = harness.server
-        val slowBody = streamBody("wire/generated.sse")
+        val slowBody = streamBody("mvp/job-generated.sse")
+        oldServer.enqueue(jobSubmitCreated())
         oldServer.enqueue(trickling(slowBody, 32, 100.milliseconds))
 
         harness.viewModel.submit(submittedPhrase)
@@ -271,14 +298,14 @@ class LookupIntegrationTest {
         // view model's work — the stream's collection underneath — hangs off it.
         harness.session.scope.cancel()
         // Wait out the old stream's whole delivery — its `complete` arrives
-        // about ten seconds after its request — so a lookup whose cancellation
+        // many seconds after its request — so a lookup whose cancellation
         // failed would have written a completion by now.
         delay((slowBody.toByteArray(Charsets.UTF_8).size / 32 * 100).milliseconds + 2.seconds)
 
         assertEquals("the switched-away backend's lookup wrote a completion", 0, harness.store.completions.size)
         assertEquals(0, harness.store.historyWrites)
         assertEquals(0, harness.store.cacheWrites)
-        assertEquals(1, oldServer.requestCount)
+        assertEquals(2, oldServer.requestCount)
         assertEquals(
             "a dead session repainted the screen: ${harness.log.lines}",
             listOf("submitting", "provisional"),
@@ -291,8 +318,9 @@ class LookupIntegrationTest {
         newServer.start()
         try {
             val newEndpoint = BackendEndpoint.parse(newServer.url("/pm").toString())
-            val newClient = OkHttpPhraseMatchClient(ClientConfiguration(newEndpoint))
-            newServer.enqueue(eventStream(streamBody("wire/stored.sse")))
+            val newClient = OkHttpPhraseMatchClient(ClientConfiguration(newEndpoint)) { deviceToken }
+            newServer.enqueue(jobSubmitCreated())
+            newServer.enqueue(eventStream(streamBody("mvp/job-stored.sse")))
             val newSession = BackendSession(
                 id = UUID.randomUUID(),
                 endpoint = newEndpoint,
@@ -316,8 +344,8 @@ class LookupIntegrationTest {
                 val delivered = completeCard(wireEvents("stored.sse"))!!
                 assertEquals(delivered, (state.lookup as LookupState.Complete).result.card)
 
-                assertEquals(1, newServer.requestCount)
-                assertEquals("the switch re-sent the lookup to the old backend", 1, oldServer.requestCount)
+                assertEquals(2, newServer.requestCount)
+                assertEquals("the switch re-sent the lookup to the old backend", 2, oldServer.requestCount)
                 assertEquals("only the new backend's lookup wrote a completion", 1, harness.store.completions.size)
                 assertEquals(submittedPhrase, harness.store.completions.single().submittedPhrase)
             } finally {
@@ -337,7 +365,12 @@ class LookupIntegrationTest {
     @Test
     fun anInterruptedStreamEndsAtTheRetryableInterruptedVerdict() = integrationTest { harness ->
         val server = harness.server
-        server.enqueue(eventStream(streamFrames("wire/generated.sse").take(2).joinToString("")))
+        val truncated = streamFrames("mvp/job-generated.sse")
+            .filterNot { it.contains("event: progress") }
+            .take(2)
+            .joinToString("")
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(truncated))
 
         harness.viewModel.submit(submittedPhrase)
         harness.awaitState("the interrupted verdict on screen") { it.lookup is LookupState.Failed }
@@ -351,6 +384,6 @@ class LookupIntegrationTest {
         assertEquals(listOf("submitting", "provisional", "failed"), harness.log.stateNames())
         assertEquals(0, harness.store.completions.size)
         assertEquals(0, harness.store.historyWrites)
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
     }
 }

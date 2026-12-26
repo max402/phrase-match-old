@@ -167,7 +167,7 @@ class FixtureBackendTest {
             val collector = run.collectOn(this, container.session.client.lookup(SOURCE_PHRASE))
             try {
                 await("the accepted event") { run.events.isNotEmpty() }
-                assertEquals("one lookup is one request", 1, backend.requestCount)
+                assertEquals("one lookup is one job exchange: a submit and an events call", 2, backend.requestCount)
                 assertEquals(listOf("accepted"), run.events.stageNames())
 
                 backend.releasePreview()
@@ -208,7 +208,7 @@ class FixtureBackendTest {
             assertEquals(delivered, store.card(UUID.fromString(delivered.id)))
             assertEquals(delivered, store.card(SOURCE_PHRASE))
             assertEquals(listOf(SOURCE_PHRASE), store.deviceHistory().first().map { it.phrase })
-            assertEquals("a cache write asks the backend for nothing", 1, backend.requestCount)
+            assertEquals("a cache write asks the backend for nothing", 2, backend.requestCount)
         }
     }
 
@@ -297,7 +297,7 @@ class FixtureBackendTest {
                 await("the second stream to end") { second.finished.get() }
                 assertNull("neither exchange was broken: ${second.outcome.get()}", second.outcome.get())
                 assertEquals(listOf("accepted", "preview", "complete"), second.events.stageNames())
-                assertEquals("one request per lookup", 2, backend.requestCount)
+                assertEquals("one job exchange per lookup", 4, backend.requestCount)
             } finally {
                 secondCollector.cancel()
             }
@@ -333,7 +333,7 @@ class FixtureBackendTest {
                     "the terminal frame never went out, so the lookup cannot claim one: ${run.events.stageNames()}",
                     run.events.any { it is LookupEvent.Complete },
                 )
-                assertEquals(1, backend.requestCount)
+                assertEquals(2, backend.requestCount)
             } finally {
                 collector.cancel()
             }
@@ -347,7 +347,7 @@ class FixtureBackendTest {
             val second = again.collectOn(this, container.session.client.lookup(SOURCE_PHRASE))
             try {
                 await("the next lookup to be served") { again.events.isNotEmpty() }
-                assertEquals("the server took the retry as a new request", 2, backend.requestCount)
+                assertEquals("the server took the retry as a new job exchange", 4, backend.requestCount)
             } finally {
                 second.cancel()
             }
@@ -386,7 +386,7 @@ class FixtureBackendTest {
                 await("the second stream to complete") { again.finished.get() || again.outcome.get() != null }
                 assertNull("the next exchange must not inherit the last one's break: ${again.outcome.get()}", again.outcome.get())
                 assertEquals(listOf("accepted", "preview", "complete"), again.events.stageNames())
-                assertEquals(2, backend.requestCount)
+                assertEquals(4, backend.requestCount)
                 assertEquals("the queued fixture was served, not left queued", 0, backend.pendingFixtures)
             } finally {
                 second.cancel()
@@ -754,7 +754,7 @@ class FixtureBackendTest {
     }
 
     private companion object {
-        const val GENERATED_FIXTURE = "wire/generated.sse"
+        const val GENERATED_FIXTURE = "mvp/job-generated.sse"
         const val SOURCE_PHRASE = "делать из мухи слона"
         const val LOOPBACK_HOST = "127.0.0.1"
 

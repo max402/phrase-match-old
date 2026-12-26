@@ -6,12 +6,13 @@ import dev.phrasematch.android.contract.LookupEvent
 import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 
-// The whole client the Android app talks to (GH-58/3, #77): one cancellable
-// streaming lookup per submission plus the three revision-aware JSON
-// operations the prerequisite transport already performs. The two halves share
-// one validated endpoint and one OkHttp client, and keep the two deadlines
-// [ClientConfiguration] declares independent — a slow stream never inherits the
-// budget of a JSON request, and a JSON request never inherits the stream's.
+// The whole client the Android app talks to (GH-58/3, #77; durable jobs since
+// #360): one cancellable durable-job lookup per submission plus the three
+// revision-aware JSON operations the prerequisite transport already performs.
+// The two halves share one validated endpoint and one OkHttp client, and keep
+// the two deadlines [ClientConfiguration] declares independent — a slow stream
+// never inherits the budget of a JSON request, and a JSON request never
+// inherits the stream's.
 //
 // Every operation ends as its typed result or as a typed [ClientFailure]:
 // an HTTP status with the envelope error this contract recognizes, a conflict,
@@ -28,19 +29,22 @@ interface PhraseMatchClient {
     /** One submission's lookup as a cold [Flow] of the contract's events.
      *
      * Nothing is sent when this is called: the returned Flow performs its
-     * exchange when it is collected, and one POST per collection — collecting
-     * the same Flow twice looks the phrase up twice, and collecting a
-     * superseded Flow not at all sends nothing. Each collection:
+     * exchange when it is collected, and one submission per collection —
+     * collecting the same Flow twice looks the phrase up twice, and collecting
+     * a superseded Flow not at all sends nothing. Each collection:
      *
-     * - POSTs `<prefix>/api/v1/lookups` with `Accept: text/event-stream` and
-     *   the submitted [phrase] verbatim — normalization is the backend's job,
-     *   and the device history keeps the text the user typed — in a UTF-8 body
+     * - POSTs `<prefix>/api/v1/lookup-jobs` with the installation's device
+     *   token as `Authorization: Bearer`, a fresh `Idempotency-Key` and the
+     *   submitted [phrase] verbatim — normalization is the backend's job, and
+     *   the device history keeps the text the user typed — in a UTF-8 body
      *   that can be transmitted only once, so a redirect or a `Retry-After: 0`
      *   refusal can never duplicate a provider call;
-     * - delivers `accepted`, at most one `preview`, then exactly one terminal
-     *   event (`complete` or `lookup_error`) as the frames complete, and
-     *   finishes at that terminal event without waiting for the response to
-     *   end, since a server with keep-alive has no reason to close;
+     * - then GETs `<prefix>/api/v1/lookup-jobs/{jobId}/events` with the same
+     *   token and `Accept: text/event-stream`, and delivers `accepted`, at
+     *   most one `preview`, then exactly one terminal event (`complete` or
+     *   `lookup_error`) as the frames complete, finishing at that terminal
+     *   event without waiting for the response to end, since a server with
+     *   keep-alive has no reason to close;
      * - ends under [ClientConfiguration.lookupDeadline], which covers the
      *   connection, the header block and the body together, and runs the whole
      *   exchange off the collecting thread;

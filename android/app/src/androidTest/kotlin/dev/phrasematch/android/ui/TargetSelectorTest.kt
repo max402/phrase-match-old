@@ -121,7 +121,7 @@ class TargetSelectorTest {
         composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
 
     private fun awaitRequest(backend: FixtureBackend) {
-        composeRule.waitUntil(10_000) { backend.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { backend.requestCount >= 2 }
     }
 
     /** The visible texts of every node carrying [tag], in traversal order. */
@@ -203,7 +203,7 @@ class TargetSelectorTest {
     @Test
     fun selectionIsStoredByTheApp() {
         val (backend, container) = startFixture()
-        backend.enqueueFixture("wire/stored.sse")
+        backend.enqueueFixture("mvp/job-stored.sse")
         launchApp()
         completeStoredLookup(backend)
 
@@ -222,10 +222,10 @@ class TargetSelectorTest {
     @Test
     fun switchingTargetsSendsNoRequest() {
         val (backend, container) = startFixture()
-        backend.enqueueFixture("wire/stored.sse")
+        backend.enqueueFixture("mvp/job-stored.sse")
         launchApp()
         completeStoredLookup(backend)
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
         assertEquals(listOf("German", "English"), taggedTexts("card.target.heading"))
 
         // German only: the choice is stored and the English section drops,
@@ -234,7 +234,7 @@ class TargetSelectorTest {
         composeRule.waitUntil(10_000) {
             container.appContainer.settings.value.targets == TargetVisibility.GERMAN
         }
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
         composeRule.waitUntil(10_000) {
             taggedTexts("card.target.heading") == listOf("German")
         }
@@ -245,7 +245,7 @@ class TargetSelectorTest {
         composeRule.waitUntil(10_000) {
             container.appContainer.settings.value.targets == TargetVisibility.BOTH
         }
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
         composeRule.waitUntil(10_000) {
             taggedTexts("card.target.heading") == listOf("German", "English")
         }

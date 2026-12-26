@@ -911,7 +911,7 @@ class CardEditorScreenTest {
     @Test
     fun completedLookupCardOpensTheEditorEndToEnd() {
         val (backend, _) = startFixture()
-        backend.enqueueFixture("wire/generated.sse")
+        backend.enqueueFixture("mvp/job-generated.sse")
         launchApp()
 
         typePhrase(PHRASE)
@@ -979,7 +979,7 @@ class CardEditorScreenTest {
     internal companion object {
         const val CARD_ID_STR = "5c1a7bd4-9e02-4f6b-8d37-2a6c0b5e1f94"
 
-        /** The fixture's completed card, from `wire/generated.sse`. */
+        /** The fixture's completed card, from `mvp/job-generated.sse`, whose complete frame is the wire fixture's own. */
         const val FIXTURE_CARD_ID = "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45"
 
         val DEVICE_TIME: Instant = Instant.parse("2026-12-11T10:05:30Z")
