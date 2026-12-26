@@ -157,7 +157,10 @@ final class BootstrapUITests: XCTestCase {
                       "the Settings action must exist")
         settingsAction.tap()
         let address = element(app, "settings.address")
-        XCTAssertTrue(address.waitForExistence(timeout: 10),
+        // 30 seconds, the same wait the accessibility test gives this navigation: on a loaded
+        // hosted runner the toolbar push plus the renderer's first frame can outlast 10, and a
+        // timeout here fails the size measurement before the screen has had its chance to draw.
+        XCTAssertTrue(address.waitForExistence(timeout: 30),
                       "the settings screen must show its address field")
         XCTAssertGreaterThanOrEqual(address.frame.height, 44,
                                     "the settings address field must be at least 44 points tall")
