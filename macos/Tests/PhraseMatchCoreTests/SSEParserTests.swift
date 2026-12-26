@@ -25,6 +25,18 @@ private func fakeFixtureData() throws -> Data {
         .appendingPathComponent("contract/fixtures/fake/make-mountain.json"))
 }
 
+/// Resolve a shared durable-job fixture by name from
+/// `contract/fixtures/mvp/` (ticket #283, added by #356).
+private func jobFixtureData(_ name: String) throws -> Data {
+    var dir = (#filePath as NSString).deletingLastPathComponent
+    dir = (dir as NSString).deletingLastPathComponent
+    dir = (dir as NSString).deletingLastPathComponent
+    dir = (dir as NSString).deletingLastPathComponent
+    return try Data(contentsOf: URL(fileURLWithPath: dir)
+        .appendingPathComponent("contract/fixtures/mvp")
+        .appendingPathComponent(name))
+}
+
 /// Feed every byte of `data` to `parser` one at a time, collecting frames.
 /// Stops early as soon as `stopWhen` reports the collected-frame count, so a
 /// test can prove a frame was parsed while later bytes were still unfed.
@@ -196,6 +208,101 @@ private func feedByteByByte(
         }
         #expect(c.card.provenance.origin == .seed)
         #expect(c.card.updatedAt.timeIntervalSince1970 > 0)
+    }
+
+    /// AC5 (ticket #283): `accepted` decodes from either `jobId` — the
+    /// durable job contract's spelling — or `requestId`, the request-stream
+    /// contract's, into the single `AcceptedEvent.requestId`, and is
+    /// rejected when both or neither member is present.
+    @Test func acceptedDecodesJobIdOrRequestId() throws {
+        let jobID = "0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"
+        let requestID = "a1e4c9b2-7f36-4d85-8a02-6c5f1e9b4d27"
+
+        // From `jobId`.
+        let fromJobID = try ServerEvent(
+            frame: SSEFrame(event: "accepted", data: "{\"jobId\":\"\(jobID)\"}"))
+        guard case .accepted(let fromJob) = fromJobID else {
+            Issue.record("expected accepted, got \(fromJobID)")
+            return
+        }
+        #expect(fromJob.requestId == UUID(uuidString: jobID))
+
+        // From `requestId`.
+        let fromRequestID = try ServerEvent(
+            frame: SSEFrame(event: "accepted", data: "{\"requestId\":\"\(requestID)\"}"))
+        guard case .accepted(let fromRequest) = fromRequestID else {
+            Issue.record("expected accepted, got \(fromRequestID)")
+            return
+        }
+        #expect(fromRequest.requestId == UUID(uuidString: requestID))
+
+        // Both members: rejected rather than guessed between.
+        #expect(throws: ServerEventError.self) {
+            _ = try ServerEvent(
+                frame: SSEFrame(event: "accepted",
+                                data: "{\"jobId\":\"\(jobID)\",\"requestId\":\"\(requestID)\"}"))
+        }
+        // A UUID paired with an explicit null in the other field: the null
+        // member is present, so the frame still carries both members and is
+        // rejected, in each field position.
+        #expect(throws: ServerEventError.self) {
+            _ = try ServerEvent(
+                frame: SSEFrame(event: "accepted",
+                                data: "{\"jobId\":\"\(jobID)\",\"requestId\":null}"))
+        }
+        #expect(throws: ServerEventError.self) {
+            _ = try ServerEvent(
+                frame: SSEFrame(event: "accepted",
+                                data: "{\"requestId\":\"\(requestID)\",\"jobId\":null}"))
+        }
+        // Neither member: rejected.
+        #expect(throws: ServerEventError.self) {
+            _ = try ServerEvent(frame: SSEFrame(event: "accepted", data: "{}"))
+        }
+    }
+
+    /// The durable job fixture (`contract/fixtures/mvp/job-generated.sse`,
+    /// ticket #283) parses as its documented event order — accepted,
+    /// progress frames, preview, progress frames, terminal complete — with
+    /// the `id:` lines ignored by the parser and the `progress` events
+    /// carried as unknown for the client to skip. The accepted frame's
+    /// `jobId` equals the shared `job-submit.json` document's.
+    @Test func jobGeneratedFixtureCarriesIdsAndProgress() throws {
+        let data = try jobFixtureData("job-generated.sse")
+        var parser = SSEParser()
+        let frames = feedByteByByte(Array(data), to: &parser)
+        // The header comment lines produce no frames; the seven real
+        // frames do — the `id:` lines ride along inside them without
+        // becoming fields.
+        #expect(frames.count == 7)
+        #expect(frames.map(\.event) == [
+            "accepted", "progress", "preview",
+            "progress", "progress", "progress", "complete",
+        ])
+
+        struct Submit: Decodable { let jobId: UUID }
+        let submit = try JSONDecoder().decode(Submit.self, from: jobFixtureData("job-submit.json"))
+        guard case .accepted(let accepted) = try ServerEvent(frame: frames[0]) else {
+            Issue.record("expected accepted"); return
+        }
+        #expect(accepted.requestId == submit.jobId)
+
+        // The progress frames are unknown events, which the client skips.
+        for index in [1, 3, 4, 5] {
+            guard case .unknown(let name) = try ServerEvent(frame: frames[index]) else {
+                Issue.record("expected unknown at \(index), got \(frames[index])")
+                return
+            }
+            #expect(name == "progress")
+        }
+
+        // The terminal complete frame decodes.
+        let terminal = try ServerEvent(frame: frames[6])
+        #expect(terminal.isTerminal)
+        guard case .complete(let complete) = terminal else {
+            Issue.record("expected complete"); return
+        }
+        #expect(complete.servedFrom == .generated)
     }
 
     /// A multibyte character split across two feeds must reassemble: the

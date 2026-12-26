@@ -366,11 +366,49 @@ public struct PreviewEvent: Codable, Sendable, Equatable {
 }
 
 /// `accepted` event payload.
+///
+/// The durable job contract (docs/plan/mvp-lookup-job-contract.md §5)
+/// names the started lookup's identifier `jobId`; the request-stream
+/// contract called the same thing `requestId`. The client keeps the one
+/// `requestId` property for either spelling — the identifier of the
+/// started lookup, whatever the contract version calls it. Decoding
+/// requires *exactly one* of the two members: a frame carrying both, or
+/// neither, is rejected rather than guessed between.
 public struct AcceptedEvent: Codable, Sendable, Equatable {
     public var requestId: UUID
 
     public init(requestId: UUID) {
         self.requestId = requestId
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case requestId
+        case jobId
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // `contains` reports member *presence*, so an explicit null still
+        // counts as present: a frame pairing one UUID with a null in the
+        // other field carries both members and is rejected, exactly as
+        // two UUIDs are.
+        let hasRequestId = container.contains(.requestId)
+        let hasJobId = container.contains(.jobId)
+        guard hasRequestId != hasJobId else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: decoder.codingPath,
+                debugDescription: hasRequestId
+                    ? "accepted carries both requestId and jobId"
+                    : "accepted carries neither requestId nor jobId"
+            ))
+        }
+        self.requestId = try container.decode(UUID.self,
+                                              forKey: hasRequestId ? .requestId : .jobId)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(requestId, forKey: .requestId)
     }
 }
 

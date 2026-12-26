@@ -157,6 +157,60 @@ public struct LookupStream: AsyncSequence, Sendable {
     }
 }
 
+/// Which lookup route `lookup(phrase:)` runs on.
+///
+/// `.requestStream` (the default) posts `POST /api/v1/lookups` and
+/// consumes its response stream — the route both apps run today.
+/// `.jobs` runs the lookup as a durable job (contract
+/// docs/plan/mvp-lookup-job-contract.md): `POST /api/v1/lookup-jobs`
+/// with the device token and an `Idempotency-Key`, then
+/// `GET /api/v1/lookup-jobs/{jobId}/events` for the same event stream.
+/// Nothing turns `.jobs` on yet: both apps keep the request stream
+/// until #170 replaces it.
+public enum LookupTransport: Sendable {
+    /// `POST /api/v1/lookups`, consumed as it streams.
+    case requestStream
+    /// The durable job routes: submit, then replay the event stream.
+    case jobs
+}
+
+/// The in-memory idempotency keys of the job transport, one per phrase
+/// string (ticket #283, owner decision "Q1 A").
+///
+/// A submit generates a fresh key (`UUID().uuidString`) the first time a
+/// phrase is looked up and keeps it while the attempt is unfinished: a
+/// timeout, a cancellation, a transport failure, or an interrupted stream
+/// leaves the key retained, so the next submit for the same phrase
+/// re-attaches to the same job instead of starting a second generation.
+/// A terminal event or any non-2xx answer spends the key: it is discarded,
+/// and the next submit for that phrase uses a new one.
+final class JobIdempotencyKeys: @unchecked Sendable {
+    private let lock = NSLock()
+    private var keys: [String: String] = [:]
+
+    /// The key for `phrase`: the retained key of an unfinished attempt, or
+    /// a freshly generated one, retained until the attempt finishes or is
+    /// refused.
+    func key(for phrase: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if let retained = keys[phrase] { return retained }
+        let fresh = UUID().uuidString
+        keys[phrase] = fresh
+        return fresh
+    }
+
+    /// Drop the retained key for `phrase` only if it is still `key` — the
+    /// key of the attempt being retired — so the next submit for the
+    /// phrase uses a new one. A late exit from an attempt that a newer
+    /// attempt has already replaced must not remove the newer key.
+    func discard(for phrase: String, key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if keys[phrase] == key { keys[phrase] = nil }
+    }
+}
+
 /// The typed client for the PhraseMatch API (plan §4).
 ///
 /// - Base URL defaults to `http://127.0.0.1:8080` and accepts a validated
@@ -219,6 +273,14 @@ public struct PhraseMatchClient: Sendable {
     /// carries it (see `withResourceDeadline`).
     private let requestDeadline: TimeInterval
 
+    /// The lookup route `lookup(phrase:)` runs on (ticket #283).
+    private let lookupTransport: LookupTransport
+    /// The installation's device token provider: called once per job
+    /// submit and attached as `Authorization: Bearer` on the job calls.
+    private let deviceToken: DeviceTokenProvider
+    /// The retained idempotency keys of the job transport (memory only).
+    private let idempotencyKeys = JobIdempotencyKeys()
+
     /// The resource timeout the client's own session carries: the longest of
     /// the two operation deadlines, so the transport never cuts the lookup
     /// stream short because the JSON budget is smaller. An injected session
@@ -246,16 +308,26 @@ public struct PhraseMatchClient: Sendable {
     /// `requestDeadline`. This is the path a mobile build uses to point at a
     /// deployed backend; the macOS defaults stay on `init(baseURLString:)`.
     ///
-    /// - Parameter session: an injected session (tests register mock
-    ///   protocols); otherwise a session whose timeout intervals cover the
-    ///   longest operation — so the session never clamps a shorter request
-    ///   policy — with each request's idle timeout set to its own operation.
-    public init(configuration: ClientConfiguration, session: URLSession? = nil) throws {
+    /// - Parameters:
+    ///   - session: an injected session (tests register mock protocols);
+    ///     otherwise a session whose timeout intervals cover the longest
+    ///     operation — so the session never clamps a shorter request policy
+    ///     — with each request's idle timeout set to its own operation.
+    ///   - lookupTransport: the lookup route `lookup(phrase:)` runs on;
+    ///     the request-stream route stays the default (ticket #283).
+    ///   - deviceToken: the installation's device token provider, used on
+    ///     every job call when the transport is `.jobs`.
+    public init(configuration: ClientConfiguration,
+                session: URLSession? = nil,
+                lookupTransport: LookupTransport = .requestStream,
+                deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral) throws {
         self.init(baseURL: configuration.baseURL,
                   session: session,
                   lookupDeadline: configuration.lookupDeadline,
                   requestDeadline: configuration.requestDeadline,
-                  rejectsRedirects: true)
+                  rejectsRedirects: true,
+                  lookupTransport: lookupTransport,
+                  deviceToken: deviceToken)
     }
 
     /// Create a macOS client: the twelve-second resource deadline for every
@@ -268,7 +340,14 @@ public struct PhraseMatchClient: Sendable {
     ///     to `http://127.0.0.1:8080`.
     ///   - session: an injected session (tests register mock protocols);
     ///     a fresh session with the resource deadline is built otherwise.
-    public init(baseURLString: String? = nil, session: URLSession? = nil) throws {
+    ///   - lookupTransport: the lookup route `lookup(phrase:)` runs on;
+    ///     the request-stream route stays the default (ticket #283).
+    ///   - deviceToken: the installation's device token provider, used on
+    ///     every job call when the transport is `.jobs`.
+    public init(baseURLString: String? = nil,
+                session: URLSession? = nil,
+                lookupTransport: LookupTransport = .requestStream,
+                deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral) throws {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
             ?? Self.defaultBaseURLString
@@ -276,7 +355,9 @@ public struct PhraseMatchClient: Sendable {
                   session: session,
                   lookupDeadline: Self.resourceDeadline,
                   requestDeadline: Self.resourceDeadline,
-                  rejectsRedirects: true)
+                  rejectsRedirects: true,
+                  lookupTransport: lookupTransport,
+                  deviceToken: deviceToken)
     }
 
     /// Test-facing initializer: the shortened resource deadline and the
@@ -294,7 +375,9 @@ public struct PhraseMatchClient: Sendable {
     init(baseURLString: String? = nil,
          session: URLSession? = nil,
          resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline,
-         rejectsRedirects: Bool = true) throws {
+         rejectsRedirects: Bool = true,
+         lookupTransport: LookupTransport = .requestStream,
+         deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral) throws {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
             ?? Self.defaultBaseURLString
@@ -302,7 +385,9 @@ public struct PhraseMatchClient: Sendable {
                   session: session,
                   lookupDeadline: resourceDeadline,
                   requestDeadline: resourceDeadline,
-                  rejectsRedirects: rejectsRedirects)
+                  rejectsRedirects: rejectsRedirects,
+                  lookupTransport: lookupTransport,
+                  deviceToken: deviceToken)
     }
 
     /// The one designated initializer: the two deadlines are stored as given,
@@ -311,10 +396,14 @@ public struct PhraseMatchClient: Sendable {
                  session: URLSession?,
                  lookupDeadline: TimeInterval,
                  requestDeadline: TimeInterval,
-                 rejectsRedirects: Bool) {
+                 rejectsRedirects: Bool,
+                 lookupTransport: LookupTransport,
+                 deviceToken: @escaping DeviceTokenProvider) {
         self.baseURL = baseURL
         self.lookupDeadline = lookupDeadline
         self.requestDeadline = requestDeadline
+        self.lookupTransport = lookupTransport
+        self.deviceToken = deviceToken
         self.redirectRejector = RedirectRejectingDelegate(rejectsRedirects: rejectsRedirects)
         if let session {
             self.session = session
@@ -486,8 +575,13 @@ public struct PhraseMatchClient: Sendable {
 
     // MARK: - Lookup stream
 
-    /// `POST /lookups`: run a lookup and stream its semantic events as they
-    /// arrive, without waiting for the response to finish.
+    /// Run a lookup and stream its semantic events as they arrive, without
+    /// waiting for the response to finish.
+    ///
+    /// On the default `.requestStream` transport this is `POST /lookups`
+    /// consumed as it streams. On `.jobs` (ticket #283) the same stream
+    /// comes from the durable job routes — submit, then the job's events —
+    /// under one `lookupDeadline`; see `runJobLookup`.
     ///
     /// Delivery rules from the contract (plan §4):
     /// - Events are yielded as frames complete: `accepted`, at most one
@@ -511,9 +605,15 @@ public struct PhraseMatchClient: Sendable {
                     // The lookup deadline holds for the whole stream on
                     // every session: an idle-timeout-only Foundation setup
                     // would never cut off a stream that keeps delivering
-                    // data.
+                    // data. On the job transport it covers the submit and
+                    // the events stream alike: one lookup, one budget.
                     try await withResourceDeadline(lookupDeadline) {
-                        try await self.runLookup(phrase: phrase, continuation: continuation)
+                        switch self.lookupTransport {
+                        case .requestStream:
+                            try await self.runLookup(phrase: phrase, continuation: continuation)
+                        case .jobs:
+                            try await self.runJobLookup(phrase: phrase, continuation: continuation)
+                        }
                     }
                 } catch is CancellationError {
                     // The consumer went away: cancellation is not a failure.
@@ -662,12 +762,165 @@ public struct PhraseMatchClient: Sendable {
         }
     }
 
+    // MARK: - Durable job lookup (transport `.jobs`)
+
+    /// The durable job lookup (ticket #283, contract
+    /// docs/plan/mvp-lookup-job-contract.md): submit the phrase with the
+    /// device token and an `Idempotency-Key`, then stream the job's
+    /// events through the same `consumeLookup` the request-stream route
+    /// feeds.
+    ///
+    /// One `lookupDeadline` covers the submit and the events stream —
+    /// the caller's race in `lookup(phrase:)` wraps both. Redirects stay
+    /// rejected and non-2xx answers go through `httpError(status:body:)`;
+    /// nothing here retries or reconnects.
+    ///
+    /// Idempotency key policy (owner decision "Q1 A"): the phrase's key
+    /// is retained across an unfinished attempt — a timeout, a
+    /// cancellation, a transport failure, or an interrupted stream — so
+    /// the next submit for the same phrase re-attaches to the same job;
+    /// a terminal event or any non-2xx answer spends the key and the next
+    /// submit uses a new one.
+    ///
+    /// The spend is ordered with delivery: a terminal event reaches the
+    /// consumer before this function can observe it, and a caller that
+    /// resubmits the phrase the moment `complete` arrives must not see
+    /// the finished attempt's key. The guarded discard therefore runs
+    /// from `consumeLookup`'s terminal callback — before the terminal
+    /// event is yielded — and is scoped to this attempt's key, so a
+    /// late exit from an overlapping attachment cannot retire the key a
+    /// newer attempt has stored.
+    private func runJobLookup(
+        phrase: String,
+        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
+    ) async throws {
+        let token = try deviceToken()
+        let idempotencyKey = idempotencyKeys.key(for: phrase)
+        let retireKey = {
+            self.idempotencyKeys.discard(for: phrase, key: idempotencyKey)
+        }
+        do {
+            let jobId = try await submitLookupJob(phrase: phrase,
+                                                  deviceToken: token,
+                                                  idempotencyKey: idempotencyKey)
+            // `consumeLookup` returns only on the terminal event, and its
+            // terminal callback has retired this attempt's key before the
+            // event was delivered.
+            try await streamLookupJobEvents(jobId: jobId,
+                                            deviceToken: token,
+                                            continuation: continuation,
+                                            onTerminal: retireKey)
+        } catch {
+            // A refusal — any non-2xx answer, surfaced as the typed HTTP
+            // error — spends the key too. Every other failure keeps it
+            // retained for the re-attach.
+            if case .http = error as? PhraseMatchClientError {
+                retireKey()
+            }
+            throw error
+        }
+    }
+
+    /// `POST /api/v1/lookup-jobs`: the submit. Accepts `201` (new job)
+    /// or `200` (idempotent replay of an existing job) and reads the
+    /// `jobId` out of the status document; any other answer is the typed
+    /// HTTP error carrying the envelope.
+    private func submitLookupJob(phrase: String,
+                                 deviceToken: String,
+                                 idempotencyKey: String) async throws -> UUID {
+        var request = URLRequest(url: url(path: "/api/v1/lookup-jobs"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(deviceToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
+        request.httpBody = try WireCoding.makeEncoder().encode(LookupRequest(phrase: phrase))
+        // The submit runs on the lookup's budget, not the JSON one: one
+        // lookup, one deadline.
+        request.timeoutInterval = lookupDeadline
+
+        let data: Data
+        let http: HTTPURLResponse
+        do {
+            (data, http) = try await performSend(request)
+        } catch {
+            // The stream never started: a transport failure is typed as
+            // such, deadline expiry as `.timeout`.
+            throw mapLookupFailure(error, streamStarted: false)
+        }
+        guard http.statusCode == 200 || http.statusCode == 201 else {
+            throw httpError(status: http.statusCode, body: data)
+        }
+        // The status document carries more (status, attempt, timestamps);
+        // the client uses its `jobId` and nothing else. A 2xx whose body
+        // carries no decodable UUID jobId is an invalid response, not a
+        // silent guess.
+        return try decode(JobSubmission.self, from: data).jobId
+    }
+
+    /// `GET /api/v1/lookup-jobs/{jobId}/events`: attach to the job's
+    /// event stream with the same device token and feed the existing
+    /// `consumeLookup`. No `Last-Event-ID` and no reconnect: the ticket
+    /// keeps both out of scope, so an interrupted stream stays an
+    /// interrupted lookup and the retained idempotency key re-attaches
+    /// on the next submit instead.
+    private func streamLookupJobEvents(
+        jobId: UUID,
+        deviceToken: String,
+        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation,
+        onTerminal: (() -> Void)? = nil
+    ) async throws {
+        var request = URLRequest(
+            url: url(path: "/api/v1/lookup-jobs/\(jobId.uuidString.lowercased())/events")
+        )
+        request.httpMethod = "GET"
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(deviceToken)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = lookupDeadline
+
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request, delegate: redirectRejector)
+        } catch {
+            // The stream never started: a transport failure is typed as
+            // such, deadline expiry as `.timeout`.
+            throw mapLookupFailure(error, streamStarted: false)
+        }
+        // Release the transfer on every exit path, exactly as the
+        // request-stream route does.
+        defer { bytes.task.cancel() }
+
+        do {
+            try await consumeLookup(bytes: bytes, response: response,
+                                    continuation: continuation, onTerminal: onTerminal)
+        } catch {
+            // After the headers arrived, a broken stream before the
+            // terminal event is an interrupted lookup.
+            throw mapLookupFailure(error, streamStarted: true)
+        }
+    }
+
+    /// The `jobId` member of the submit's status document. The other
+    /// members (`status`, `attempt`, timestamps, `result`, `error`) are
+    /// ignored: JSON decoding skips unknown members, and the client only
+    /// ever uses the identifier to attach to the events route.
+    private struct JobSubmission: Decodable, Sendable {
+        let jobId: UUID
+    }
+
     /// Consume a 200 event-stream response: deliver frames as they complete,
     /// finish on the terminal event, and treat anything else as interrupted.
+    ///
+    /// `onTerminal` runs synchronously before the terminal event is
+    /// yielded, so any state the attempt must commit — the job
+    /// transport's idempotency-key retirement — is done by the time the
+    /// terminal result can wake the consumer and start another operation.
     private func consumeLookup(
         bytes: URLSession.AsyncBytes,
         response: URLResponse,
-        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
+        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation,
+        onTerminal: (() -> Void)? = nil
     ) async throws {
         guard let http = response as? HTTPURLResponse else {
             throw PhraseMatchClientError.transport("lookup response has no HTTP header block")
@@ -695,12 +948,16 @@ public struct PhraseMatchClient: Sendable {
         frameLoop: for try await byte in bytes {
             for frame in parser.feed([byte]) {
                 guard case .decoded(let event) = try decodeFrame(frame) else { continue }
-                continuation.yield(event)
                 if event.isTerminal {
+                    // Commit the attempt's state before the terminal
+                    // event can wake the consumer.
+                    onTerminal?()
                     sawTerminal = true
+                    continuation.yield(event)
                     continuation.finish()
                     break frameLoop
                 }
+                continuation.yield(event)
             }
         }
         // EOF: per the SSE framing algorithm a frame is dispatched only on

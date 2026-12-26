@@ -273,8 +273,9 @@ private func fixtureData(_ relativePath: String) throws -> Data {
 /// Split an SSE fixture into per-frame byte chunks (each chunk is one
 /// `event:`/`data:` pair plus its blank line), comments included, so tests can
 /// push frames into a stream one at a time.
-private func fixtureFrameChunks(_ name: String) throws -> [Data] {
-    let text = try String(contentsOf: fixtureURL("contract/fixtures/wire/\(name)"),
+private func fixtureFrameChunks(_ name: String,
+                                directory: String = "contract/fixtures/wire") throws -> [Data] {
+    let text = try String(contentsOf: fixtureURL("\(directory)/\(name)"),
                           encoding: .utf8)
     var chunks: [Data] = []
     var current = ""
@@ -295,14 +296,20 @@ private func fixtureFrameChunks(_ name: String) throws -> [Data] {
 }
 
 private func makeClient(resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline,
-                        rejectsRedirects: Bool = true) throws -> PhraseMatchClient {
+                        rejectsRedirects: Bool = true,
+                        baseURLString: String = "http://127.0.0.1:8080",
+                        lookupTransport: LookupTransport = .requestStream,
+                        deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral
+) throws -> PhraseMatchClient {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [MockURLProtocol.self]
     let session = URLSession(configuration: configuration)
-    return try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080",
+    return try PhraseMatchClient(baseURLString: baseURLString,
                                  session: session,
                                  resourceDeadline: resourceDeadline,
-                                 rejectsRedirects: rejectsRedirects)
+                                 rejectsRedirects: rejectsRedirects,
+                                 lookupTransport: lookupTransport,
+                                 deviceToken: deviceToken)
 }
 
 /// A client built from a validated `ClientConfiguration` — the path a mobile
@@ -372,6 +379,37 @@ private func waitUntil(_ condition: @Sendable () -> Bool, timeout: Duration = .s
 }
 
 private let cardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
+
+// MARK: - Durable job fixtures (ticket #283)
+
+/// The device token the job-transport tests present on every job call.
+private let jobDeviceToken =
+    "b1af4d9c0e5a4f7891ab2cd34ef567890123456789abcdef0123456789abcdef0"
+
+/// The `jobId` and `status` members of the shared job submit document.
+private struct JobSubmitDocument: Decodable {
+    let jobId: UUID
+    let status: String
+}
+
+/// The shared submit document `contract/fixtures/mvp/job-submit.json`
+/// with its decoded `jobId`.
+private func jobSubmitDocument() throws -> (data: Data, jobId: UUID) {
+    let data = try fixtureData("contract/fixtures/mvp/job-submit.json")
+    let document = try JSONDecoder().decode(JobSubmitDocument.self, from: data)
+    return (data, document.jobId)
+}
+
+/// A client on the suite's mock transport with the job transport on,
+/// behind the `/pm` prefix, presenting `jobDeviceToken`.
+private func makeJobClient(baseURLString: String = "http://127.0.0.1:8080/pm",
+                           resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline
+) throws -> PhraseMatchClient {
+    try makeClient(resourceDeadline: resourceDeadline,
+                   baseURLString: baseURLString,
+                   lookupTransport: .jobs,
+                   deviceToken: { jobDeviceToken })
+}
 
 private func utcDate(year: Int, month: Int, day: Int, hour: Int, minute: Int,
                      second: Int, nanos: Int = 0) -> Date {
@@ -2537,6 +2575,317 @@ func makeFittingContent() -> CardContent {
         guard case .accepted = try #require(delivered.first) else {
             Issue.record("expected accepted, got \(delivered)"); return
         }
+    }
+
+    // MARK: Durable job lookup (ticket #283)
+
+    /// AC1: with `.jobs` and a `/pm` prefix, a lookup posts the submit to
+    /// the prefixed `/api/v1/lookup-jobs` and attaches to the prefixed
+    /// events route — both with the Bearer device token, the POST with an
+    /// `Idempotency-Key` — and delivers the shared `job-generated.sse`
+    /// fixture through its terminal `complete`, skipping the `progress`
+    /// frames as unknown events.
+    @Test func jobLookupSubmitsThenStreamsEvents() async throws {
+        let submit = try jobSubmitDocument()
+        let generated = try fixtureData("contract/fixtures/mvp/job-generated.sse")
+        let eventsPath = "/pm/api/v1/lookup-jobs/\(submit.jobId.uuidString.lowercased())/events"
+
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "POST" {
+                proto.respond(status: 201,
+                              headers: ["Content-Type": "application/json",
+                                        "Location": "/api/v1/lookup-jobs/\(submit.jobId.uuidString)"],
+                              body: submit.data)
+            } else {
+                proto.beginResponse(status: 200, headers: [
+                    "Content-Type": "text/event-stream",
+                    "Cache-Control": "no-cache",
+                ])
+                proto.write(generated)
+                proto.end()
+            }
+        }
+        let client = try makeJobClient()
+        var received: [ServerEvent] = []
+        for try await event in client.lookup(phrase: "делать из мухи слона") {
+            received.append(event)
+        }
+
+        // The documented event order is accepted -> progress -> preview ->
+        // progress x3 -> complete: the progress frames are unknown events
+        // and never reach the view layer, so the delivered sequence is the
+        // three known events, ending in the terminal complete.
+        #expect(received.count == 3)
+        guard case .accepted(let accepted) = try #require(received.first) else {
+            Issue.record("expected accepted first, got \(received)")
+            return
+        }
+        #expect(accepted.requestId == submit.jobId,
+                "the accepted frame's jobId reaches AcceptedEvent.requestId")
+        guard case .preview = try #require(received.dropFirst().first) else {
+            Issue.record("expected preview second, got \(received)")
+            return
+        }
+        guard case .complete(let complete) = try #require(received.last) else {
+            Issue.record("expected complete last, got \(received)")
+            return
+        }
+        #expect(complete.servedFrom == .generated)
+        #expect(complete.card.revision == 1)
+
+        // The two requests: the prefixed submit, then the prefixed events
+        // route, both carrying the Bearer device token.
+        #expect(MockURLProtocol.recordedRequests.count == 2)
+        let submitRequest = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(submitRequest.httpMethod == "POST")
+        #expect(encodedPath(of: submitRequest.url) == "/pm/api/v1/lookup-jobs")
+        #expect(submitRequest.value(forHTTPHeaderField: "Authorization")
+                == "Bearer \(jobDeviceToken)")
+        let idempotencyKey = try #require(
+            submitRequest.value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(UUID(uuidString: idempotencyKey) != nil,
+                "the idempotency key is a fresh UUID")
+        // The submit body is the contract's lookup request shape.
+        let body = try #require(MockURLProtocol.body(of: submitRequest))
+        let expectedRequest = try JSONDecoder().decode(
+            LookupRequestBody.self,
+            from: fixtureData("contract/fixtures/wire/lookup-request.json")
+        )
+        #expect(try JSONDecoder().decode(LookupRequestBody.self, from: body) == expectedRequest)
+
+        let eventsRequest = try #require(MockURLProtocol.recordedRequests.last)
+        #expect(eventsRequest.httpMethod == "GET")
+        #expect(encodedPath(of: eventsRequest.url) == eventsPath)
+        #expect(eventsRequest.value(forHTTPHeaderField: "Authorization")
+                == "Bearer \(jobDeviceToken)")
+        #expect(eventsRequest.value(forHTTPHeaderField: "Accept") == "text/event-stream")
+    }
+
+    /// AC2: a `409 lookup_in_progress` submit throws the typed HTTP error
+    /// with that code — the envelope's extra `jobId` member is ignored by
+    /// `ErrorEnvelope` — and no events request is sent.
+    @Test func jobLookupSurfacesLookupInProgress() async throws {
+        let submit = try jobSubmitDocument()
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 409,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data("""
+                          {"code":"lookup_in_progress","message":"A lookup job for this phrase is already running.","retryable":true,"jobId":"\(submit.jobId.uuidString)"}
+                          """.utf8))
+        }
+        let client = try makeJobClient()
+        do {
+            for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+            Issue.record("expected the typed 409")
+        } catch let error as PhraseMatchClientError {
+            guard case .http(409, .some(let envelope)) = error else {
+                Issue.record("expected .http(409), got \(error)")
+                return
+            }
+            #expect(envelope.code == "lookup_in_progress")
+            #expect(envelope.retryable)
+        }
+        // The refusal ends the lookup: one request only, no events attach.
+        #expect(MockURLProtocol.recordedRequests.count == 1)
+        #expect(MockURLProtocol.recordedRequests.first?.httpMethod == "POST")
+    }
+
+    /// AC3: an events stream kept open past `lookupDeadline` throws
+    /// `.timeout` — one budget covering the submit and the stream alike —
+    /// and cancels the open transfer.
+    @Test func jobLookupTimesOutOnAnOpenStream() async throws {
+        let client = try makeJobClient(resourceDeadline: 0.5)
+        let submit = try jobSubmitDocument()
+        let chunks = try fixtureFrameChunks("job-generated.sse",
+                                            directory: "contract/fixtures/mvp")
+        let box = StreamBox()
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "POST" {
+                proto.respond(status: 201,
+                              headers: ["Content-Type": "application/json"],
+                              body: submit.data)
+            } else {
+                proto.beginResponse(status: 200, headers: [
+                    "Content-Type": "text/event-stream",
+                ])
+                proto.write(chunks[0]) // accepted
+                box.store(proto)
+                // The events response stays open: only the deadline can
+                // end it.
+            }
+        }
+        let events = EventBox()
+        let consumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    events.append(event)
+                }
+            } catch {
+                events.setError(error)
+            }
+        }
+        #expect(await waitUntil { events.all.count == 1 })
+
+        await consumer.value
+
+        #expect(events.all.count == 1)
+        guard case .accepted = try #require(events.all.first) else {
+            Issue.record("expected accepted, got \(events.all)")
+            return
+        }
+        guard case .some(.timeout) = events.lastError as? PhraseMatchClientError else {
+            Issue.record("expected .timeout, got \(String(describing: events.lastError))")
+            return
+        }
+        // The deadline cancelled the open events transfer itself.
+        let proto = try #require(box.value)
+        #expect(await waitUntil({ proto.didStop }, timeout: .seconds(5)))
+        #expect(!proto.didComplete)
+    }
+
+    /// AC4 (owner decision "Q1 A"): the same phrase after a timed-out
+    /// attempt — the job still running on the server — reuses the
+    /// `Idempotency-Key`, and the 200 replay re-attaches to the same
+    /// job's events route; a submit started the moment the completed
+    /// lookup delivers its terminal result uses a new key, because the
+    /// finished attempt's key is retired before the terminal event is
+    /// delivered.
+    @Test func jobLookupReusesTheKeyOnlyAfterAnUnfinishedAttempt() async throws {
+        let submit = try jobSubmitDocument()
+        let chunks = try fixtureFrameChunks("job-generated.sse",
+                                            directory: "contract/fixtures/mvp")
+        let eventsPath = "/pm/api/v1/lookup-jobs/\(submit.jobId.uuidString.lowercased())/events"
+        let client = try makeJobClient(resourceDeadline: 0.5)
+
+        // Attempt 1: the submit is admitted (201) and the events response
+        // stays open past the deadline — a timeout with the job still
+        // running.
+        let openStream = StreamBox()
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "POST" {
+                proto.respond(status: 201,
+                              headers: ["Content-Type": "application/json"],
+                              body: submit.data)
+            } else {
+                proto.beginResponse(status: 200, headers: [
+                    "Content-Type": "text/event-stream",
+                ])
+                proto.write(chunks[0]) // accepted
+                openStream.store(proto)
+                // The events response stays open: only the deadline can
+                // end it.
+            }
+        }
+        let firstEvents = EventBox()
+        let firstConsumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    firstEvents.append(event)
+                }
+            } catch {
+                firstEvents.setError(error)
+            }
+        }
+        #expect(await waitUntil { firstEvents.all.count == 1 })
+        await firstConsumer.value
+        #expect(firstEvents.all.count == 1)
+        guard case .some(.timeout) = firstEvents.lastError as? PhraseMatchClientError else {
+            Issue.record("expected .timeout, got \(String(describing: firstEvents.lastError))")
+            return
+        }
+        let firstKey = try #require(
+            MockURLProtocol.recordedRequests.first?.value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(UUID(uuidString: firstKey) != nil)
+        // The deadline cancelled the open events transfer itself.
+        let openProto = try #require(openStream.value)
+        #expect(await waitUntil({ openProto.didStop }, timeout: .seconds(5)))
+        #expect(!openProto.didComplete)
+
+        // Attempt 2: the same phrase is submitted again while the job
+        // runs: the submit is answered 200 — the idempotent replay of
+        // the same job. The timed-out attempt left its key retained, so
+        // this submit reuses it and attaches to the same job's events.
+        MockURLProtocol.reset()
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "POST" {
+                proto.respond(status: 200,
+                              headers: ["Content-Type": "application/json"],
+                              body: submit.data)
+            } else {
+                proto.beginResponse(status: 200, headers: [
+                    "Content-Type": "text/event-stream",
+                ])
+                for chunk in chunks { proto.write(chunk) }
+                proto.end()
+            }
+        }
+        var sawTerminalComplete = false
+        var resubmitted: Task<Void, any Error>?
+        for try await event in client.lookup(phrase: "делать из мухи слона") {
+            if case .complete = event {
+                sawTerminalComplete = true
+                // The completed lookup's terminal result must arrive
+                // only after its key is retired: resubmit the phrase at
+                // once, from the consumer that just saw the terminal
+                // event, and the fresh submit must use a new key.
+                resubmitted = Task {
+                    for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+                }
+            }
+        }
+        #expect(sawTerminalComplete)
+        let replaySubmit = try #require(
+            MockURLProtocol.recordedRequests.first { $0.httpMethod == "POST" })
+        let replayKey = try #require(replaySubmit.value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(replayKey == firstKey,
+                "an unfinished attempt's key must be reused to re-attach")
+        let replayEvents = try #require(
+            MockURLProtocol.recordedRequests.first { $0.httpMethod == "GET" })
+        #expect(encodedPath(of: replayEvents.url) == eventsPath,
+                "the replay re-attaches to the same job's events route")
+
+        // The immediate resubmission after the completed lookup used a
+        // fresh key: the finished attempt's key was retired before its
+        // terminal event was delivered.
+        try await resubmitted?.value
+        let thirdKey = try #require(
+            MockURLProtocol.recordedRequests
+                .filter { $0.httpMethod == "POST" }
+                .last?
+                .value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(thirdKey != firstKey, "a finished attempt's key must not be reused")
+        #expect(UUID(uuidString: thirdKey) != nil)
+    }
+
+    /// AC7: a default-constructed client — no transport argument — still
+    /// posts the request-stream route `POST /api/v1/lookups`, carrying
+    /// neither the device token nor an idempotency key.
+    @Test func defaultTransportStillPostsToLookups() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let client = try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080",
+                                           session: URLSession(configuration: configuration))
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 503,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data("""
+                          {"code":"busy","message":"Try again.","retryable":true}
+                          """.utf8))
+        }
+        do {
+            for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+            Issue.record("expected the typed 503")
+        } catch let error as PhraseMatchClientError {
+            guard case .http(503, _) = error else {
+                Issue.record("expected .http(503), got \(error)")
+                return
+            }
+        }
+        let recorded = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(recorded.httpMethod == "POST")
+        #expect(recorded.url?.path == "/api/v1/lookups")
+        #expect(recorded.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(recorded.value(forHTTPHeaderField: "Idempotency-Key") == nil)
     }
 
     /// A malformed frame for a known event is a typed SSE error.
