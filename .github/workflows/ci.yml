@@ -51,6 +51,13 @@ jobs:
         run: npm ci --prefix contract
       - name: Run web tests
         run: node --test web/*.test.mjs
+      - name: Install the e2e dependencies
+        run: npm ci --prefix web/e2e
+      - name: Install Chromium for the e2e tests
+        working-directory: web/e2e
+        run: ./node_modules/.bin/playwright install --with-deps chromium
+      - name: Run the e2e tests
+        run: npm --prefix web/e2e test
 
   contract:
     name: CI / Contract

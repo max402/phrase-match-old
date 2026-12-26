@@ -58,10 +58,22 @@ class SelectTest(unittest.TestCase):
 
     def test_shared_unknown_and_empty_changes_run_everything(self):
         for paths in (["contract/card.schema.json"], [".github/workflows/ci.yml"],
-                      [".github/pull_request_template.md"], ["newthing/x"],
-                      ["backendish/x"], []):
+                      ["newthing/x"], ["backendish/x"], []):
             self.assertEqual(ci_scope.select(paths), set(ci_scope.JOBS), paths)
         self.assertEqual(ci_scope.select(["README.md"], everything=True), set(ci_scope.JOBS))
+
+    def test_pull_request_template_selects_no_component_jobs(self):
+        self.assertEqual(ci_scope.select([".github/pull_request_template.md"]), set())
+
+    def test_gitignore_selects_no_component_jobs(self):
+        self.assertEqual(ci_scope.select([".gitignore"]), set())
+
+    def test_exempt_paths_do_not_hide_component_changes(self):
+        self.assertEqual(
+            ci_scope.select([".github/pull_request_template.md", ".gitignore",
+                             "web/e2e/lookup.spec.mjs"]),
+            {"web"},
+        )
 
     def test_a_mixed_change_is_the_union(self):
         self.assertEqual(ci_scope.select(["web/a.mjs", "ios/b.swift", "docs/c.md"]), {"web", "ios"})

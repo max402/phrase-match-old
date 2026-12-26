@@ -7,14 +7,16 @@ export default defineConfig({
   testMatch: "*.spec.mjs",
   fullyParallel: false,
   retries: process.env.CI ? 1 : 0,
-  reporter: process.env.CI ? "line" : "list",
+  // The list reporter records each case title and its outcome, so the CI log
+  // names every browser case.
+  reporter: "list",
   use: {
     baseURL: `http://127.0.0.1:${port}`,
   },
   webServer: {
     command: "node serve-fixture.mjs",
     url: `http://127.0.0.1:${port}/`,
-    reuseExistingServer: !process.env.CI,
+    reuseExistingServer: false,
     timeout: 30_000,
     env: { PM_E2E_PORT: port },
   },
