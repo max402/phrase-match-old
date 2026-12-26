@@ -146,6 +146,17 @@
     <string name="terms_accept">Accept</string>
     <string name="terms_cancel">Not now</string>
 
+    <!-- The like toggle on a counterpart (#262, part of #4): the toggle states
+         the writer's own like on the directed variant, and the count line shows
+         the total only once the server has answered one. The account-required
+         wording is what an anonymous tap earns instead of a request, beside the
+         button that leads to Settings to sign in. -->
+    <string name="like_toggle_label">Like</string>
+    <string name="like_toggle_liked">Liked</string>
+    <string name="like_count">%1$d likes</string>
+    <string name="account_required">Sign in to like a counterpart.</string>
+    <string name="account_required_open_settings">Open Settings</string>
+
     <!-- The card-correction editor (GH-128, part of #58). The source and the
          list structure are readonly; the form binds every approved editable
          field of the draft, and the failure wording is shared with the lookup

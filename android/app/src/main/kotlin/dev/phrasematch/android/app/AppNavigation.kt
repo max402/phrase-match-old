@@ -34,6 +34,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.phrasematch.android.R
 import dev.phrasematch.android.account.AccountSessionManager
+import dev.phrasematch.android.account.AccountState
 import dev.phrasematch.android.community.CommentThreadViewModel
 import dev.phrasematch.android.community.OkHttpCommunityClient
 import dev.phrasematch.android.configuration.BackendEndpoint
@@ -166,11 +167,21 @@ class CardEditorViewModelFactory(
  *  single-request deadline, since a projection read is one JSON GET and not a
  *  generated stream. One factory instance belongs to one backend and one opened
  *  sense, so the sense survives rotation and a re-created destination while a
- *  replaced backend gets a fresh one. */
+ *  replaced backend gets a fresh one.
+ *
+ *  The like write (#262) runs on the same backend's #160 community route —
+ *  [OkHttpCommunityClient] over the session's own [AccountSessionManager], the
+ *  owner of the credential the write authenticates with — and the tap's account
+ *  check refreshes that owner from local storage before reading its state, so a
+ *  saved live account is recognized on the first tap after a relaunch without a
+ *  detour through Settings, and a changed account is recognized on the next tap.
+ *  A session with no owner has no community route and no like: every tap is the
+ *  anonymous one. */
 class SenseViewModelFactory(
     private val endpoint: BackendEndpoint,
     private val senseId: String,
     private val targetLanguage: String,
+    private val account: AccountSessionManager?,
 ) : ViewModelProvider.Factory {
 
     @Suppress("UNCHECKED_CAST")
@@ -179,6 +190,25 @@ class SenseViewModelFactory(
             senseClient = OkHttpSenseClient(ClientConfiguration(endpoint)),
             senseId = senseId,
             targetLanguage = targetLanguage,
+            communityClient = account?.let {
+                OkHttpCommunityClient(ClientConfiguration(endpoint), it)
+            },
+            currentAccountKey = {
+                val owner = account
+                if (owner == null) {
+                    null
+                } else {
+                    // Re-read the stored session before deciding anything: a
+                    // fresh owner starts Anonymous, and a saved live account
+                    // must not wait for a Settings visit to be recognized.
+                    owner.refresh()
+                    if (owner.state.value == AccountState.SignedIn) {
+                        owner.session().principalId
+                    } else {
+                        null
+                    }
+                }
+            },
         ) as T
 }
 
@@ -623,8 +653,10 @@ private fun EditorDestination(
  *  A tapped counterpart navigates to the sense it names, asked for in the
  *  language this screen was reading towards: the counterpart's own sense seen
  *  from the side the writer came in on. Every action is the ViewModel's or the
- *  host's — the screen sends nothing itself. Unconfigured, there is no backend
- *  to read a projection from and the destination says so. */
+ *  host's — the screen sends nothing itself. The like toggle on a row (#262)
+ *  is the ViewModel's action too, over the session's account owner, and the
+ *  anonymous tap's Settings button is the host's navigation. Unconfigured,
+ *  there is no backend to read a projection from and the destination says so. */
 @Composable
 private fun SenseDestination(
     container: AppContainer,
@@ -650,13 +682,13 @@ private fun SenseDestination(
                     endpoint = active.endpoint,
                     senseId = senseId,
                     targetLanguage = targetLanguage,
+                    account = active.account,
                 ),
             )
 
             LaunchedEffect(viewModel) { viewModel.open() }
 
             val state by viewModel.state.collectAsStateWithLifecycle()
-
             // The sense's comment thread (#263): one thread view model per
             // session and sense, over the session's own community routes and
             // the session owner that decides who may write. A session without
@@ -671,6 +703,10 @@ private fun SenseDestination(
                     },
                     onRetry = viewModel::retry,
                     onBack = { navController.popBackStack() },
+                    onToggleLike = viewModel::toggleLike,
+                    onOpenSettings = {
+                        navController.navigate(AppRoutes.SETTINGS) { launchSingleTop = true }
+                    },
                 )
             } else {
                 val threadViewModel: CommentThreadViewModel = viewModel(
@@ -692,6 +728,10 @@ private fun SenseDestination(
                     },
                     onRetry = viewModel::retry,
                     onBack = { navController.popBackStack() },
+                    onToggleLike = viewModel::toggleLike,
+                    onOpenSettings = {
+                        navController.navigate(AppRoutes.SETTINGS) { launchSingleTop = true }
+                    },
                     thread = threadState,
                     onDraftChange = threadViewModel::draftChanged,
                     onSendComment = threadViewModel::send,
