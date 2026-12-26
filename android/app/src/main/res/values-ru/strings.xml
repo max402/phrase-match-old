@@ -161,6 +161,17 @@
     <string name="report_error">Не удалось отправить отчёт. Выберите причину ещё раз, чтобы повторить.</string>
     <string name="report_error_signed_out">Не удалось отправить отчёт.</string>
 
+    <!-- Proposing a correction (GH-264): the action that opens the form on
+         an opened sense, the one input per editable field of the proposal
+         request, the submit, and the verdicts the form shows. -->
+    <string name="proposal_open">Предложить исправление</string>
+    <string name="proposal_label">Предлагаемая формулировка</string>
+    <string name="proposal_note">Заметка для модератора (необязательно)</string>
+    <string name="proposal_submit">Отправить предложение</string>
+    <string name="proposal_submitting">Отправка…</string>
+    <string name="proposal_pending">Отправлено — модератор проверит его перед публикацией.</string>
+    <string name="proposal_account_required">Войдите, чтобы предложить исправление.</string>
+
     <!-- The card-correction editor (GH-128, part of #58). The source and the
          list structure are readonly; the form binds every approved editable
          field of the draft, and the failure wording is shared with the lookup

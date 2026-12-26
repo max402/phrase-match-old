@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
 import dev.phrasematch.android.community.CommentThreadSection
 import dev.phrasematch.android.community.CommentThreadState
+import dev.phrasematch.android.community.ProposalSection
+import dev.phrasematch.android.community.ProposalState
 import dev.phrasematch.android.community.ReportReason
 import dev.phrasematch.android.ui.FailureMessage
 import dev.phrasematch.android.ui.OpenableCounterpart
@@ -62,6 +64,13 @@ import dev.phrasematch.android.ui.VariantCard
  *  host that has not moved to the thread shows exactly the screen it showed
  *  before.
  *
+ *  The proposal section (#264) sits with the thread: a [ProposalSection]
+ *  over [ProposalState] when the host supplies one — the `proposal.open`
+ *  action that opens the correction form, and the form's own pending,
+ *  failure and account-required verdicts — and nothing at all when the host
+ *  has no proposal state, so a host that has not moved to proposals shows
+ *  exactly the screen it showed before.
+ *
  *  The screen scrolls, so five wrapped counterparts and their glosses stay
  *  readable on a phone-sized viewport at a large font scale, and Back is the
  *  destination's own control rather than only the system gesture. Stateless: it
@@ -80,6 +89,13 @@ fun SenseScreen(
     onRetryThread: () -> Unit = {},
     onReport: (commentId: Long, reason: ReportReason) -> Unit = { _, _ -> },
     onDismissReport: () -> Unit = {},
+    proposal: ProposalState? = null,
+    onProposalOpen: () -> Unit = {},
+    onProposalLabelChange: (String) -> Unit = {},
+    onProposalNoteChange: (String) -> Unit = {},
+    onProposalSubmit: () -> Unit = {},
+    onProposalAcceptTerms: () -> Unit = {},
+    onProposalDismissTerms: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -140,6 +156,21 @@ fun SenseScreen(
                     }
                 }
             }
+        }
+
+        // The proposal section (#264): the correction form behind the
+        // proposal.open action, rendered by the community section itself. A
+        // host without proposal state shows no section at all.
+        proposal?.let { proposalState ->
+            ProposalSection(
+                state = proposalState,
+                onOpen = onProposalOpen,
+                onLabelChange = onProposalLabelChange,
+                onNoteChange = onProposalNoteChange,
+                onSubmit = onProposalSubmit,
+                onAcceptTerms = onProposalAcceptTerms,
+                onDismissTerms = onProposalDismissTerms,
+            )
         }
 
         // The sense's comment thread (#263): the discussion under the

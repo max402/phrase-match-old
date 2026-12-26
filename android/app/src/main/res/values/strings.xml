@@ -159,6 +159,19 @@
     <string name="report_error">The report could not be sent. Choose a reason again to retry.</string>
     <string name="report_error_signed_out">The report could not be sent.</string>
 
+    <!-- Proposing a correction (GH-264): the action that opens the form on
+         an opened sense, the one input per editable field of the proposal
+         request, the submit, and the verdicts the form shows — a landed
+         submit is pending a moderator\'s review and changes nothing shown,
+         and an anonymous submit meets the account wall without a request. -->
+    <string name="proposal_open">Propose a correction</string>
+    <string name="proposal_label">Proposed label</string>
+    <string name="proposal_note">Note for the moderator (optional)</string>
+    <string name="proposal_submit">Send proposal</string>
+    <string name="proposal_submitting">Sending…</string>
+    <string name="proposal_pending">Sent — a moderator will review it before it is published.</string>
+    <string name="proposal_account_required">Sign in to propose a correction.</string>
+
     <!-- The card-correction editor (GH-128, part of #58). The source and the
          list structure are readonly; the form binds every approved editable
          field of the draft, and the failure wording is shared with the lookup
