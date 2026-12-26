@@ -10,6 +10,7 @@ import dev.phrasematch.android.network.ClientConfiguration
 import dev.phrasematch.android.network.OkHttpPhraseMatchClient
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Duration
@@ -17,6 +18,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -83,21 +85,25 @@ class LookupIntegrationTest {
         }
     }
 
-    /** Run [body] against a [Harness] on the started [server], with the real
-     *  transport's Main dispatcher: the view model's work runs on
-     *  [Dispatchers.Default] and every wait in the test is a poll on the state
-     *  the real stack produced, never a virtual clock. */
+    /** Run [body] against a [Harness] on the started [server], with Main and the
+     *  test body itself on the same single-thread dispatcher: the view model's
+     *  work interleaves with the test's polls on that one thread, so a screen
+     *  state the test observes on it always has its log line already recorded,
+     *  and every wait is a poll on real elapsed time, never a virtual clock. */
     private fun integrationTest(body: suspend (Harness) -> Unit) {
         val server = MockWebServer()
         server.start()
-        Dispatchers.setMain(Dispatchers.Default)
+        val dispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        Dispatchers.setMain(dispatcher)
         try {
-            runBlocking {
-                val harness = Harness(server)
-                try {
-                    withTimeout(90.seconds) { body(harness) }
-                } finally {
-                    harness.close()
+            dispatcher.use {
+                runBlocking(dispatcher) {
+                    val harness = Harness(server)
+                    try {
+                        withTimeout(90.seconds) { body(harness) }
+                    } finally {
+                        harness.close()
+                    }
                 }
             }
         } finally {
