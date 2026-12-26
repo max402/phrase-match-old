@@ -2743,19 +2743,24 @@ func makeFittingContent() -> CardContent {
         #expect(!proto.didComplete)
     }
 
-    /// AC4 (owner decision "Q1 A"): the same phrase after an unfinished
-    /// attempt — here an interrupted events stream — reuses the
-    /// `Idempotency-Key` and re-attaches to the same job; after a
-    /// completed lookup the key is spent and the next submit for that
-    /// phrase uses a new one.
+    /// AC4 (owner decision "Q1 A"): the same phrase after a timed-out
+    /// attempt — the job still running on the server — reuses the
+    /// `Idempotency-Key`, and the 200 replay re-attaches to the same
+    /// job's events route; a submit started the moment the completed
+    /// lookup delivers its terminal result uses a new key, because the
+    /// finished attempt's key is retired before the terminal event is
+    /// delivered.
     @Test func jobLookupReusesTheKeyOnlyAfterAnUnfinishedAttempt() async throws {
         let submit = try jobSubmitDocument()
         let chunks = try fixtureFrameChunks("job-generated.sse",
                                             directory: "contract/fixtures/mvp")
-        let client = try makeJobClient()
+        let eventsPath = "/pm/api/v1/lookup-jobs/\(submit.jobId.uuidString.lowercased())/events"
+        let client = try makeJobClient(resourceDeadline: 0.5)
 
-        // Attempt 1: the submit is admitted, but the events stream breaks
-        // before its terminal event — an interrupted, unfinished lookup.
+        // Attempt 1: the submit is admitted (201) and the events response
+        // stays open past the deadline — a timeout with the job still
+        // running.
+        let openStream = StreamBox()
         MockURLProtocol.handler = { request, proto in
             if request.httpMethod == "POST" {
                 proto.respond(status: 201,
@@ -2766,29 +2771,44 @@ func makeFittingContent() -> CardContent {
                     "Content-Type": "text/event-stream",
                 ])
                 proto.write(chunks[0]) // accepted
-                proto.fail(URLError(.networkConnectionLost))
+                openStream.store(proto)
+                // The events response stays open: only the deadline can
+                // end it.
             }
         }
-        do {
-            for try await _ in client.lookup(phrase: "делать из мухи слона") {}
-            Issue.record("expected the interrupted stream")
-        } catch let error as PhraseMatchClientError {
-            guard case .interruptedStream = error else {
-                Issue.record("expected .interruptedStream, got \(error)")
-                return
+        let firstEvents = EventBox()
+        let firstConsumer = Task {
+            do {
+                for try await event in client.lookup(phrase: "делать из мухи слона") {
+                    firstEvents.append(event)
+                }
+            } catch {
+                firstEvents.setError(error)
             }
+        }
+        #expect(await waitUntil { firstEvents.all.count == 1 })
+        await firstConsumer.value
+        #expect(firstEvents.all.count == 1)
+        guard case .some(.timeout) = firstEvents.lastError as? PhraseMatchClientError else {
+            Issue.record("expected .timeout, got \(String(describing: firstEvents.lastError))")
+            return
         }
         let firstKey = try #require(
             MockURLProtocol.recordedRequests.first?.value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(UUID(uuidString: firstKey) != nil)
+        // The deadline cancelled the open events transfer itself.
+        let openProto = try #require(openStream.value)
+        #expect(await waitUntil({ openProto.didStop }, timeout: .seconds(5)))
+        #expect(!openProto.didComplete)
 
-        // Attempt 2: the same phrase, and the lookup now completes. The
-        // unfinished attempt left its key retained, so this submit reuses
-        // it instead of starting a second generation.
+        // Attempt 2: the same phrase is submitted again while the job
+        // runs: the submit is answered 200 — the idempotent replay of
+        // the same job. The timed-out attempt left its key retained, so
+        // this submit reuses it and attaches to the same job's events.
         MockURLProtocol.reset()
         MockURLProtocol.handler = { request, proto in
             if request.httpMethod == "POST" {
-                proto.respond(status: 201,
+                proto.respond(status: 200,
                               headers: ["Content-Type": "application/json"],
                               body: submit.data)
             } else {
@@ -2800,37 +2820,39 @@ func makeFittingContent() -> CardContent {
             }
         }
         var sawTerminalComplete = false
+        var resubmitted: Task<Void, any Error>?
         for try await event in client.lookup(phrase: "делать из мухи слона") {
-            if case .complete = event { sawTerminalComplete = true }
-        }
-        #expect(sawTerminalComplete)
-        let secondKey = try #require(
-            MockURLProtocol.recordedRequests.first?.value(forHTTPHeaderField: "Idempotency-Key"))
-        #expect(secondKey == firstKey,
-                "an unfinished attempt's key must be reused to re-attach")
-
-        // Attempt 3: the completed lookup spent its key, so the same
-        // phrase now submits with a new one. The refusal here ends the
-        // attempt after the one recorded request.
-        MockURLProtocol.reset()
-        MockURLProtocol.handler = { _, proto in
-            proto.respond(status: 409,
-                          headers: ["Content-Type": "application/json"],
-                          body: Data("""
-                          {"code":"lookup_in_progress","message":"A lookup job for this phrase is already running.","retryable":true}
-                          """.utf8))
-        }
-        do {
-            for try await _ in client.lookup(phrase: "делать из мухи слона") {}
-            Issue.record("expected the typed 409")
-        } catch let error as PhraseMatchClientError {
-            guard case .http(409, _) = error else {
-                Issue.record("expected .http(409), got \(error)")
-                return
+            if case .complete = event {
+                sawTerminalComplete = true
+                // The completed lookup's terminal result must arrive
+                // only after its key is retired: resubmit the phrase at
+                // once, from the consumer that just saw the terminal
+                // event, and the fresh submit must use a new key.
+                resubmitted = Task {
+                    for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+                }
             }
         }
+        #expect(sawTerminalComplete)
+        let replaySubmit = try #require(
+            MockURLProtocol.recordedRequests.first { $0.httpMethod == "POST" })
+        let replayKey = try #require(replaySubmit.value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(replayKey == firstKey,
+                "an unfinished attempt's key must be reused to re-attach")
+        let replayEvents = try #require(
+            MockURLProtocol.recordedRequests.first { $0.httpMethod == "GET" })
+        #expect(encodedPath(of: replayEvents.url) == eventsPath,
+                "the replay re-attaches to the same job's events route")
+
+        // The immediate resubmission after the completed lookup used a
+        // fresh key: the finished attempt's key was retired before its
+        // terminal event was delivered.
+        try await resubmitted?.value
         let thirdKey = try #require(
-            MockURLProtocol.recordedRequests.first?.value(forHTTPHeaderField: "Idempotency-Key"))
+            MockURLProtocol.recordedRequests
+                .filter { $0.httpMethod == "POST" }
+                .last?
+                .value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(thirdKey != firstKey, "a finished attempt's key must not be reused")
         #expect(UUID(uuidString: thirdKey) != nil)
     }

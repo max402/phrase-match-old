@@ -388,22 +388,22 @@ public struct AcceptedEvent: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        let requestId = try container.decodeIfPresent(UUID.self, forKey: .requestId)
-        let jobId = try container.decodeIfPresent(UUID.self, forKey: .jobId)
-        switch (requestId, jobId) {
-        case let (.some(value), .none), let (.none, .some(value)):
-            self.requestId = value
-        case (.some, .some):
+        // `contains` reports member *presence*, so an explicit null still
+        // counts as present: a frame pairing one UUID with a null in the
+        // other field carries both members and is rejected, exactly as
+        // two UUIDs are.
+        let hasRequestId = container.contains(.requestId)
+        let hasJobId = container.contains(.jobId)
+        guard hasRequestId != hasJobId else {
             throw DecodingError.dataCorrupted(DecodingError.Context(
                 codingPath: decoder.codingPath,
-                debugDescription: "accepted carries both requestId and jobId"
-            ))
-        case (.none, .none):
-            throw DecodingError.dataCorrupted(DecodingError.Context(
-                codingPath: decoder.codingPath,
-                debugDescription: "accepted carries neither requestId nor jobId"
+                debugDescription: hasRequestId
+                    ? "accepted carries both requestId and jobId"
+                    : "accepted carries neither requestId nor jobId"
             ))
         }
+        self.requestId = try container.decode(UUID.self,
+                                              forKey: hasRequestId ? .requestId : .jobId)
     }
 
     public func encode(to encoder: any Encoder) throws {

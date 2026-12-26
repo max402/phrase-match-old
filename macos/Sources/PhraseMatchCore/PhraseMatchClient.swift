@@ -200,12 +200,14 @@ final class JobIdempotencyKeys: @unchecked Sendable {
         return fresh
     }
 
-    /// Drop the retained key for `phrase`, so the next submit for it uses
-    /// a new one.
-    func discard(for phrase: String) {
+    /// Drop the retained key for `phrase` only if it is still `key` — the
+    /// key of the attempt being retired — so the next submit for the
+    /// phrase uses a new one. A late exit from an attempt that a newer
+    /// attempt has already replaced must not remove the newer key.
+    func discard(for phrase: String, key: String) {
         lock.lock()
         defer { lock.unlock() }
-        keys[phrase] = nil
+        if keys[phrase] == key { keys[phrase] = nil }
     }
 }
 
@@ -779,28 +781,41 @@ public struct PhraseMatchClient: Sendable {
     /// the next submit for the same phrase re-attaches to the same job;
     /// a terminal event or any non-2xx answer spends the key and the next
     /// submit uses a new one.
+    ///
+    /// The spend is ordered with delivery: a terminal event reaches the
+    /// consumer before this function can observe it, and a caller that
+    /// resubmits the phrase the moment `complete` arrives must not see
+    /// the finished attempt's key. The guarded discard therefore runs
+    /// from `consumeLookup`'s terminal callback — before the terminal
+    /// event is yielded — and is scoped to this attempt's key, so a
+    /// late exit from an overlapping attachment cannot retire the key a
+    /// newer attempt has stored.
     private func runJobLookup(
         phrase: String,
         continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
     ) async throws {
         let token = try deviceToken()
         let idempotencyKey = idempotencyKeys.key(for: phrase)
+        let retireKey = {
+            self.idempotencyKeys.discard(for: phrase, key: idempotencyKey)
+        }
         do {
             let jobId = try await submitLookupJob(phrase: phrase,
                                                   deviceToken: token,
                                                   idempotencyKey: idempotencyKey)
+            // `consumeLookup` returns only on the terminal event, and its
+            // terminal callback has retired this attempt's key before the
+            // event was delivered.
             try await streamLookupJobEvents(jobId: jobId,
                                             deviceToken: token,
-                                            continuation: continuation)
-            // `consumeLookup` returns only on the terminal event: the
-            // attempt is finished and its key is spent.
-            idempotencyKeys.discard(for: phrase)
+                                            continuation: continuation,
+                                            onTerminal: retireKey)
         } catch {
             // A refusal — any non-2xx answer, surfaced as the typed HTTP
             // error — spends the key too. Every other failure keeps it
             // retained for the re-attach.
             if case .http = error as? PhraseMatchClientError {
-                idempotencyKeys.discard(for: phrase)
+                retireKey()
             }
             throw error
         }
@@ -852,7 +867,8 @@ public struct PhraseMatchClient: Sendable {
     private func streamLookupJobEvents(
         jobId: UUID,
         deviceToken: String,
-        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
+        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation,
+        onTerminal: (() -> Void)? = nil
     ) async throws {
         var request = URLRequest(
             url: url(path: "/api/v1/lookup-jobs/\(jobId.uuidString.lowercased())/events")
@@ -876,7 +892,8 @@ public struct PhraseMatchClient: Sendable {
         defer { bytes.task.cancel() }
 
         do {
-            try await consumeLookup(bytes: bytes, response: response, continuation: continuation)
+            try await consumeLookup(bytes: bytes, response: response,
+                                    continuation: continuation, onTerminal: onTerminal)
         } catch {
             // After the headers arrived, a broken stream before the
             // terminal event is an interrupted lookup.
@@ -894,10 +911,16 @@ public struct PhraseMatchClient: Sendable {
 
     /// Consume a 200 event-stream response: deliver frames as they complete,
     /// finish on the terminal event, and treat anything else as interrupted.
+    ///
+    /// `onTerminal` runs synchronously before the terminal event is
+    /// yielded, so any state the attempt must commit — the job
+    /// transport's idempotency-key retirement — is done by the time the
+    /// terminal result can wake the consumer and start another operation.
     private func consumeLookup(
         bytes: URLSession.AsyncBytes,
         response: URLResponse,
-        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
+        continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation,
+        onTerminal: (() -> Void)? = nil
     ) async throws {
         guard let http = response as? HTTPURLResponse else {
             throw PhraseMatchClientError.transport("lookup response has no HTTP header block")
@@ -925,12 +948,16 @@ public struct PhraseMatchClient: Sendable {
         frameLoop: for try await byte in bytes {
             for frame in parser.feed([byte]) {
                 guard case .decoded(let event) = try decodeFrame(frame) else { continue }
-                continuation.yield(event)
                 if event.isTerminal {
+                    // Commit the attempt's state before the terminal
+                    // event can wake the consumer.
+                    onTerminal?()
                     sawTerminal = true
+                    continuation.yield(event)
                     continuation.finish()
                     break frameLoop
                 }
+                continuation.yield(event)
             }
         }
         // EOF: per the SSE framing algorithm a frame is dispatched only on

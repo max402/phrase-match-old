@@ -242,6 +242,19 @@ private func feedByteByByte(
                 frame: SSEFrame(event: "accepted",
                                 data: "{\"jobId\":\"\(jobID)\",\"requestId\":\"\(requestID)\"}"))
         }
+        // A UUID paired with an explicit null in the other field: the null
+        // member is present, so the frame still carries both members and is
+        // rejected, in each field position.
+        #expect(throws: ServerEventError.self) {
+            _ = try ServerEvent(
+                frame: SSEFrame(event: "accepted",
+                                data: "{\"jobId\":\"\(jobID)\",\"requestId\":null}"))
+        }
+        #expect(throws: ServerEventError.self) {
+            _ = try ServerEvent(
+                frame: SSEFrame(event: "accepted",
+                                data: "{\"requestId\":\"\(requestID)\",\"jobId\":null}"))
+        }
         // Neither member: rejected.
         #expect(throws: ServerEventError.self) {
             _ = try ServerEvent(frame: SSEFrame(event: "accepted", data: "{}"))
