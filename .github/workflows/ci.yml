@@ -106,6 +106,24 @@ jobs:
       - name: Run backend tests
         working-directory: backend
         run: bash ../.github/scripts/run-backend-tests.sh
+      - name: Report migration-check unit test results
+        # The checker's offline cases in verbose mode: python
+        # unittest -v prints one "... ok" / "... FAIL" line per case with
+        # its full name, so the job log names every case — passing, empty,
+        # missing, skipped, failed, duplicated and unreadable XML — and
+        # its actual outcome. They run before the check below, so their
+        # log is on record even when that check fails.
+        run: python3 -m unittest discover -s .github/scripts -p test_check_migration_tests.py -v
+      - name: Confirm the named migration tests executed
+        # Reads the fresh JUnit XML the test step just wrote — Gradle
+        # rewrites backend/build/test-results/test on every test run — and
+        # fails unless #146's two named migration cases (the vector
+        # migration's clean-install and upgrade cases) each appear exactly
+        # once, executed and passing. An empty or skipped result fails
+        # here: a green Gradle step alone does not distinguish a suite
+        # that ran from one that was filtered out or never executed
+        # (GH-173).
+        run: python3 .github/scripts/check-migration-tests.py backend/build/test-results/test
       - name: Report retry-wrapper unit test results
         # The wrapper's six regression cases in verbose mode: python
         # unittest -v prints one "... ok" / "... FAIL" line per case with
