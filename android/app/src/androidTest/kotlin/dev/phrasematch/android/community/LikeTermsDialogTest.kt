@@ -120,12 +120,13 @@ class LikeTermsDialogTest {
                         onClick = { flow.start(VARIANT_ID, CREDENTIAL) },
                         modifier = Modifier.testTag("like.button"),
                     ) { Text("Like") }
-                    if (terms != null) {
+                    // The dialog stays up while the acceptance is in flight.
+                    if (terms != null || state is LikeTermsState.Accepting) {
                         // The production dialog, bound to the flow exactly the
                         // way the Like button's host binds it.
                         DevelopmentTermsDialog(
                             sending = state is LikeTermsState.Accepting,
-                            failure = terms.failure,
+                            failure = terms?.failure,
                             onAccept = { flow.acceptTerms() },
                             onDismiss = { flow.dismissTerms() },
                         )

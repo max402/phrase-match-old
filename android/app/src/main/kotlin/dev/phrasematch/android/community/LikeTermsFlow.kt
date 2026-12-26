@@ -163,10 +163,7 @@ internal class LikeTermsFlow(
      *  dialog; every other verdict ends it. */
     private suspend fun runLike(operation: PendingLike) {
         val like = try {
-            if (!isCurrentCredential(operation.credential)) {
-                retire(operation)
-                return
-            }
+            if (!stillOwns(operation)) return
             client.setLike(operation.credential, operation.variantId, liked = true)
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -177,11 +174,7 @@ internal class LikeTermsFlow(
         // The account may have changed while the request was in flight: the
         // result belongs to the retired operation's credential and is
         // dropped, never delivered for a like nobody holds any more.
-        if (pending !== operation) return
-        if (!isCurrentCredential(operation.credential)) {
-            retire(operation)
-            return
-        }
+        if (!stillOwns(operation)) return
         pending = null
         _state.value = LikeTermsState.Idle
         onResult(operation.variantId, like)
@@ -192,16 +185,13 @@ internal class LikeTermsFlow(
      *  account are still the caller's — the same like PUT replayed once.
      *
      *  A failed acceptance is not the operation's end: unless the credential
-     *  was invalidated, the flow returns to [LikeTermsState.AwaitingTerms]
-     *  with the mapped failure and an explicit new confirmation is the
-     *  retry. A failed replay is an ordinary failure, including a second
-     *  `terms_required` — the dialog never prompts twice. */
+     *  is no longer the live one, the flow returns to
+     *  [LikeTermsState.AwaitingTerms] with the mapped failure and an explicit
+     *  new confirmation is the retry. A failed replay is an ordinary failure,
+     *  including a second `terms_required` — the dialog never prompts twice. */
     private suspend fun runAcceptance(operation: PendingLike) {
         val like = try {
-            if (!isCurrentCredential(operation.credential)) {
-                retire(operation)
-                return
-            }
+            if (!stillOwns(operation)) return
             try {
                 client.acceptTerms(operation.credential)
             } catch (cancellation: CancellationException) {
@@ -213,11 +203,7 @@ internal class LikeTermsFlow(
             // Recheck operation and account ownership before the replay: a
             // dismissal or an account change during the acceptance retires
             // the operation, and the replay is not owed.
-            if (pending !== operation) return
-            if (!isCurrentCredential(operation.credential)) {
-                retire(operation)
-                return
-            }
+            if (!stillOwns(operation)) return
             client.setLike(operation.credential, operation.variantId, liked = true)
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -225,11 +211,7 @@ internal class LikeTermsFlow(
             replayFailed(operation, failure)
             return
         }
-        if (pending !== operation) return
-        if (!isCurrentCredential(operation.credential)) {
-            retire(operation)
-            return
-        }
+        if (!stillOwns(operation)) return
         pending = null
         _state.value = LikeTermsState.Idle
         onResult(operation.variantId, like)
@@ -242,11 +224,7 @@ internal class LikeTermsFlow(
      *  another decoded code, a 403 with no decodable envelope, and every
      *  other failure are ordinary ones that end the operation. */
     private suspend fun refusalFailed(operation: PendingLike, failure: ClientFailure) {
-        if (pending !== operation) return
-        if (!isCurrentCredential(operation.credential)) {
-            retire(operation)
-            return
-        }
+        if (!stillOwns(operation)) return
         if (isTermsRefusal(failure)) {
             _state.value = LikeTermsState.AwaitingTerms(operation.variantId, failure = null)
             return
@@ -255,24 +233,13 @@ internal class LikeTermsFlow(
         _state.value = LikeTermsState.Failed(FailureMapper.from(failure))
     }
 
-    /** The acceptance's failure. A failure that invalidated the credential
-     *  (the client's 401 rule) ends the operation — there is no credential
-     *  left to accept with — while every other failure returns the flow to
-     *  the dialog with its mapped failure, where an explicit new
-     *  confirmation is the retry. */
+    /** The acceptance's failure returns the flow to the dialog with its
+     *  mapped failure, where an explicit new confirmation is the retry. A
+     *  401 never gets that far: the client has already invalidated the
+     *  credential, so the ownership check retires the operation silently. */
     private suspend fun acceptanceFailed(operation: PendingLike, failure: ClientFailure) {
-        if (pending !== operation) return
-        if (!isCurrentCredential(operation.credential)) {
-            retire(operation)
-            return
-        }
-        val mapped = FailureMapper.from(failure)
-        if (failure is ClientFailure.Http && failure.status == HTTP_UNAUTHORIZED) {
-            pending = null
-            _state.value = LikeTermsState.Failed(mapped)
-            return
-        }
-        _state.value = LikeTermsState.AwaitingTerms(operation.variantId, mapped)
+        if (!stillOwns(operation)) return
+        _state.value = LikeTermsState.AwaitingTerms(operation.variantId, FailureMapper.from(failure))
     }
 
     /** The replay's failure: always an ordinary one. A second
@@ -280,13 +247,22 @@ internal class LikeTermsFlow(
      *  has already accepted once and the server still refuses, which is a
      *  failure to show, not a dialog to raise. */
     private suspend fun replayFailed(operation: PendingLike, failure: ClientFailure) {
-        if (pending !== operation) return
-        if (!isCurrentCredential(operation.credential)) {
-            retire(operation)
-            return
-        }
+        if (!stillOwns(operation)) return
         pending = null
         _state.value = LikeTermsState.Failed(FailureMapper.from(failure))
+    }
+
+    /** Whether [operation] is still the pending one and its credential still
+     *  the live account's. The identity is read on both sides of the
+     *  suspending credential check, because a dismissal or a clear can land
+     *  while it is suspended. A still-pending operation whose credential is
+     *  no longer live is retired here. */
+    private suspend fun stillOwns(operation: PendingLike): Boolean {
+        if (pending !== operation) return false
+        val isLive = isCurrentCredential(operation.credential)
+        if (pending !== operation) return false
+        if (!isLive) retire(operation)
+        return isLive
     }
 
     /** Retire the operation without a verdict: its credential is no longer
@@ -312,7 +288,6 @@ internal class LikeTermsFlow(
 
     private companion object {
         const val HTTP_FORBIDDEN = 403
-        const val HTTP_UNAUTHORIZED = 401
         const val TERMS_REQUIRED_CODE = "terms_required"
     }
 }

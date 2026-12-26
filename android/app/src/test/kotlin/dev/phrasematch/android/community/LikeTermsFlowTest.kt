@@ -16,6 +16,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -82,20 +83,12 @@ class LikeTermsFlowTest {
         dispatcher = LikeTestDispatcher()
         server.dispatcher = dispatcher
         server.start()
-        val endpoint = BackendEndpoint.parse(server.url("/pm").toString())
-        val configuration = ClientConfiguration(endpoint)
         // The credential-bound overloads never resolve a session, so the
         // session owner's collaborators say so if any of them is walked.
         val manager = AccountSessionManager(BACKEND_KEY, WalkingIdentityClient, WalkingSessionStore)
-        val client = OkHttpCommunityClient(configuration, manager, newHttpClient(configuration))
         executor = Executors.newSingleThreadExecutor()
         scope = CoroutineScope(executor.asCoroutineDispatcher() + Job())
-        flow = LikeTermsFlow(
-            scope = scope,
-            client = client,
-            isCurrentCredential = { credential -> credential == liveCredential },
-            onResult = { variantId, likeState -> results += variantId to likeState },
-        )
+        flow = newFlow(manager) { credential -> credential == liveCredential }
     }
 
     @After
@@ -327,7 +320,74 @@ class LikeTermsFlowTest {
         assertNull(server.takeRequest(QUIET_WINDOW_SECONDS, TimeUnit.SECONDS))
     }
 
+    // ---- a 401 acceptance retires the operation --------------------------------
+
+    @Test
+    fun rejectedAcceptanceCredentialRetiresTheOperation() {
+        // The real session manager over a live account session: the client's
+        // 401 rule clears it, which turns the live-credential check false.
+        val manager = AccountSessionManager(BACKEND_KEY, WalkingIdentityClient, SeededSessionStore())
+        flow = newFlow(manager) { credential -> manager.accountCredential() == credential }
+        dispatcher.likeReplies.addLast(termsRequired403())
+        dispatcher.acceptanceReplies.addLast(MockResponse().setResponseCode(401))
+
+        flow.start(VARIANT_ID, CREDENTIAL)
+        awaitState { it is LikeTermsState.AwaitingTerms }
+        flow.acceptTerms()
+
+        awaitState { it == LikeTermsState.Idle }
+        assertEquals("PUT", takeRequest().method)
+        assertEquals("POST", takeRequest().method)
+        assertNull("no replay on a rejected credential", server.takeRequest(QUIET_WINDOW_SECONDS, TimeUnit.SECONDS))
+        assertTrue(results.isEmpty())
+    }
+
+    // ---- a dismissal during the ownership check sends nothing ------------------
+
+    @Test
+    fun dismissalDuringOwnershipCheckSendsNoAcceptance() {
+        val checkEntered = CountDownLatch(1)
+        val checkGate = CompletableDeferred<Unit>()
+        var parkCheck = false
+        val manager = AccountSessionManager(BACKEND_KEY, WalkingIdentityClient, WalkingSessionStore)
+        flow = newFlow(manager) {
+            if (parkCheck) {
+                checkEntered.countDown()
+                checkGate.await()
+            }
+            true
+        }
+        dispatcher.likeReplies.addLast(termsRequired403())
+
+        flow.start(VARIANT_ID, CREDENTIAL)
+        awaitState { it is LikeTermsState.AwaitingTerms }
+        parkCheck = true
+        flow.acceptTerms()
+        assertTrue(checkEntered.await(10, TimeUnit.SECONDS))
+
+        flow.dismissTerms()
+        checkGate.complete(Unit)
+
+        assertEquals("PUT", takeRequest().method)
+        assertNull("no acceptance after the dismissal", server.takeRequest(QUIET_WINDOW_SECONDS, TimeUnit.SECONDS))
+        assertEquals(LikeTermsState.Idle, flow.state.value)
+    }
+
     // ---- harness -----------------------------------------------------------------
+
+    /** A flow over the production client, for [manager]'s session. */
+    private fun newFlow(
+        manager: AccountSessionManager,
+        isCurrentCredential: suspend (String) -> Boolean,
+    ): LikeTermsFlow {
+        val configuration = ClientConfiguration(BackendEndpoint.parse(server.url("/pm").toString()))
+        return LikeTermsFlow(
+            scope = scope,
+            client = OkHttpCommunityClient(configuration, manager, newHttpClient(configuration)),
+            isCurrentCredential = isCurrentCredential,
+            onResult = { variantId, likeState -> results += variantId to likeState },
+        )
+    }
 
     /** Waits until the flow's state satisfies [predicate], in real time. */
     private fun awaitState(predicate: (LikeTermsState) -> Boolean): LikeTermsState {
@@ -420,8 +480,28 @@ class LikeTermsFlowTest {
         }
     }
 
+    /** One live account session, for the trace whose 401 clears it. */
+    private class SeededSessionStore : SessionCredentialStore {
+        private var stored: StoredSession? = StoredSession(
+            "22222222-2222-2222-2222-222222222222",
+            CREDENTIAL,
+            "2030-01-31T00:00:00Z",
+            isAccount = true,
+        )
+
+        override suspend fun read(backendKey: String): StoredSession? = stored
+
+        override suspend fun write(backendKey: String, session: StoredSession) {
+            stored = session
+        }
+
+        override suspend fun clear(backendKey: String) {
+            stored = null
+        }
+    }
+
     /** The session owner's store: walked by neither the credential-bound
-     *  calls nor the 401 invalidation these traces produce. */
+     *  calls nor any trace that answers no 401. */
     private object WalkingSessionStore : SessionCredentialStore {
         override suspend fun read(backendKey: String): StoredSession? =
             throw UnsupportedOperationException("the like flow holds its credential")
