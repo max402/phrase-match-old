@@ -18,7 +18,9 @@ import Testing
 /// defaults suite, so no test reads another's cards or settings and nothing here writes the
 /// app's real database or the app's real settings.
 @MainActor
-@Suite("BackendSession")
+// Serialized: two cases share the process-global `RecordingProtocol.requests` tally, so they
+// must not interleave with each other.
+@Suite("BackendSession", .serialized)
 struct BackendSessionTests {
     /// AC6: one backend answered through different valid spellings is one backend. Host case,
     /// an explicit default port and a trailing slash are spelling, not identity (ADR 0001
@@ -218,6 +220,46 @@ struct BackendSessionTests {
 
         session.registerCancellation { ran.append("late") }
         #expect(ran == ["lookup", "history", "late"])
+    }
+
+    /// AC4 (GH-284): the app's behaviour is unchanged — a production session still runs its
+    /// lookup on the request stream. The client under test is the one `BackendSession.make`
+    /// composes, and the only request its lookup performs through a counting transport is
+    /// `POST /api/v1/lookups`: no durable job route is touched, because nothing turns `.jobs`
+    /// on in the app yet.
+    @Test("A production session still runs its lookup on the request stream")
+    func productionSessionStillUsesTheRequestStream() async throws {
+        RecordingProtocol.requests = []
+        let storage = testStorage("request-stream")
+        let transport = URLSession(configuration: Self.recordingConfiguration())
+        let session = try BackendSession.make(rawEndpoint: "https://pilot.example.org",
+                                              databaseURL: databaseURL(in: storage),
+                                              session: transport)
+
+        var events: [ServerEvent] = []
+        var failure: (any Error)?
+        do {
+            for try await event in session.client.lookup(phrase: "делать из мухи слона") {
+                events.append(event)
+            }
+        } catch {
+            failure = error
+        }
+
+        let requests = RecordingProtocol.requests
+        #expect(requests.count == 1,
+                "the lookup must be exactly one request, got \(requests.map(\.url?.path))")
+        #expect(requests.first?.httpMethod == "POST")
+        #expect(requests.first?.url?.path == "/api/v1/lookups",
+                "the production session must still send the request-stream lookup, not a job route")
+        // The recorder answers 599, so the stream ends as the typed HTTP failure the request
+        // stream always produced: the lookup fails where it always failed, on the route it
+        // always used.
+        #expect(events.isEmpty)
+        guard case .http(599, _) = failure as? PhraseMatchClientError else {
+            Issue.record("expected the typed 599 failure, got \(String(describing: failure))")
+            return
+        }
     }
 
     /// Every spelling of plain http a device must refuse: the simulator's development default,
@@ -480,6 +522,40 @@ struct AppModelTests {
         let session = try #require(model.session)
         #expect(session.backendKey == "https://pilot.example.org")
         #expect(model.settings.targets == .english)
+    }
+}
+
+/// The device token store the app and the Share extension share (GH-284): the one token of an
+/// installation, kept in the defaults suite both processes already resolve through
+/// `StorageLocations.defaults`, under the key the 2026-12-26 decision names — no Keychain
+/// access group, because the token opens this installation's own short-lived jobs and not an
+/// account credential.
+@Suite("DefaultsDeviceTokenStorage")
+struct DefaultsDeviceTokenStorageTests {
+    /// AC3: two `DeviceTokenStore` instances over `DefaultsDeviceTokenStorage` on the same suite
+    /// hand out the same token — the first call creates it and writes it, the second reads it
+    /// back — and the value lands under the decision's key, so a process reading the suite
+    /// directly finds it. A second suite is a second installation: it makes its own token and
+    /// leaves the first installation's alone.
+    @Test("The device token is shared through the defaults suite")
+    func deviceTokenIsSharedThroughTheDefaultsSuite() throws {
+        let storage = testStorage("device-token")
+        let first = try DeviceTokenStore(
+            storage: DefaultsDeviceTokenStorage(defaults: storage.defaults)).token()
+        let second = try DeviceTokenStore(
+            storage: DefaultsDeviceTokenStorage(defaults: storage.defaults)).token()
+
+        #expect(first == second, "two stores over one suite must hand out the one token")
+        #expect(first.count == 64, "the token is 32 random bytes as 64 hex characters")
+        // The key is the decision's, so the token is findable without the storage type.
+        #expect(storage.defaults.string(forKey: "phrasematch.deviceToken") == first)
+
+        let other = testStorage("device-token-other")
+        let otherToken = try DeviceTokenStore(
+            storage: DefaultsDeviceTokenStorage(defaults: other.defaults)).token()
+        #expect(otherToken != first, "a different suite must not inherit the first installation's token")
+        #expect(storage.defaults.string(forKey: "phrasematch.deviceToken") == first,
+                "the second installation must not have moved the first one's token")
     }
 }
 

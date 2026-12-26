@@ -22,6 +22,20 @@ private func cardPath(_ id: UUID) -> String {
     "/api/v1/cards/\(id.uuidString.lowercased())"
 }
 
+/// The durable job's id: the `jobId` of `mvp/job-submit.json`, read from the shared fixture
+/// rather than restated, the way `fixtureCard()` reads the published card.
+private func fixtureJobID() throws -> UUID {
+    struct Submission: Decodable { let jobId: UUID }
+    return try WireCoding.makeDecoder()
+        .decode(Submission.self, from: FixtureLoader.data("mvp/job-submit.json")).jobId
+}
+
+/// The job events path the client builds, and the transport records, for one id and an optional
+/// deployment prefix.
+private func jobEventsPath(_ id: UUID, prefix: String = "") -> String {
+    "\(prefix)/api/v1/lookup-jobs/\(id.uuidString.lowercased())/events"
+}
+
 /// One test's fixture transport: the session configuration the app itself builds a fixture launch
 /// on, plus a client aimed at a base URL no resolver can answer for.
 ///
@@ -37,7 +51,10 @@ private func cardPath(_ id: UUID) -> String {
 @MainActor
 private func fixtureTransport(fixture name: String = "generated",
                               offline: Bool = false,
-                              baseURL: String = fixtureHost) async throws -> FixtureTransport {
+                              baseURL: String = fixtureHost,
+                              lookupTransport: LookupTransport = .requestStream,
+                              deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral)
+    async throws -> FixtureTransport {
     await FixtureTransportLease.waitUntilFree()
     try FixtureURLProtocol.install(fixture: name, offline: offline)
     let session = URLSession(configuration: BackendSession.fixtureSessionConfiguration())
@@ -46,7 +63,9 @@ private func fixtureTransport(fixture name: String = "generated",
                                            policy: .mobile,
                                            lookupDeadline: 30,
                                            requestDeadline: 10),
-        session: session)
+        session: session,
+        lookupTransport: lookupTransport,
+        deviceToken: deviceToken)
     return FixtureTransport(session: session, client: client)
 }
 
@@ -224,12 +243,16 @@ private func httpFailure(_ error: any Error) -> (status: Int, code: String?) {
 @MainActor
 private func expectRefusal(_ session: URLSession, method: String, path: String,
                            status: Int, code: String, accept: String? = nil,
-                           contentType: String? = nil, ifMatch: String? = nil) async throws {
+                           contentType: String? = nil, ifMatch: String? = nil,
+                           authorization: String? = nil, idempotencyKey: String? = nil)
+    async throws {
     var request = URLRequest(url: try #require(URL(string: "\(fixtureHost)\(path)")))
     request.httpMethod = method
     if let accept { request.setValue(accept, forHTTPHeaderField: "Accept") }
     if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
     if let ifMatch { request.setValue(ifMatch, forHTTPHeaderField: "If-Match") }
+    if let authorization { request.setValue(authorization, forHTTPHeaderField: "Authorization") }
+    if let idempotencyKey { request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key") }
 
     let (body, response) = try await session.data(for: request)
     let http = try #require(response as? HTTPURLResponse)
@@ -641,6 +664,199 @@ struct FixtureURLProtocolTests {
                     "request PUT \(card)", "respond 200",
                     "request GET \(card)", "respond 200"],
                 "the launch's own prefix must stay on every route the fixture answers")
+    }
+
+    // MARK: The durable job routes (GH-284)
+
+    /// AC1: the job routes refuse bad requests in the process with the contract's own codes, and
+    /// take only the well-formed ones. The hand-built requests are the shapes the production
+    /// `.jobs` client does not send — a non-JSON content type, a missing or empty
+    /// `Idempotency-Key`, a missing `Authorization` — which is what shows the checks bite rather
+    /// than the routes accepting everything. The well-formed submit is the control: it is the one
+    /// request that is served, with the shared `job-submit.json`, and its token is the owner the
+    /// events route then enforces — which is what makes the 403 below a statement about the
+    /// token, not about the route.
+    @Test("The fixture transport refuses bad job requests with the contract's codes")
+    func fixtureRefusesBadJobRequests() async throws {
+        let transport = try await fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+        let jobID = try fixtureJobID()
+        let submitPath = "/api/v1/lookup-jobs"
+        let eventsPath = jobEventsPath(jobID)
+
+        // The submit, in the contract's own refusal order: body, key, then token.
+        try await expectRefusal(transport.session, method: "POST", path: submitPath,
+                                status: 415, code: "unsupported_media_type",
+                                accept: "application/json", contentType: "text/plain",
+                                authorization: "Bearer device-token", idempotencyKey: "key-1")
+        try await expectRefusal(transport.session, method: "POST", path: submitPath,
+                                status: 400, code: "missing_idempotency_key",
+                                accept: "application/json", contentType: "application/json",
+                                authorization: "Bearer device-token")
+        // An empty key is the missing key: the contract asks for a non-empty one.
+        try await expectRefusal(transport.session, method: "POST", path: submitPath,
+                                status: 400, code: "missing_idempotency_key",
+                                accept: "application/json", contentType: "application/json",
+                                authorization: "Bearer device-token", idempotencyKey: "")
+        try await expectRefusal(transport.session, method: "POST", path: submitPath,
+                                status: 401, code: "job_unauthorized",
+                                accept: "application/json", contentType: "application/json",
+                                idempotencyKey: "key-1")
+
+        // The control: the well-formed submit is the one request that is served, with the shared
+        // submit document, and it fixes `device-token` as this install's job owner.
+        var submit = URLRequest(url: try #require(URL(string: "\(fixtureHost)\(submitPath)")))
+        submit.httpMethod = "POST"
+        submit.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        submit.setValue("application/json", forHTTPHeaderField: "Accept")
+        submit.setValue("Bearer device-token", forHTTPHeaderField: "Authorization")
+        submit.setValue("key-1", forHTTPHeaderField: "Idempotency-Key")
+        let (body, response) = try await transport.session.data(for: submit)
+        let http = try #require(response as? HTTPURLResponse)
+        #expect(http.statusCode == 201,
+                "a well-formed submit must be answered with 201, got \(http.statusCode)")
+        let submitFixture = try FixtureLoader.data("mvp/job-submit.json")
+        #expect(body == submitFixture,
+                "the submit must serve the shared job-submit.json unchanged")
+
+        // The events read: a missing token is the 401, and a token other than the submit's is
+        // the 403 the contract's one-owner rule names.
+        try await expectRefusal(transport.session, method: "GET", path: eventsPath,
+                                status: 401, code: "job_unauthorized",
+                                accept: "text/event-stream")
+        try await expectRefusal(transport.session, method: "GET", path: eventsPath,
+                                status: 403, code: "job_forbidden",
+                                accept: "text/event-stream",
+                                authorization: "Bearer some-other-token")
+
+        #expect(FixtureURLProtocol.trace
+                == ["request POST \(submitPath)", "respond 415 unsupported_media_type",
+                    "request POST \(submitPath)", "respond 400 missing_idempotency_key",
+                    "request POST \(submitPath)", "respond 400 missing_idempotency_key",
+                    "request POST \(submitPath)", "respond 401 job_unauthorized",
+                    "request POST \(submitPath)", "respond 201",
+                    "request GET \(eventsPath)", "respond 401 job_unauthorized",
+                    "request GET \(eventsPath)", "respond 403 job_forbidden"],
+                "one request and one answer each: nothing was retried, forwarded, or sent out")
+    }
+
+    /// The `.jobs` transport end to end through the production client: one lookup submits,
+    /// attaches to the job the submit named, and the job fixture's frames arrive under the
+    /// ticket's gating — every frame before the `preview` at once, the `preview` after
+    /// ``FixtureURLProtocol/releasePreview()``, and the rest, the job's later `progress` frames
+    /// and its terminal frame, after ``FixtureURLProtocol/releaseTerminal()``. The client drops
+    /// `progress` frames as unknown events, so what the consumer sees is `accepted`, then the
+    /// provisional preview, then `complete` — the ticket's example "preview released, then
+    /// terminal released → provisional, then complete".
+    @Test("A .jobs lookup submits, attaches, and gates the job's frames by position")
+    func jobLookupSubmitsAttachesAndGatesFrames() async throws {
+        let transport = try await fixtureTransport(lookupTransport: .jobs,
+                                                   deviceToken: { "unit-test-device-token" })
+        defer { FixtureURLProtocol.reset() }
+        let jobID = try fixtureJobID()
+        let submitPath = "/api/v1/lookup-jobs"
+        let eventsPath = jobEventsPath(jobID)
+
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+
+        #expect(await waitUntil("the submit, the attach, and the frames before the preview") {
+            events.all.count == 1 && FixtureURLProtocol.trace.count == 6
+        })
+        guard case .accepted = try #require(events.all.first) else {
+            Issue.record("expected accepted first, got \(events.all)")
+            return
+        }
+        #expect(FixtureURLProtocol.trace
+                == ["request POST \(submitPath)", "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress"],
+                "the stream must stop after the frames before the preview until a gate is released")
+        #expect(await settledCount(events) == 1,
+                "nothing may arrive past the preview gate before it opens")
+
+        FixtureURLProtocol.releasePreview()
+        #expect(await waitUntil("the preview event") { events.all.count == 2 })
+        guard case .preview(let preview) = try #require(events.all.dropFirst().first) else {
+            Issue.record("expected a preview, got \(events.all)")
+            return
+        }
+        #expect(preview.language == "de")
+        #expect(preview.variant.phrase == "aus einer Mücke einen Elefanten machen")
+        #expect(events.lastFailure == nil)
+
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the terminal event") { events.isStopped })
+        #expect(events.lastFailure == nil,
+                "a released job stream must end without a failure, got \(String(describing: events.lastFailure))")
+        let delivered = events.all
+        #expect(delivered.count == 3)
+        guard case .complete(let complete) = try #require(delivered.last) else {
+            Issue.record("expected a complete event, got \(delivered)")
+            return
+        }
+        #expect(complete.servedFrom == .generated)
+
+        #expect(FixtureURLProtocol.trace
+                == ["request POST \(submitPath)", "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver preview",
+                    "deliver progress", "deliver progress", "deliver progress",
+                    "deliver complete"],
+                "the job's later progress frames must wait behind the terminal gate")
+
+        // Everything the transport served is the shared fixtures themselves: the submit document
+        // first, then the job's stream, byte for byte.
+        let submitFixture = try FixtureLoader.data("mvp/job-submit.json")
+        let jobFixture = try FixtureLoader.data("mvp/job-generated.sse")
+        #expect(FixtureURLProtocol.servedBytes == submitFixture + jobFixture,
+                "the transport must serve the fixture files, not a rendering of them")
+
+        await stop(consumer)
+    }
+
+    /// AC2: a pilot-prefixed base URL is the supported deployment shape — the client keeps the
+    /// prefix on every route — so a `.jobs` client must reach both job routes with the prefix in
+    /// front of them. The trace records the full percent-encoded path, so the prefixed lines are
+    /// the proof that the client really went through both routes under the prefix rather than
+    /// the fixture answering unprefixed paths on its behalf.
+    @Test("A .jobs client behind a deployment prefix reaches both job routes")
+    func prefixedBackendReachesTheJobRoutes() async throws {
+        defer { FixtureURLProtocol.reset() }
+        let prefix = "/pilot-a"
+        let transport = try await fixtureTransport(baseURL: "\(fixtureHost)\(prefix)",
+                                                   lookupTransport: .jobs,
+                                                   deviceToken: { "prefixed-device-token" })
+        let jobID = try fixtureJobID()
+        let submitPath = "\(prefix)/api/v1/lookup-jobs"
+        let eventsPath = jobEventsPath(jobID, prefix: prefix)
+
+        let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
+        defer { consumer.cancel() }
+        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+
+        FixtureURLProtocol.releasePreview()
+        FixtureURLProtocol.releaseTerminal()
+        #expect(await waitUntil("the whole stream") { events.isStopped })
+        #expect(events.lastFailure == nil,
+                "a prefixed job lookup must end without a failure, got \(String(describing: events.lastFailure))")
+        let delivered = events.all
+        #expect(delivered.count == 3)
+        guard case .complete(let complete) = try #require(delivered.last) else {
+            Issue.record("expected a complete event, got \(delivered)")
+            return
+        }
+        #expect(complete.servedFrom == .generated)
+
+        #expect(FixtureURLProtocol.trace
+                == ["request POST \(submitPath)", "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver preview",
+                    "deliver progress", "deliver progress", "deliver progress",
+                    "deliver complete"],
+                "the launch's own prefix must stay in front of both job routes")
+
+        await stop(consumer)
     }
 
     // MARK: AC3: refusals stay inside the process

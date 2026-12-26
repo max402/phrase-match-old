@@ -23,6 +23,18 @@ import PhraseMatchCore
 ///   own bytes, with the strong `ETag` its revision gives it.
 /// - `GET /api/v1/history` → `wire/history-page.json` unchanged. That page names the card above,
 ///   so a UI test can walk history to card without a second fixture.
+/// - `POST /api/v1/lookup-jobs` → `201` with `mvp/job-submit.json`, the durable job's submit
+///   (GH-284): a non-JSON `Content-Type` is `415`, a missing or empty `Idempotency-Key` is
+///   `400 missing_idempotency_key`, and a missing `Authorization: Bearer` token is
+///   `401 job_unauthorized`. The first accepted submit's token becomes the installed job's
+///   owner for the rest of the launch.
+/// - `GET /api/v1/lookup-jobs/<jobId>/events` → the frames of `mvp/job-<name>.sse`, the job's
+///   event stream, but only for the id `mvp/job-submit.json` carries and only for the owner
+///   token: a missing token is `401 job_unauthorized`, a token other than the submit's is
+///   `403 job_forbidden`. Its frames gate by position, not by event name: every frame before
+///   the `preview` — or before the terminal one when there is no preview — goes at once, the
+///   `preview` waits for ``releasePreview()``, and everything after it waits for
+///   ``releaseTerminal()``.
 /// - `PUT /api/v1/cards/<id>` → honours the precondition: `428` (`precondition_required`) with no
 ///   `If-Match`, `400` (`invalid_request`) for a body that is not complete card content, `412`
 ///   (`stale_revision`) for a validator that is not the current one, and otherwise `200` with the
@@ -168,6 +180,23 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
         switch route {
         case .lookup:
             openStream(to: url, frames: snapshot.script.frames)
+        case .jobSubmit:
+            // The contract's owner is the token that submitted the job (contract §4): the first
+            // accepted submit of this install fixes it, and the events route answers for that
+            // token alone from then on.
+            if let token = Self.bearerToken(of: request) {
+                Self.state.recordJobOwner(token)
+            }
+            respond(status: 201, headers: ["Content-Type": "application/json"],
+                    body: snapshot.script.jobSubmit, to: url)
+        case .jobEvents:
+            if let token = Self.bearerToken(of: request),
+               let owner = Self.state.currentJobOwner(), token != owner {
+                respond(status: 403, code: "job_forbidden",
+                        message: "This caller does not own the job.", to: url)
+                return
+            }
+            openStream(to: url, frames: snapshot.script.jobFrames)
         case .cardRead:
             if let card = Self.state.currentCard() {
                 respond(status: 200, headers: ["Content-Type": "application/json", "ETag": card.etag],
@@ -457,6 +486,8 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     /// The routes this transport answers.
     private enum Route {
         case lookup
+        case jobSubmit
+        case jobEvents
         case cardRead
         case cardWrite
         case history
@@ -481,13 +512,29 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
                               script: FixtureScript) -> Route? {
         guard let path = Self.percentEncodedPath(of: request) else { return nil }
         if path.hasSuffix(lookupPath) { return method == "POST" ? .lookup : nil }
+        if path.hasSuffix(jobSubmitPath) { return method == "POST" ? .jobSubmit : nil }
         if path.hasSuffix(historyPath) { return method == "GET" ? .history : nil }
+        if let id = jobEventsID(in: path) {
+            return method == "GET" && id == script.jobID ? .jobEvents : nil
+        }
         guard let id = cardID(in: path), let cardID = script.cardID, id == cardID else { return nil }
         switch method {
         case "GET": return .cardRead
         case "PUT": return .cardWrite
         default: return nil
         }
+    }
+
+    /// The job id a `/api/v1/lookup-jobs/<id>/events` path names, or nil for any other path.
+    ///
+    /// The prefix is looked for from the *end* of the path, exactly as the card id is, so a
+    /// deployment behind a prefix answers the same route; the id has to be the whole remainder
+    /// before `/events`, so a longer tail names no job stream.
+    private static func jobEventsID(in path: String) -> UUID? {
+        guard let found = path.range(of: jobEventsPathPrefix, options: .backwards) else { return nil }
+        let remainder = path[found.upperBound...]
+        guard remainder.hasSuffix(jobEventsPathSuffix) else { return nil }
+        return UUID(uuidString: String(remainder.dropLast(jobEventsPathSuffix.count)))
     }
 
     /// The UUID a `/api/v1/cards/<id>` path names, or nil for any other path.
@@ -516,6 +563,26 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
                 return HeaderProblem(status: 400, code: "invalid_request",
                                      message: "a lookup must send Accept: text/event-stream")
             }
+        case .jobSubmit:
+            // The contract's own order for the submit's refusals: body first (415), then the
+            // idempotency key (400), then the device token (401).
+            guard hasJSONBody(request) else {
+                return HeaderProblem(status: 415, code: "unsupported_media_type",
+                                     message: "POST \(jobSubmitPath) needs a Content-Type of application/json")
+            }
+            guard let key = request.value(forHTTPHeaderField: "Idempotency-Key"), !key.isEmpty else {
+                return HeaderProblem(status: 400, code: "missing_idempotency_key",
+                                     message: "Idempotency-Key header is required.")
+            }
+            guard bearerToken(of: request) != nil else {
+                return HeaderProblem(status: 401, code: "job_unauthorized",
+                                     message: "Provide the caller's device token.")
+            }
+        case .jobEvents:
+            guard bearerToken(of: request) != nil else {
+                return HeaderProblem(status: 401, code: "job_unauthorized",
+                                     message: "Provide the caller's device token.")
+            }
         case .cardRead, .history:
             guard acceptsJSON(request) else {
                 return HeaderProblem(status: 400, code: "invalid_request",
@@ -541,6 +608,16 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     /// A request whose body says it is JSON.
     private static func hasJSONBody(_ request: URLRequest) -> Bool {
         request.value(forHTTPHeaderField: "Content-Type")?.contains("application/json") ?? false
+    }
+
+    /// The device token behind an `Authorization: Bearer <token>` header, or nil when the header
+    /// is missing, carries no `Bearer` scheme, or the token is empty.
+    private static func bearerToken(of request: URLRequest) -> String? {
+        guard let header = request.value(forHTTPHeaderField: "Authorization"),
+              header.hasPrefix(bearerScheme) else { return nil }
+        let token = header.dropFirst(bearerScheme.count)
+            .trimmingCharacters(in: .whitespaces)
+        return token.isEmpty ? nil : token
     }
 
     /// The PUT body, decoded as the complete card content the contract asks for.
@@ -587,7 +664,9 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
 
     /// The routes a refusal names, so a UI failure says which fixture answered and what it knows.
     private static func modelledRoutes(_ script: FixtureScript) -> String {
-        "POST \(lookupPath), GET and PUT \(cardPathPrefix)<id>, GET \(historyPath) — and only the card the \(script.name) fixture carries"
+        "POST \(lookupPath), POST \(jobSubmitPath), GET \(jobSubmitPath)/<id>/events, "
+            + "GET and PUT \(cardPathPrefix)<id>, GET \(historyPath) — and only the card and the job "
+            + "the \(script.name) fixture carries"
     }
 
     private static let lookupPath = "/api/v1/lookups"
@@ -595,18 +674,40 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     /// The contract's own card path, so the id is whatever follows its last occurrence — behind a
     /// deployment prefix too, since every route is matched on the contract's own path.
     private static let cardPathPrefix = "/api/v1/cards/"
+    /// The durable job's submit route (GH-284), matched on the contract tail like every other
+    /// route, so a deployment prefix stays in front of it.
+    private static let jobSubmitPath = "/api/v1/lookup-jobs"
+    /// The parts of the events route: the id is whatever follows the prefix's last occurrence,
+    /// and `/events` has to close the path.
+    private static let jobEventsPathPrefix = "/api/v1/lookup-jobs/"
+    private static let jobEventsPathSuffix = "/events"
+    private static let bearerScheme = "Bearer "
 
     // MARK: - Reading the installed fixtures
 
-    /// The frames, the card and the shared history page of one installed fixture.
+    /// The frames, the card, the durable job and the shared history page of one installed fixture.
     private static func script(named name: String) throws -> FixtureScript {
         let frames = frames(from: try fixtureBytes("wire/\(name).sse"))
         let history = try fixtureBytes("wire/history-page.json")
 
+        // The durable job routes (GH-284) are part of every install: the shared submit document
+        // and the job's own event stream for this fixture's name. A name the build does not carry
+        // is the install failure it is, exactly like a missing `wire/<name>.sse`.
+        let jobSubmit = try fixtureBytes("mvp/job-submit.json")
+        guard let jobID = try? WireCoding.makeDecoder()
+            .decode(JobSubmission.self, from: jobSubmit).jobId
+        else {
+            throw FixtureTransportInstallError(
+                reason: "mvp/job-submit.json carries no jobId this transport can read")
+        }
+        let jobFrames = jobFrames(from: try fixtureBytes("mvp/job-\(name).sse"))
+
         guard let complete = frames.first(where: { $0.label == "complete" }) else {
             // A fixture that never completes carries no card, so the card routes refuse. That is
             // the honest answer for `error.sse`, which has no card to hand over.
-            return FixtureScript(name: name, frames: frames, history: history, cardID: nil, card: nil)
+            return FixtureScript(name: name, frames: frames, history: history,
+                                 jobID: jobID, jobSubmit: jobSubmit, jobFrames: jobFrames,
+                                 cardID: nil, card: nil)
         }
         guard let json = dataLine(in: complete),
               let envelopeData = envelopeBytes(in: json),
@@ -621,6 +722,7 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
                               revision: envelope.revision,
                               envelope: envelope)
         return FixtureScript(name: name, frames: frames, history: history,
+                             jobID: jobID, jobSubmit: jobSubmit, jobFrames: jobFrames,
                              cardID: envelope.id, card: card)
     }
 
@@ -680,6 +782,30 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     private static let newline = UInt8(ascii: "\n")
+
+    /// Split a job stream fixture into its frames and gate them by position (GH-284): every
+    /// frame before the `preview` — or before the terminal one when there is no `preview` —
+    /// goes out at once, the `preview` waits for ``releasePreview()``, and everything after
+    /// it, the job's later `progress` frames and its terminal frame, waits for
+    /// ``releaseTerminal()``.
+    ///
+    /// The job fixtures carry `progress` frames on both sides of the preview, so their gates
+    /// cannot come from event names the way the request stream's do — the ticket's job
+    /// contract holds the whole rest of the stream behind the terminal release.
+    private static func jobFrames(from data: Data) -> [FixtureFrame] {
+        var frames = frames(from: data)
+        let previewIndex = frames.firstIndex { $0.label == "preview" }
+        for index in frames.indices {
+            if let previewIndex {
+                frames[index].stage = index < previewIndex ? nil
+                    : index == previewIndex ? .preview : .terminal
+            } else {
+                frames[index].stage = frames[index].label == "complete"
+                    || frames[index].label == "lookup_error" ? .terminal : nil
+            }
+        }
+        return frames
+    }
 
     /// The JSON on a frame's `data:` line, as the fixture's own bytes.
     private static func dataLine(in frame: FixtureFrame) -> Data? {
@@ -750,7 +876,7 @@ struct FixtureTransportInstallError: Error, CustomStringConvertible {
     var description: String { reason }
 }
 
-/// The frames, the card and the shared history page of one installed fixture.
+/// The frames, the card, the durable job and the shared history page of one installed fixture.
 ///
 /// A value type: installing a fixture parses it once, and every response replays the same frames,
 /// so two lookups in one launch cannot disagree about what the fixture said.
@@ -762,11 +888,24 @@ private struct FixtureScript {
     let frames: [FixtureFrame]
     /// What `GET /api/v1/history` serves: the shared `wire/history-page.json`, unchanged.
     let history: Data
+    /// The durable job's id: the `jobId` of `mvp/job-submit.json`, the only id the events route
+    /// answers for (GH-284).
+    let jobID: UUID
+    /// What `POST /api/v1/lookup-jobs` serves: the shared `mvp/job-submit.json`, unchanged.
+    let jobSubmit: Data
+    /// The durable job's event-stream frames, in the file's order, gated by position.
+    let jobFrames: [FixtureFrame]
     /// The card the `complete` frame carries, and so the only card id this fixture answers.
     let cardID: UUID?
     /// That card as the transport serves it: body bytes, `ETag`, revision, and the decoded envelope
     /// a saved revision is rebuilt from.
     let card: ServedCard?
+}
+
+/// The `jobId` member of the submit fixture's status document — the only member this transport
+/// uses, and the id the events route answers for.
+private struct JobSubmission: Decodable {
+    let jobId: UUID
 }
 
 /// One frame of a stream fixture, plus the gate it waits behind.
@@ -776,8 +915,11 @@ private struct FixtureFrame {
     /// Its `event:` name, or `comment` for a frame with none — the label the transport records in
     /// its trace.
     let label: String
-    /// The stage that must be released before these bytes go out, or nil to send them at once.
-    let stage: FixtureURLProtocol.Stage?
+    /// The stage that must be released before these bytes go out, or nil to send them at once. A
+    /// `var` because the job fixtures re-gate their frames by position after the split
+    /// (``FixtureURLProtocol/jobFrames(from:)``); the request stream's frames keep the stage this
+    /// initializer reads off the event name.
+    var stage: FixtureURLProtocol.Stage?
 
     init(bytes rawBytes: [UInt8]) {
         bytes = Data(rawBytes)
@@ -840,6 +982,9 @@ private final class FixtureState: @unchecked Sendable {
     private var waiting: [FixtureURLProtocol.Stage: [Delivery]] = [:]
     private var lines: [String] = []
     private var bytes = Data()
+    /// The device token of the first accepted job submit of this install (GH-284), which is the
+    /// owner the events route answers for. Nil until a submit lands.
+    private var jobOwner: String?
     /// The card the card routes answer with, which a successful save moves forward one revision.
     private var card: ServedCard?
     private struct WritePause {
@@ -864,6 +1009,7 @@ private final class FixtureState: @unchecked Sendable {
         waiting = [:]
         lines = []
         bytes = Data()
+        jobOwner = nil
         card = newScript.card
         let armedPause = writePause
         writePause = nil
@@ -879,6 +1025,7 @@ private final class FixtureState: @unchecked Sendable {
         waiting = [:]
         lines = []
         bytes = Data()
+        jobOwner = nil
         card = nil
         // A pause no stream ever consumed goes with the fixture, and it is resumed rather than
         // dropped so a drain already parked on it cannot outlive the test that armed it.
@@ -913,6 +1060,20 @@ private final class FixtureState: @unchecked Sendable {
     func currentCard() -> ServedCard? {
         lock.lock(); defer { lock.unlock() }
         return card
+    }
+
+    /// Fix the installed job's owner: the first accepted submit's token wins and later submits
+    /// cannot move it, which is the contract's one-owner rule for an installation's job.
+    func recordJobOwner(_ token: String) {
+        lock.lock()
+        if jobOwner == nil { jobOwner = token }
+        lock.unlock()
+    }
+
+    /// The installed job's owner token, or nil when no submit has landed yet.
+    func currentJobOwner() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return jobOwner
     }
 
     /// Replace the current card with `saved` only while `expected` is still its validator, and report
