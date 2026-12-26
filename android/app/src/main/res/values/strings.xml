@@ -157,6 +157,7 @@
     <string name="report_reason_other">Other</string>
     <string name="report_sent">Report sent. Thank you.</string>
     <string name="report_error">The report could not be sent. Choose a reason again to retry.</string>
+    <string name="report_error_signed_out">The report could not be sent.</string>
 
     <!-- The card-correction editor (GH-128, part of #58). The source and the
          list structure are readonly; the form binds every approved editable

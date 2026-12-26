@@ -159,6 +159,7 @@
     <string name="report_reason_other">Другое</string>
     <string name="report_sent">Отчёт отправлен. Спасибо.</string>
     <string name="report_error">Не удалось отправить отчёт. Выберите причину ещё раз, чтобы повторить.</string>
+    <string name="report_error_signed_out">Не удалось отправить отчёт.</string>
 
     <!-- The card-correction editor (GH-128, part of #58). The source and the
          list structure are readonly; the form binds every approved editable

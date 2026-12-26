@@ -395,6 +395,26 @@ class CommentThreadSectionTest {
     }
 
     @Test
+    fun aReportFailureWhileSignedOutOmitsTheRetryInstruction() {
+        showSection(
+            CommentThreadState(
+                thread = CommentThread(items = listOf(OLDER_COMMENT), nextBefore = null),
+                signedIn = false,
+                reportFailure = MobileFailure.Unreachable,
+            ),
+            Callbacks(),
+        )
+        composeRule.onNodeWithTag("comment.report.${OLDER_COMMENT.id}").performClick()
+
+        composeRule.onNodeWithTag("account.required").assertIsDisplayed()
+        composeRule.onNodeWithTag("report.error").assertIsDisplayed()
+        assertEquals("The report could not be sent.", textOf("report.error"))
+        composeRule.onNodeWithTag("report.reason.spam").assertIsNotEnabled()
+        composeRule.onNodeWithTag("report.reason.abuse").assertIsNotEnabled()
+        composeRule.onNodeWithTag("report.reason.other").assertIsNotEnabled()
+    }
+
+    @Test
     fun anAnonymousTapOnReportLeavesTheAccountRequiredNote() {
         val callbacks = Callbacks()
         showSection(

@@ -249,8 +249,13 @@ fun CommentThreadSection(
                             )
                         }
                         state.reportFailure?.let {
+                            val errorText = if (state.signedIn) {
+                                R.string.report_error
+                            } else {
+                                R.string.report_error_signed_out
+                            }
                             Text(
-                                text = stringResource(R.string.report_error),
+                                text = stringResource(errorText),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.testTag("report.error"),
