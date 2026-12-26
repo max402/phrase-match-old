@@ -65,8 +65,10 @@ enum FixtureTransportLease {
 /// fixture transport answers for, and the card the revision-and-reopen run saves.
 private let fixtureCardID = UUID(uuidString: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45")!
 
-/// A real client over the Debug fixture transport. Internal, because the offline
-/// suite builds the same composition.
+/// A real client over the Debug fixture transport, on the durable job routes (ticket
+/// #359): every lookup this suite drives submits `POST /api/v1/lookup-jobs` and then
+/// attaches to the job's event stream. Internal, because the offline suite builds the
+/// same composition.
 @MainActor
 func fixtureClient() throws -> PhraseMatchClient {
     let session = URLSession(configuration: BackendSession.fixtureSessionConfiguration())
@@ -75,7 +77,8 @@ func fixtureClient() throws -> PhraseMatchClient {
                                            policy: .mobile,
                                            lookupDeadline: 30,
                                            requestDeadline: 10),
-        session: session)
+        session: session,
+        lookupTransport: .jobs)
 }
 
 /// Thread-safe collection of what one lookup stream produced.
@@ -159,15 +162,21 @@ struct StreamingIntegrationTests: FixtureTestSupport {
         defer { FixtureTransportLease.release() }
         try FixtureURLProtocol.install(fixture: "generated")
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
 
         let client = try fixtureClient()
         let (task, events) = consume(client.lookup(phrase: "делать из мухи слона"))
         defer { task.cancel() }
 
-        try await waitUntil("the accepted event") { events.all.count == 1 }
-        #expect(FixtureURLProtocol.trace == ["request POST /api/v1/lookups", "respond 200",
-                                             "deliver accepted"],
-                "the stream must stop after accepted until a gate is released")
+        // Both conditions together: the trace's `progress` line is recorded on the
+        // transport's own drain, which runs ahead of the client's decode.
+        try await waitUntil("the accepted event and the frames before the preview") {
+            events.all.count == 1 && FixtureURLProtocol.trace.count == 6
+        }
+        #expect(FixtureURLProtocol.trace == [jobSubmitTraceLine, "respond 201",
+                                             "request GET \(eventsPath)", "respond 200",
+                                             "deliver accepted", "deliver progress"],
+                "the stream must stop after the frames before the preview until a gate is released")
 
         // The preview's gate opens, but an armed write pause holds the frame even
         // so: the drain parks on the pause and nothing crosses it.
@@ -201,10 +210,12 @@ struct StreamingIntegrationTests: FixtureTestSupport {
         }
 
         // Byte for byte: every byte the transport served since the install is the
-        // fixture file's own bytes, in the fixture's order.
-        let fixtureBytes = try FixtureLoader.data("wire/generated.sse")
-        #expect(FixtureURLProtocol.servedBytes == fixtureBytes,
-                "the served bytes differ from the fixture the contract tests read")
+        // shared job fixtures' own bytes — the submit document first, then the job's
+        // stream — in the fixtures' order.
+        let submitFixture = try FixtureLoader.data("mvp/job-submit.json")
+        let streamFixture = try FixtureLoader.data("mvp/job-generated.sse")
+        #expect(FixtureURLProtocol.servedBytes == submitFixture + streamFixture,
+                "the served bytes differ from the fixtures the contract tests read")
 
         await stop(task)
     }
@@ -262,14 +273,16 @@ struct StreamingIntegrationTests: FixtureTestSupport {
         // gates closed — the preview gate the cancelled run opened does not carry
         // over — and a released lookup completes and writes exactly once.
         try FixtureURLProtocol.install(fixture: "generated")
+        let eventsPath = jobEventsPath(try fixtureJobID())
         let followUp = LookupCoordinator(client: try fixtureClient(), store: store,
                                          isOffline: { false }, emitLog: { _ in })
         followUp.submit(phrase: "делать из мухи слона")
         try await waitUntil("the second run's accepted frame") {
-            FixtureURLProtocol.trace.contains("deliver accepted")
+            FixtureURLProtocol.trace.count == 6
         }
-        #expect(FixtureURLProtocol.trace == ["request POST /api/v1/lookups", "respond 200",
-                                             "deliver accepted"],
+        #expect(FixtureURLProtocol.trace == [jobSubmitTraceLine, "respond 201",
+                                             "request GET \(eventsPath)", "respond 200",
+                                             "deliver accepted", "deliver progress"],
                 "a fresh install must start with both gates closed, got \(FixtureURLProtocol.trace)")
         FixtureURLProtocol.releasePreview()
         FixtureURLProtocol.releaseTerminal()

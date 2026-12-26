@@ -15,10 +15,11 @@ import PhraseMatchCore
 /// replaced, so what a test sees is what a deployed backend would make it see.
 ///
 /// The routes it models, and what each one says:
-/// - `POST /api/v1/lookups` → `200 text/event-stream`, then the installed fixture's frames:
-///   `accepted` — with the file's leading comments still attached — at once, `preview` after
-///   ``releasePreview()`` and the terminal frame after ``releaseTerminal()``. A fixture with no
-///   preview, like `stored.sse`, needs only the terminal release.
+/// - `POST /api/v1/lookups` → `404 not_found`: the old request-stream route is refused (ticket
+///   #359), because the app and the Share extension now run lookups as durable jobs on the
+///   routes below. The request-stream fixture's frames still define the fixture's card — the
+///   `complete` frame the card routes serve comes from `wire/<name>.sse` — but nothing streams
+///   them any more.
 /// - `GET /api/v1/cards/<id>` → the card the fixture's `complete` frame carries, as that frame's
 ///   own bytes, with the strong `ETag` its revision gives it.
 /// - `GET /api/v1/history` → `wire/history-page.json` unchanged. That page names the card above,
@@ -178,8 +179,6 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
         }
 
         switch route {
-        case .lookup:
-            openStream(to: url, frames: snapshot.script.frames)
         case .jobSubmit:
             // The contract's owner is the token that submitted the job (contract §4): the first
             // accepted submit of this install fixes it, and the events route answers for that
@@ -483,9 +482,9 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
 
     // MARK: - Route and header checks
 
-    /// The routes this transport answers.
+    /// The routes this transport answers. The old request-stream route is not among them:
+    /// `POST /api/v1/lookups` is refused with a 404 (ticket #359).
     private enum Route {
-        case lookup
         case jobSubmit
         case jobEvents
         case cardRead
@@ -511,7 +510,6 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     private static func route(of request: URLRequest, method: String,
                               script: FixtureScript) -> Route? {
         guard let path = Self.percentEncodedPath(of: request) else { return nil }
-        if path.hasSuffix(lookupPath) { return method == "POST" ? .lookup : nil }
         if path.hasSuffix(jobSubmitPath) { return method == "POST" ? .jobSubmit : nil }
         if path.hasSuffix(historyPath) { return method == "GET" ? .history : nil }
         if let id = jobEventsID(in: path) {
@@ -553,16 +551,6 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
     /// cannot read is `415`, a missing or unusable `Accept` is `400`.
     private static func headerProblem(of request: URLRequest, route: Route) -> HeaderProblem? {
         switch route {
-        case .lookup:
-            guard hasJSONBody(request) else {
-                return HeaderProblem(status: 415, code: "unsupported_media_type",
-                                     message: "POST \(lookupPath) needs a Content-Type of application/json")
-            }
-            guard request.value(forHTTPHeaderField: "Accept")?.contains("text/event-stream") ?? false
-            else {
-                return HeaderProblem(status: 400, code: "invalid_request",
-                                     message: "a lookup must send Accept: text/event-stream")
-            }
         case .jobSubmit:
             // The contract's own order for the submit's refusals: body first (415), then the
             // idempotency key (400), then the device token (401).
@@ -664,12 +652,11 @@ final class FixtureURLProtocol: URLProtocol, @unchecked Sendable {
 
     /// The routes a refusal names, so a UI failure says which fixture answered and what it knows.
     private static func modelledRoutes(_ script: FixtureScript) -> String {
-        "POST \(lookupPath), POST \(jobSubmitPath), GET \(jobSubmitPath)/<id>/events, "
+        "POST \(jobSubmitPath), GET \(jobSubmitPath)/<id>/events, "
             + "GET and PUT \(cardPathPrefix)<id>, GET \(historyPath) — and only the card and the job "
             + "the \(script.name) fixture carries"
     }
 
-    private static let lookupPath = "/api/v1/lookups"
     private static let historyPath = "/api/v1/history"
     /// The contract's own card path, so the id is whatever follows its last occurrence — behind a
     /// deployment prefix too, since every route is matched on the contract's own path.

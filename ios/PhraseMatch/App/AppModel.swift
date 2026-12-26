@@ -35,6 +35,13 @@ final class AppModel {
     private let settingsStore: SettingsStore
     private let configuration: BackendSession.EndpointConfiguration
 
+    /// This process's device token provider (ticket #359): one `DeviceTokenStore` over
+    /// `DefaultsDeviceTokenStorage` on the resolved defaults suite, whose `token` every
+    /// session this model opens sends as its Bearer credential. One store per model —
+    /// two stores could each generate a token on first use — and the suite is the one the
+    /// Share extension resolves too, so both processes send the installation's one token.
+    private let deviceToken: DeviceTokenProvider
+
     /// The transport every session this model opens is built over, or nil to let each client
     /// build its own.
     ///
@@ -60,6 +67,8 @@ final class AppModel {
         self.transport = transport
         self.settingsStore = settingsStore
         self.settings = loaded
+        self.deviceToken = DeviceTokenStore(
+            storage: DefaultsDeviceTokenStorage(defaults: storage.defaults)).token
         // A stored address was validated before `apply` saved it, so opening its session
         // normally cannot fail. If it does — defaults edited outside the app, or a later and
         // stricter validator — the app comes up unconfigured, which is the state that shows
@@ -69,7 +78,8 @@ final class AppModel {
             try? Self.makeSession(rawEndpoint: rawEndpoint,
                                   storage: storage,
                                   configuration: configuration,
-                                  transport: transport)
+                                  transport: transport,
+                                  deviceToken: self.deviceToken)
         }
     }
 
@@ -100,7 +110,8 @@ final class AppModel {
                 replacement = try Self.makeSession(rawEndpoint: rawEndpoint,
                                                    storage: storage,
                                                    configuration: configuration,
-                                                   transport: transport)
+                                                   transport: transport,
+                                                   deviceToken: deviceToken)
             } else {
                 replacement = nil
             }
@@ -132,16 +143,19 @@ final class AppModel {
     }
 
     /// Validate `rawEndpoint` and open the client and backend-scoped store it needs, in this
-    /// process's container and over `transport`.
+    /// process's container, over `transport`, and with the process's device token (ticket
+    /// #359): the durable job routes carry it as the Bearer credential on every job call.
     private static func makeSession(
         rawEndpoint: String,
         storage: StorageLocations,
         configuration: BackendSession.EndpointConfiguration,
-        transport: URLSession?
+        transport: URLSession?,
+        deviceToken: @escaping DeviceTokenProvider
     ) throws -> BackendSession {
         try BackendSession.make(rawEndpoint: rawEndpoint,
                                 databaseURL: DatabaseLocation.databaseURL(containerURL: storage.containerURL),
                                 configuration: configuration,
-                                session: transport)
+                                session: transport,
+                                deviceToken: deviceToken)
     }
 }

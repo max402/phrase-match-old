@@ -23,18 +23,23 @@ private func cardPath(_ id: UUID) -> String {
 }
 
 /// The durable job's id: the `jobId` of `mvp/job-submit.json`, read from the shared fixture
-/// rather than restated, the way `fixtureCard()` reads the published card.
-private func fixtureJobID() throws -> UUID {
+/// rather than restated, the way `fixtureCard()` reads the published card. Internal, because
+/// the other suites that run on the job routes (streaming, contract, share) trace the same
+/// events path and share this one reader instead of restating the id.
+func fixtureJobID() throws -> UUID {
     struct Submission: Decodable { let jobId: UUID }
     return try WireCoding.makeDecoder()
         .decode(Submission.self, from: FixtureLoader.data("mvp/job-submit.json")).jobId
 }
 
 /// The job events path the client builds, and the transport records, for one id and an optional
-/// deployment prefix.
-private func jobEventsPath(_ id: UUID, prefix: String = "") -> String {
+/// deployment prefix. Internal for the same reason as ``fixtureJobID()``.
+func jobEventsPath(_ id: UUID, prefix: String = "") -> String {
     "\(prefix)/api/v1/lookup-jobs/\(id.uuidString.lowercased())/events"
 }
+
+/// The job submit's trace line, the route every lookup now opens with (ticket #359).
+let jobSubmitTraceLine = "request POST /api/v1/lookup-jobs"
 
 /// One test's fixture transport: the session configuration the app itself builds a fixture launch
 /// on, plus a client aimed at a base URL no resolver can answer for.
@@ -52,7 +57,7 @@ private func jobEventsPath(_ id: UUID, prefix: String = "") -> String {
 private func fixtureTransport(fixture name: String = "generated",
                               offline: Bool = false,
                               baseURL: String = fixtureHost,
-                              lookupTransport: LookupTransport = .requestStream,
+                              lookupTransport: LookupTransport = .jobs,
                               deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral)
     async throws -> FixtureTransport {
     await FixtureTransportLease.waitUntilFree()
@@ -288,27 +293,37 @@ private func expectRefusal(_ session: URLSession, method: String, path: String,
 struct FixtureURLProtocolTests {
     // MARK: AC1 and AC2: the gates, through the real client
 
-    /// The stream opens as soon as the request is accepted: `accepted` arrives with neither gate
+    /// The stream opens as soon as the submit is accepted: `accepted` arrives with neither gate
     /// released, `preview` only after `releasePreview`, and the terminal frame only after
     /// `releaseTerminal` — and each reaches the test as a decoded contract event, which is the
     /// production `SSEParser` and `ServerEvent` doing the work rather than the transport describing
-    /// its own frames (AC1).
+    /// its own frames (AC1). The lookup runs on the job routes (ticket #359): the trace opens with
+    /// the submit and the events attach, and the job fixture's `progress` frames — unknown events
+    /// the client drops — leave with the frames their position releases them with.
     @Test("Accepted arrives at once and each gated frame decodes after its own release")
     func gatedFramesDecodeThroughTheProductionClient() async throws {
         let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
 
-        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        // Both conditions together: the trace's `progress` line is recorded on the transport's
+        // own drain, which runs ahead of the client's decode — waiting on the event count alone
+        // could read the trace before that line lands.
+        #expect(await waitUntil("the accepted event and the frames before the preview") {
+            events.all.count == 1 && FixtureURLProtocol.trace.count == 6
+        })
         guard case .accepted = try #require(events.all.first) else {
             Issue.record("expected accepted first, got \(events.all)")
             return
         }
         // Nothing else could have been written: both gates are still closed.
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200", "deliver accepted"],
-                "the stream must stop after its accepted frame until a gate is released")
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress"],
+                "the stream must stop after the frames before the preview until a gate is released")
 
         FixtureURLProtocol.releasePreview()
         #expect(await waitUntil("the preview frame") { events.all.count == 2 })
@@ -333,8 +348,11 @@ struct FixtureURLProtocolTests {
         let published = try fixtureCard()
         #expect(complete.card == published)
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200",
-                    "deliver accepted", "deliver preview", "deliver complete"])
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver preview",
+                    "deliver progress", "deliver progress", "deliver progress",
+                    "deliver complete"])
 
         await stop(consumer)
     }
@@ -347,14 +365,19 @@ struct FixtureURLProtocolTests {
     func gatesAreIndependentAndFramesStayInOrder() async throws {
         let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
 
-        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        #expect(await waitUntil("the accepted event and the frames before the preview") {
+            events.all.count == 1 && FixtureURLProtocol.trace.count == 6
+        })
 
         FixtureURLProtocol.releaseTerminal()
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200", "deliver accepted"],
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress"],
                 "releasing the terminal gate must not deliver the preview frame")
         #expect(await settledCount(events) == 1, "nothing may arrive before the preview gate opens")
         #expect(events.lastFailure == nil)
@@ -368,8 +391,11 @@ struct FixtureURLProtocolTests {
         #expect(events.lastFailure == nil,
                 "a stream released in both gates must end without a failure, got \(String(describing: events.lastFailure))")
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200",
-                    "deliver accepted", "deliver preview", "deliver complete"])
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver preview",
+                    "deliver progress", "deliver progress", "deliver progress",
+                    "deliver complete"])
 
         await stop(consumer)
     }
@@ -395,8 +421,11 @@ struct FixtureURLProtocolTests {
         // Headers first, then the parked write: the stream is open, the drain has chosen its frame,
         // and nothing has been handed over yet. The `pause accepted` line is the drain's own proof
         // that it reached the pause, so this test never has to infer it from a delay.
+        let heldTrace = [jobSubmitTraceLine, "respond 201",
+                         "request GET \(jobEventsPath(try fixtureJobID()))",
+                         "respond 200", "pause accepted"]
         let writeIsHeld = await waitUntil("the stream headers with the accepted write held") {
-            FixtureURLProtocol.trace == ["request POST /api/v1/lookups", "respond 200", "pause accepted"]
+            FixtureURLProtocol.trace == heldTrace
         }
         #expect(writeIsHeld,
                 "the headers must be published, and the chosen frame's write held, before any frame goes out")
@@ -405,8 +434,7 @@ struct FixtureURLProtocolTests {
         FixtureURLProtocol.releasePreview()
         await settle()
         #expect(events.all.isEmpty, "the preview cannot overtake a write that is still held")
-        #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200", "pause accepted"],
+        #expect(FixtureURLProtocol.trace == heldTrace,
                 "a release must not write a frame from its own thread, got \(FixtureURLProtocol.trace)")
 
         resumeWrite()
@@ -414,8 +442,7 @@ struct FixtureURLProtocolTests {
         #expect(isPreview(events.all.last),
                 "the preview must arrive from the single release, got \(events.all)")
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200", "pause accepted",
-                    "deliver accepted", "deliver preview"],
+                == heldTrace + ["deliver accepted", "deliver progress", "deliver preview"],
                 "the preview must follow the headers and the accepted frame, in fixture order")
 
         FixtureURLProtocol.releaseTerminal()
@@ -430,20 +457,25 @@ struct FixtureURLProtocolTests {
     }
 
     /// A stored hit has no preview to hold, so its terminal gate is the only control it needs: the
-    /// gates come from the fixture's own frames rather than from a table the transport keeps beside
-    /// them. Releasing a gate with no frame behind it delivers nothing.
+    /// gates come from the job fixture's own frames rather than from a table the transport keeps
+    /// beside them. Releasing a gate with no frame behind it delivers nothing.
     @Test("A stored hit needs only the terminal release because its fixture has no preview")
     func storedHitNeedsOnlyTheTerminalGate() async throws {
         let transport = try await fixtureTransport(fixture: "stored")
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
 
-        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        #expect(await waitUntil("the frames before the terminal one") {
+            events.all.count == 1 && FixtureURLProtocol.trace.count == 6
+        })
         FixtureURLProtocol.releasePreview()
-        #expect(await settledCount(events) == 1, "stored.sse has no preview frame to deliver")
+        #expect(await settledCount(events) == 1, "job-stored.sse has no preview frame to deliver")
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200", "deliver accepted"])
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress"])
 
         FixtureURLProtocol.releaseTerminal()
         #expect(await waitUntil("the terminal event") { events.isStopped })
@@ -455,8 +487,9 @@ struct FixtureURLProtocolTests {
         }
         #expect(complete.servedFrom == .stored)
         #expect(events.lastFailure == nil)
-        let storedFixture = try FixtureLoader.data("wire/stored.sse")
-        #expect(FixtureURLProtocol.servedBytes == storedFixture)
+        let submitFixture = try FixtureLoader.data("mvp/job-submit.json")
+        let storedFixture = try FixtureLoader.data("mvp/job-stored.sse")
+        #expect(FixtureURLProtocol.servedBytes == submitFixture + storedFixture)
 
         await stop(consumer)
     }
@@ -467,10 +500,13 @@ struct FixtureURLProtocolTests {
     func lookupErrorIsHeldByTheTerminalGate() async throws {
         let transport = try await fixtureTransport(fixture: "error")
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
 
-        #expect(await waitUntil("the accepted event") { events.all.count == 1 })
+        #expect(await waitUntil("the accepted event and the frame before the terminal one") {
+            events.all.count == 1 && FixtureURLProtocol.trace.count == 6
+        })
         FixtureURLProtocol.releaseTerminal()
         #expect(await waitUntil("the lookup_error event") { events.isStopped })
         #expect(events.all.count == 2)
@@ -482,18 +518,20 @@ struct FixtureURLProtocolTests {
         #expect(!envelope.retryable)
         #expect(events.lastFailure == nil)
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200",
-                    "deliver accepted", "deliver lookup_error"])
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver lookup_error"])
 
         await stop(consumer)
     }
 
     // MARK: AC1 against the shared fixtures: the bytes are the contract's
 
-    /// Everything the transport wrote for the stream is the fixture file, byte for byte — header
-    /// comments, key order, multibyte text and every frame's terminating blank line included. A
-    /// transport that re-encoded frames, dropped the file's comments, or rebuilt the framing fails
-    /// here instead of agreeing with itself.
+    /// Everything the transport wrote for the stream is the shared fixtures, byte for byte — the
+    /// submit document first, then the job's event stream with its header comments, key order,
+    /// multibyte text and every frame's terminating blank line included. A transport that
+    /// re-encoded frames, dropped the file's comments, or rebuilt the framing fails here instead
+    /// of agreeing with itself.
     @Test("The lookup stream replays the shared fixture byte for byte")
     func lookupStreamReplaysFixtureBytes() async throws {
         let transport = try await fixtureTransport()
@@ -506,9 +544,10 @@ struct FixtureURLProtocolTests {
         FixtureURLProtocol.releaseTerminal()
         #expect(await waitUntil("the whole stream") { events.isStopped })
 
-        let streamFixture = try FixtureLoader.data("wire/generated.sse")
-        #expect(FixtureURLProtocol.servedBytes == streamFixture,
-                "the transport must write the fixture file, not a rendering of it")
+        let submitFixture = try FixtureLoader.data("mvp/job-submit.json")
+        let streamFixture = try FixtureLoader.data("mvp/job-generated.sse")
+        #expect(FixtureURLProtocol.servedBytes == submitFixture + streamFixture,
+                "the transport must write the fixture files, not a rendering of them")
 
         await stop(consumer)
     }
@@ -556,15 +595,17 @@ struct FixtureURLProtocolTests {
 
     // MARK: Expected routes, header acceptance, and the conditional save
 
-    /// All four device routes in one trace, on the headers the production client really sends. A save
-    /// whose `If-Match` matches the current validator stores what was submitted at the next revision
-    /// and becomes the card the next read returns; a save whose validator is stale is a `412` the
-    /// client answers by re-reading the card. The trace is the whole exchange in order, including
-    /// that the refused save stored nothing.
+    /// All the device routes in one trace, on the headers the production client really sends: the
+    /// lookup's job submit and events attach first (ticket #359), then the card, history and save
+    /// routes. A save whose `If-Match` matches the current validator stores what was submitted at
+    /// the next revision and becomes the card the next read returns; a save whose validator is
+    /// stale is a `412` the client answers by re-reading the card. The trace is the whole exchange
+    /// in order, including that the refused save stored nothing.
     @Test("Every modelled route answers the client's own request, and a stale save is refused")
     func expectedRoutesHeadersAndConditionalSave() async throws {
         let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
 
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
@@ -609,8 +650,11 @@ struct FixtureURLProtocolTests {
 
         let card = cardPath(fixtureCardID)
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200",
-                    "deliver accepted", "deliver preview", "deliver complete",
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver preview",
+                    "deliver progress", "deliver progress", "deliver progress",
+                    "deliver complete",
                     "request GET \(card)", "respond 200",
                     "request GET /api/v1/history?limit=20", "respond 200",
                     "request PUT \(card)", "respond 200",
@@ -620,16 +664,19 @@ struct FixtureURLProtocolTests {
     }
 
     /// A backend behind a deployment prefix is the supported shape — `ClientConfiguration` appends
-    /// the contract paths to the base URL's own path — so the fixture transport has to answer all
-    /// four routes with the prefix still in front of them. Answering only the unprefixed ones is how
-    /// a fixture launch gets a history list it cannot open: the client keeps `/pilot-a` on every
-    /// route, and a card route that requires the path to *start* with the contract's own is a `404`
-    /// beside a history page that loaded.
+    /// the contract paths to the base URL's own path — so the fixture transport has to answer every
+    /// route with the prefix still in front of them, the job submit and events attach included
+    /// (ticket #359). Answering only the unprefixed ones is how a fixture launch gets a history
+    /// list it cannot open: the client keeps `/pilot-a` on every route, and a card route that
+    /// requires the path to *start* with the contract's own is a `404` beside a history page that
+    /// loaded.
     @Test("A backend URL with a path prefix reaches every fixture route")
     func prefixedBackendReachesEveryFixtureRoute() async throws {
         defer { FixtureURLProtocol.reset() }
-        let prefixedHost = "\(fixtureHost)/pilot-a"
+        let prefix = "/pilot-a"
+        let prefixedHost = "\(fixtureHost)\(prefix)"
         let transport = try await fixtureTransport(baseURL: prefixedHost)
+        let eventsPath = jobEventsPath(try fixtureJobID(), prefix: prefix)
 
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
@@ -639,7 +686,7 @@ struct FixtureURLProtocolTests {
         #expect(await waitUntil("the whole stream") { events.isStopped })
         await stop(consumer)
 
-        let card = "/pilot-a" + cardPath(fixtureCardID)
+        let card = prefix + cardPath(fixtureCardID)
         let fetched = try await transport.client.fetchCard(id: fixtureCardID)
         #expect(fetched.etag == "\"1\"")
 
@@ -657,8 +704,11 @@ struct FixtureURLProtocolTests {
         #expect(reopened.card.content.meaning == edited.meaning)
 
         #expect(FixtureURLProtocol.trace
-                == ["request POST /pilot-a/api/v1/lookups", "respond 200",
-                    "deliver accepted", "deliver preview", "deliver complete",
+                == ["request POST \(prefix)/api/v1/lookup-jobs", "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver preview",
+                    "deliver progress", "deliver progress", "deliver progress",
+                    "deliver complete",
                     "request GET \(card)", "respond 200",
                     "request GET /pilot-a/api/v1/history?limit=20", "respond 200",
                     "request PUT \(card)", "respond 200",
@@ -928,12 +978,15 @@ struct FixtureURLProtocolTests {
         }
 
         // Hand-built: the shapes the production client never produces, which is how the header and
-        // route checks are shown to mean something.
+        // route checks are shown to mean something. The old lookup route is refused whole — the
+        // route check answers before any header check, so even a well-formed `POST
+        // /api/v1/lookups` is the 404 below (ticket #359, pinned in
+        // ``fixtureRefusesTheOldLookupRoute()``).
         try await expectRefusal(transport.session, method: "POST", path: "/api/v1/lookups",
-                                status: 400, code: "invalid_request",
+                                status: 404, code: "not_found",
                                 accept: "application/json", contentType: "application/json")
         try await expectRefusal(transport.session, method: "POST", path: "/api/v1/lookups",
-                                status: 415, code: "unsupported_media_type",
+                                status: 404, code: "not_found",
                                 accept: "text/event-stream", contentType: "text/plain")
         try await expectRefusal(transport.session, method: "DELETE", path: "/api/v1/lookups",
                                 status: 404, code: "not_found", accept: "application/json")
@@ -954,13 +1007,55 @@ struct FixtureURLProtocolTests {
 
         #expect(FixtureURLProtocol.trace
                 == ["request GET \(cardPath(unknown))", "respond 404 not_found",
-                    "request POST /api/v1/lookups", "respond 400 invalid_request",
-                    "request POST /api/v1/lookups", "respond 415 unsupported_media_type",
+                    "request POST /api/v1/lookups", "respond 404 not_found",
+                    "request POST /api/v1/lookups", "respond 404 not_found",
                     "request DELETE /api/v1/lookups", "respond 404 not_found",
                     "request GET /api/v1/history", "respond 400 invalid_request",
                     "request PUT \(cardPath(fixtureCardID))", "respond 428 precondition_required",
                     "request GET \(cardPath(fixtureCardID))/notes", "respond 404 not_found",
                     "request GET \(cardPath(fixtureCardID))", "respond 200"],
+                "one request and one answer each: nothing was retried, forwarded, or sent out")
+    }
+
+    // MARK: AC2 (ticket #359): the old lookup route is refused
+
+    /// The fixture transport refuses the old request-stream route from both sides: a well-formed
+    /// hand-built `POST /api/v1/lookups` is the contract's `404 not_found` envelope, and a client
+    /// still configured on `.requestStream` fails its lookup with exactly that typed failure —
+    /// the app and the Share extension run on the durable job routes now, so nothing may stream
+    /// on the old one.
+    @Test("The fixture transport refuses the old lookup route")
+    func fixtureRefusesTheOldLookupRoute() async throws {
+        let transport = try await fixtureTransport()
+        defer { FixtureURLProtocol.reset() }
+
+        // The route is refused before any header check: even the shape the old route required —
+        // a JSON body and `Accept: text/event-stream` — is a 404, not a stream.
+        try await expectRefusal(transport.session, method: "POST", path: "/api/v1/lookups",
+                                status: 404, code: "not_found",
+                                accept: "text/event-stream", contentType: "application/json")
+
+        // The same refusal as the app sees it: a client still on the request-stream transport
+        // gets the typed 404 instead of a stream.
+        let oldRoute = try PhraseMatchClient(
+            configuration: ClientConfiguration(baseURLString: fixtureHost,
+                                               policy: .mobile,
+                                               lookupDeadline: 30,
+                                               requestDeadline: 10),
+            session: transport.session,
+            lookupTransport: .requestStream)
+        do {
+            for try await _ in oldRoute.lookup(phrase: "делать из мухи слона") {}
+            Issue.record("the old lookup route must not serve a stream")
+        } catch {
+            let failure = httpFailure(error)
+            #expect(failure.status == 404)
+            #expect(failure.code == "not_found")
+        }
+
+        #expect(FixtureURLProtocol.trace
+                == ["request POST /api/v1/lookups", "respond 404 not_found",
+                    "request POST /api/v1/lookups", "respond 404 not_found"],
                 "one request and one answer each: nothing was retried, forwarded, or sent out")
     }
 
@@ -973,6 +1068,7 @@ struct FixtureURLProtocolTests {
     func cancellingAfterPreviewCancelsQueuedDelivery() async throws {
         let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
 
         #expect(await waitUntil("the accepted event") { events.all.count == 1 })
@@ -997,9 +1093,10 @@ struct FixtureURLProtocolTests {
                 "a released gate must not write to a transfer the caller abandoned")
         #expect(!FixtureURLProtocol.trace.contains("deliver complete"),
                 "the terminal frame must never have been delivered, got \(FixtureURLProtocol.trace)")
-        #expect(FixtureURLProtocol.trace.prefix(4)
-                == ["request POST /api/v1/lookups", "respond 200",
-                    "deliver accepted", "deliver preview"])
+        #expect(FixtureURLProtocol.trace.prefix(7)
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver preview"])
     }
 
     /// The ordering a queued drain can win: the gate is open, the drain has already *selected* the
@@ -1007,8 +1104,9 @@ struct FixtureURLProtocolTests {
     /// the deliveries still parked behind a gate leaves the selected frame to go out after the
     /// teardown, so the abandoned lookup would still end as a completed card.
     ///
-    /// The write pause puts the drain exactly there — `pause complete` is its own proof that it
-    /// reached the pause with `complete` chosen — and `stop` proves `stopLoading` ran. The pause is
+    /// The write pause puts the drain exactly there — `pause progress` is its own proof that it
+    /// reached the pause with the first terminal-gated frame chosen — and `stop` proves
+    /// `stopLoading` ran. The pause is
     /// installed for the whole time in between, so the drain cannot have written the frame in that
     /// window either way: it was either already parked or goes and parks. Only then is the write
     /// resumed, which leaves every byte and trace line below a fact about the transport rather than
@@ -1017,6 +1115,7 @@ struct FixtureURLProtocolTests {
     func cancellingWhileTheSelectedTerminalFrameIsHeldDiscardsIt() async throws {
         let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
         let (consumer, events) = consume(transport.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
 
@@ -1026,16 +1125,20 @@ struct FixtureURLProtocolTests {
         let written = FixtureURLProtocol.servedBytes
         let writtenTrace = FixtureURLProtocol.trace
         #expect(writtenTrace
-                == ["request POST /api/v1/lookups", "respond 200",
-                    "deliver accepted", "deliver preview"],
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver preview"],
                 "the lookup must be open with its preview delivered")
 
         let resumeTerminalWrite = FixtureURLProtocol.armWritePause()
         defer { resumeTerminalWrite() }
         FixtureURLProtocol.releaseTerminal()
 
+        // The job fixture gates its later `progress` frames behind the terminal release too, so
+        // the first frame the release selects is that progress frame — its pause line is the
+        // drain's own proof that it reached the pause with the frame chosen.
         #expect(await waitUntil("the selected terminal write to be held") {
-            FixtureURLProtocol.trace.last == "pause complete"
+            FixtureURLProtocol.trace.last == "pause progress"
         })
         #expect(FixtureURLProtocol.servedBytes == written,
                 "a held write must not have served the frame it selected")
@@ -1053,7 +1156,7 @@ struct FixtureURLProtocolTests {
         #expect(FixtureURLProtocol.servedBytes == written,
                 "the woken drain must serve nothing after the teardown")
         #expect(FixtureURLProtocol.trace
-                == writtenTrace + ["pause complete", "stop"],
+                == writtenTrace + ["pause progress", "stop"],
                 "the exchange must end at the teardown, got \(FixtureURLProtocol.trace)")
         #expect(events.all.count == 2,
                 "the abandoned consumer must not have received a terminal event, got \(events.all)")
@@ -1066,22 +1169,24 @@ struct FixtureURLProtocolTests {
     @Test("Cancellation after the terminal commit traces stop after the committed handoff")
     func cancellingAfterTheTerminalCommitKeepsTheCommittedFrame() async throws {
         await FixtureTransportLease.waitUntilFree()
-        try FixtureURLProtocol.install(fixture: "generated")
+        // The stored job fixture: its `complete` frame is the first frame the terminal gate
+        // holds, so the committed handoff this test pins is the terminal one itself.
+        try FixtureURLProtocol.install(fixture: "stored")
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
 
-        var request = URLRequest(url: try #require(URL(string: "\(fixtureHost)/api/v1/lookups")))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var request = URLRequest(url: try #require(URL(string: "\(fixtureHost)\(eventsPath)")))
+        request.httpMethod = "GET"
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer device-token", forHTTPHeaderField: "Authorization")
         // Call stopLoading directly so cancellation has taken the lock before the test resumes
         // the drain. The adjacent cancellation cases cover URLSession and the production client.
         let response = FixtureURLProtocol(request: request, cachedResponse: nil, client: nil)
         response.startLoading()
         defer { response.stopLoading() }
 
-        FixtureURLProtocol.releasePreview()
-        try #require(await waitUntil("the preview frame to commit") {
-            FixtureURLProtocol.trace.last == "deliver preview"
+        try #require(await waitUntil("the frames before the terminal one to commit") {
+            FixtureURLProtocol.trace.last == "deliver progress"
         })
 
         let resumeTerminalWrite = FixtureURLProtocol.armWritePause(at: .afterCommit)
@@ -1091,9 +1196,9 @@ struct FixtureURLProtocolTests {
             FixtureURLProtocol.trace.last == "pause after commit complete"
         })
 
-        let streamFixture = try FixtureLoader.data("wire/generated.sse")
-        let committedTrace = ["request POST /api/v1/lookups", "respond 200",
-                              "deliver accepted", "deliver preview", "deliver complete",
+        let streamFixture = try FixtureLoader.data("mvp/job-stored.sse")
+        let committedTrace = ["request GET \(eventsPath)", "respond 200",
+                              "deliver accepted", "deliver progress", "deliver complete",
                               "pause after commit complete"]
         response.stopLoading()
         #expect(FixtureURLProtocol.servedBytes == streamFixture)
@@ -1115,6 +1220,7 @@ struct FixtureURLProtocolTests {
     func releasingWithoutAWaitingResponseIsInert() async throws {
         let transport = try await fixtureTransport()
         defer { FixtureURLProtocol.reset() }
+        let eventsPath = jobEventsPath(try fixtureJobID())
 
         FixtureURLProtocol.releasePreview()
         FixtureURLProtocol.releaseTerminal()
@@ -1126,8 +1232,11 @@ struct FixtureURLProtocolTests {
         #expect(events.all.count == 3)
         #expect(events.lastFailure == nil)
         #expect(FixtureURLProtocol.trace
-                == ["request POST /api/v1/lookups", "respond 200",
-                    "deliver accepted", "deliver preview", "deliver complete"])
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200",
+                    "deliver accepted", "deliver progress", "deliver preview",
+                    "deliver progress", "deliver progress", "deliver progress",
+                    "deliver complete"])
 
         await stop(consumer)
     }
@@ -1159,7 +1268,7 @@ struct FixtureURLProtocolTests {
 
         #expect(FixtureURLProtocol.trace
                 == ["request GET \(cardPath(fixtureCardID))", "fail offline",
-                    "request POST /api/v1/lookups", "fail offline"])
+                    jobSubmitTraceLine, "fail offline"])
         #expect(FixtureURLProtocol.servedBytes.isEmpty, "an offline launch delivers no body")
     }
 
@@ -1228,6 +1337,9 @@ struct FixtureURLProtocolTests {
                 "namespaced defaults give a fixture launch the simulator's loopback backend")
         #expect(backend.store is SQLiteCardStore)
 
+        // The composed app session runs its lookup as a durable job (ticket #359): the submit
+        // and the events attach are the two requests, and the served bytes are the shared job
+        // fixtures themselves.
         let (consumer, events) = consume(backend.client.lookup(phrase: "делать из мухи слона"))
         defer { consumer.cancel() }
         #expect(await waitUntil("the accepted event") { events.all.count == 1 })
@@ -1236,8 +1348,9 @@ struct FixtureURLProtocolTests {
         #expect(await waitUntil("the whole stream") { events.isStopped })
         #expect(events.all.count == 3)
         #expect(events.lastFailure == nil)
-        let streamFixture = try FixtureLoader.data("wire/generated.sse")
-        #expect(FixtureURLProtocol.servedBytes == streamFixture)
+        let submitFixture = try FixtureLoader.data("mvp/job-submit.json")
+        let streamFixture = try FixtureLoader.data("mvp/job-generated.sse")
+        #expect(FixtureURLProtocol.servedBytes == submitFixture + streamFixture)
 
         await stop(consumer)
     }

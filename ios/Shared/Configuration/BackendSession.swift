@@ -132,24 +132,38 @@ final class BackendSession {
     /// Validate `rawEndpoint` and build everything the session needs: the client for the
     /// normalized endpoint and the cache scoped to its key.
     ///
+    /// The client runs lookups as durable jobs (ticket #359): `lookup(phrase:)` submits
+    /// `POST /api/v1/lookup-jobs` with the device token and an idempotency key, then reads
+    /// the job's event stream — the one lookup API the owner chose. The idempotency key
+    /// behaviour is the shared client's; nothing here is a second mechanism.
+    ///
     /// Everything happens before anything is committed, and a throw leaves the caller's
     /// current session and stored settings untouched (AC4). Nothing here sends a request:
     /// a refused address never reaches the network, because `ClientConfiguration` rejects it
     /// during parsing (AC5).
     ///
-    /// - Parameter session: the transport the client is built over. nil lets the client build its
-    ///   own, which is what an ordinary launch does; a test hands in a transport that counts requests
-    ///   to see that a refused endpoint never reached one, and a Debug UI-test launch hands in the
-    ///   fixture transport `fixtureSessionConfiguration` builds.
+    /// - Parameters:
+    ///   - session: the transport the client is built over. nil lets the client build its
+    ///     own, which is what an ordinary launch does; a test hands in a transport that counts requests
+    ///     to see that a refused endpoint never reached one, and a Debug UI-test launch hands in the
+    ///     fixture transport `fixtureSessionConfiguration` builds.
+    ///   - deviceToken: the installation's device token provider, attached as
+    ///     `Authorization: Bearer` on every job call. The app and the Share extension pass a
+    ///     `DeviceTokenStore` over `DefaultsDeviceTokenStorage` on their resolved
+    ///     `StorageLocations`, so both processes send the one token of the installation.
     static func make(rawEndpoint: String,
                      databaseURL: URL,
                      configuration: EndpointConfiguration = productionConfiguration,
-                     session: URLSession? = nil) throws -> BackendSession {
+                     session: URLSession? = nil,
+                     deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral) throws
+        -> BackendSession {
         let validated = try configuration(rawEndpoint)
         let key = validated.baseURL.absoluteString
         return BackendSession(backendKey: key,
                               client: try PhraseMatchClient(configuration: validated,
-                                                           session: session),
+                                                           session: session,
+                                                           lookupTransport: .jobs,
+                                                           deviceToken: deviceToken),
                               store: try SQLiteCardStore(databaseURL: databaseURL,
                                                          backendKey: key))
     }
