@@ -83,6 +83,43 @@ Optional header (#297):
   Attaching those digest-owned rows to an account at sign-in is a separate ticket. The credential
   is used to resolve the principal and is never stored.
 
+### Rate limits — anonymous callers only (#309)
+
+Device tokens are free to mint, so a token limit alone would not cap a flood. An
+**anonymous** submit — one with no valid `X-Session-Credential` — is therefore
+measured against two scopes, the caller's device token and the client address the
+server sees (`remoteAddr`; `X-Forwarded-For` is a header the caller writes and is
+never trusted), and against two kinds of usage:
+
+| Usage | Per device token | Per client address | Window |
+|---|---|---|---|
+| Submits | 30 | 60 | rolling hour |
+| Generations — submits whose canonical lookup key has no stored card | 10 | 20 | UTC day |
+
+- **A submit is counted when it is made.** The submit allowance is spent before
+  the body, the media type or the `Idempotency-Key` is even read, so a submit
+  that later answers `400` or `409` has still spent its slot. A submit refused
+  `401` — a missing device token or a #297 `401` — was never asked, and spends
+  nothing.
+- **A replay spends nothing.** An idempotent `200` replay of a bound key creates
+  no job and reaches no provider, so it consumes no second slot either.
+- **A generation is a miss.** A submit whose canonical lookup key holds a stored
+  card never reaches a provider and spends no generation; only a miss is charged,
+  and it is charged after the body is valid and before admission. A limited
+  generation leaves the submit counters above already spent.
+- **Over the limit** the answer is `429`
+  `{"code":"rate_limited","message":"Too many lookups. Try again later.","retryable":true}`,
+  a refusal **before** admission: no job, no events, and the `Idempotency-Key`
+  stays unused, so the same submit may be repeated once the window moves.
+- **Signed-in writers are not limited here.** A submit that presents a valid
+  account `X-Session-Credential` skips all four limits and keeps only #154's
+  per-job generation quota. The owner accepted that a stolen account session can
+  still flood lookups.
+
+The four numbers are settings bound once at backend startup
+(`phrasematch.lookup.rate-limit.*`), so a change takes effect at the next
+restart, never per request.
+
 ### Idempotency scope
 
 The key is scoped to the caller and this route — the triple (device token, route
@@ -144,8 +181,11 @@ The history item — the poc-plan §4 history item plus `outcome`, with a nullab
   as sent (the submitted spelling, the submitted time), exactly as in poc-plan §4. `sourceLanguage`
   is the submitted string when the body carried a string, even an unsupported one, and `null` when
   it was missing or not a string. `null` is possible only with `outcome` `invalid_request`,
-  `missing_idempotency_key` or `job_unauthorized`. Body validation therefore runs before the
-  `409`, `429` and `503` checks. Clients must accept a `null` or unknown `sourceLanguage`.
+  `missing_idempotency_key`, `job_unauthorized`, or a `rate_limited` that #309's submit allowance
+  refused before the body was read. Body validation therefore runs before the `409` and `503`
+  checks and before the generation half of the `429`; the submit half of it runs first, because a
+  submit is counted when it is made and not when it succeeds ("Rate limits — anonymous callers
+  only" above). Clients must accept a `null` or unknown `sourceLanguage`.
 - `outcome` is `completed` or the attempt's error code. The vocabulary is fixed: `completed`,
   `invalid_request`, `missing_idempotency_key`, `unauthorized`, `job_unauthorized`,
   `lookup_in_progress`, `idempotency_conflict`, `rate_limited`, `busy`, `storage_failure`,
@@ -209,6 +249,7 @@ Examples:
 | Invalid body or missing `Idempotency-Key`. | `400`, §8 envelope; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | Missing `Authorization`. | `401 {"code":"job_unauthorized",…}`, §4 — no job, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | `X-Session-Credential` present but not a current account session. | `401 {"code":"unauthorized",…}`, §3 — no job, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
+| Anonymous submit over the rate limit of "Rate limits — anonymous callers only" above: the device token's or the client address's submit allowance, or — for a miss whose canonical lookup key holds no stored card — its generation allowance. A signed-in account submit is never this row. | `429 {"code":"rate_limited","message":"Too many lookups. Try again later.","retryable":true}`, refused before admission: no job, no events, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | Overload (queue full; refused before admission). | `503 {"code":"busy",…,"retryable":true}`. No job, no events, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | Storage failure: the admission transaction rolls back. | `503 {"code":"storage_failure",…,"retryable":true}`. No job, no events, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 
@@ -447,7 +488,7 @@ events on the admitted job (§5). Codes, with their statuses:
 | `unauthorized` | 401 | false | Submit whose `X-Session-Credential` is not a current account session (§3). No job is created and the key stays unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | `job_forbidden` | 403 | false | Owner device token that does not match this job — a token from another installation, a mistyped token, any token against an unknown ID, or a token that does not match a purged tombstone. The only answer for those cases, so the routes leak no existence and never use `404`. A matching token on a purged job is `job_expired` (`410`). |
 | `job_expired` | 410 | false | Purged job whose device token digest matched the tombstone (§6). |
-| `rate_limited` | 429 | true | Submit over the rate limit, refused before admission: no job, no events, key unused (§3), one history row only when `phrase` is a valid 1–160 code-point string (§3 History). The rate-limit implementation itself is out of scope for this document; the row fixes the code and its history outcome so history and clients agree. |
+| `rate_limited` | 429 | true | Anonymous submit over the rate limit of §3 — the device token's or the client address's submit or generation allowance — refused before admission: no job, no events, key unused (§3), one history row only when `phrase` is a valid 1–160 code-point string (§3 History). Retryable: the refusal is a window, not a verdict about the request, so the same submit may be repeated once it moves. A signed-in account submit is never limited by this code. |
 | `busy` | 503 | true | Queue full at submit, refused before admission: no job, no events, key unused (§3), one history row only when `phrase` is a valid 1–160 code-point string (§3 History), as in the current lookup contract (poc-plan §4). |
 | `storage_failure` | 503 | true | Storage failure that rolls back the admission transaction: no job, no events, key unused (§3), one history row only when `phrase` is a valid 1–160 code-point string, written in its own transaction (§3 History). After admission the same condition is a terminal `lookup_error` with this code (§5). |
 

@@ -169,6 +169,16 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("precondition_required")
     PRECONDITION_REQUIRED("precondition_required", 428, false),
 
+    // #309: the anonymous rate-limit refusal — a device token or a client
+    // address over its submit or generation allowance. Retryable, because the
+    // refusal is a window and not a verdict about the request: it created no
+    // job and left the Idempotency-Key unused, so the same submit may be
+    // repeated once the window moves. Like the other job-route codes it is a
+    // refusal before admission, so §8's table names it and the shared v1
+    // `envelopeError` schema does not list it.
+    @JsonProperty("rate_limited")
+    RATE_LIMITED("rate_limited", 429, true),
+
     @JsonProperty("busy")
     BUSY("busy", 503, true),
 

@@ -2,6 +2,7 @@ package app.phrasematch.http
 
 import app.phrasematch.domain.ApiErrorCode
 import app.phrasematch.domain.DomainJson
+import app.phrasematch.domain.LookupKey
 import app.phrasematch.domain.LookupRequest
 import app.phrasematch.domain.PhraseNormalization
 import app.phrasematch.domain.RequestValidator
@@ -14,6 +15,9 @@ import app.phrasematch.lookup.LookupJobEventKind
 import app.phrasematch.lookup.LookupJobStatus
 import app.phrasematch.lookup.LookupJobStore
 import app.phrasematch.lookup.SubmitJobResult
+import app.phrasematch.storage.CardStore
+import app.phrasematch.storage.LookupRateLimit
+import app.phrasematch.storage.RateLimitDecision
 import com.fasterxml.jackson.databind.JsonNode
 import jakarta.servlet.http.HttpServletRequest
 import java.net.URI
@@ -21,6 +25,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
+import java.time.Clock
 import java.time.Instant
 import java.util.UUID
 import org.springframework.http.HttpHeaders
@@ -75,9 +80,23 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter
  * [LookupJobStore.MAX_KEY_CODE_POINTS] code points. A submit that reaches the
  * ledger and comes back refused bound nothing: §3 keeps every refusal before
  * admission unbound, so the caller's next submit may spend the same key, and no
- * job, event, or history row exists behind `400`, `401`, `403`, `409`, `415`, or
- * `503 storage_failure`. The two `409`s are §8's named conflicts and are the
- * submit route's only answers that name a job, and only when the caller owns it.
+ * job, event, or history row exists behind `400`, `401`, `403`, `409`, `415`,
+ * `429`, or `503 storage_failure`. The two `409`s are §8's named conflicts and
+ * are the submit route's only answers that name a job, and only when the caller
+ * owns it.
+ *
+ * **#309's anonymous rate limits sit inside that order, and only for
+ * anonymous callers.** After the device token and #297's `X-Session-Credential`
+ * — the two answers about *who the caller is* — a caller with no account behind
+ * it is charged one unit of its token's and its address's submit allowance
+ * before the media type, the body or the key are even read, because a submit is
+ * counted when it is made and not when it succeeds. Once the body is valid, a
+ * submit whose canonical lookup key holds no stored card is charged one unit of
+ * the same two scopes' *generation* allowance, which is the work that costs a
+ * provider call; a stored hit consumes nothing. Either limit answers §8's `429
+ * rate_limited`, retryable, before admission, with no job and the key unused.
+ * A signed-in account skips all of it (the owner's Q2 B on #309), and an
+ * idempotent replay of a bound key is not charged a second slot either.
  *
  * **No `503 busy` at submit.** §3 lists a full queue among the pre-admission
  * refusals, but this ticket sets no job-queue capacity limit — the queue *is*
@@ -96,6 +115,9 @@ class LookupJobController(
     private val eventStreams: LookupJobEventStream,
     private val sessions: SessionService,
     private val accounts: AccountDeletion,
+    private val rateLimits: LookupRateLimit,
+    private val cards: CardStore,
+    private val clock: Clock,
 ) {
 
     /**
@@ -122,6 +144,16 @@ class LookupJobController(
      * the key unused, and a valid one admits the job under the caller's account
      * principal ([accountOwner], below). An absent header admits the job under
      * the device-token owner alone.
+     *
+     * #309's rate limits are the two questions that follow, and they are asked
+     * of an anonymous caller only — a signed-in account skips every one of them
+     * (the owner's Q2 B) and keeps only #154's generation quota. The submit
+     * budget is asked before anything that can answer `400`, because a submit
+     * is counted when it is made and not when it succeeds; the generation
+     * budget is asked after the body is valid, where the canonical lookup key
+     * exists, and only for a phrase no stored card answers. Both answers are
+     * `429 rate_limited` before admission, with no job and the key unused. See
+     * [limitAnonymousSubmit] and [limitAnonymousGeneration].
      */
     @PostMapping("/lookup-jobs")
     fun submit(
@@ -130,11 +162,27 @@ class LookupJobController(
         @RequestHeader(name = SESSION_CREDENTIAL_HEADER, required = false) sessionCredential: String?,
         request: HttpServletRequest,
     ): ResponseEntity<String> {
-        val owner = deviceOwner(request)
+        val token = requireDeviceToken(request)
+        val owner = DeviceTokenOwner.of(token)
         val accountPrincipal = accountOwner(sessionCredential)
+
+        // #309: only an anonymous caller is ever charged, and a key this owner
+        // has already spent is a replay or a conflict — the ledger, not this
+        // route, decides which by comparing digests — so neither is charged a
+        // second slot.
+        val anonymous = accountPrincipal == null
+        val chargesThisSubmit = anonymous && !keyIsSpent(owner, idempotencyKey)
+        if (chargesThisSubmit) {
+            limitAnonymousSubmit(token, request)
+        }
+
         requireJsonContentType(contentType)
         val validated = validatedRequest(readBody(request))
         val key = requireIdempotencyKey(idempotencyKey)
+
+        if (chargesThisSubmit) {
+            limitAnonymousGeneration(token, request, validated.request)
+        }
 
         return when (val decision = jobStore.submit(owner, key, validated.request, accountPrincipal)) {
             is SubmitJobResult.Created ->
@@ -200,15 +248,79 @@ class LookupJobController(
 
     /**
      * §4's step 1 for this route: the caller's device token, or §8's
-     * `job_unauthorized`. The value is used to derive the owner id and is then
-     * dropped — nothing here logs it, stores it, or passes it on, because the
-     * job row carries only the id derived from it.
+     * `job_unauthorized`.
      */
-    private fun deviceOwner(request: HttpServletRequest): LookupOwnerId {
-        val token = bearerCredential(request)
+    private fun requireDeviceToken(request: HttpServletRequest): String =
+        bearerCredential(request)
             ?: throw ApiException(ApiErrorCode.JOB_UNAUTHORIZED, DEVICE_TOKEN_MESSAGE)
-        return DeviceTokenOwner.of(token)
+
+    /** §4's step 1 for the two read routes: the id [token] derives to. */
+    private fun deviceOwner(request: HttpServletRequest): LookupOwnerId =
+        DeviceTokenOwner.of(requireDeviceToken(request))
+
+    // --- #309's anonymous rate limits ----------------------------------------
+
+    /**
+     * #309's first question: may this anonymous installation make one more
+     * submit right now? The check and the count are one transaction in
+     * [LookupRateLimit], so an admitted submit is counted before the next one
+     * can be judged, and a `Limited` answer writes nothing.
+     *
+     * It is asked before the media type, the body and the `Idempotency-Key`
+     * rules, because a submit is counted when it is made and not when it
+     * succeeds: an anonymous caller that then answers `400` or `409` has still
+     * spent its slot, and one that answers `401` has not been asked yet. The
+     * address is [HttpServletRequest.getRemoteAddr] — the servlet container's
+     * own answer — and never `X-Forwarded-For`, which a caller writes itself.
+     */
+    private fun limitAnonymousSubmit(token: String, request: HttpServletRequest) {
+        if (rateLimits.checkSubmit(tokenDigest(token), remoteAddrOf(request), clock.instant()) == RateLimitDecision.Limited) {
+            throw rateLimited()
+        }
     }
+
+    /**
+     * #309's second question: may this anonymous installation buy one more
+     * *generation* today? A generation is a submit whose canonical lookup key
+     * holds no stored card — the lookups that reach a provider and cost money —
+     * so the card store answers the question first and a stored hit consumes
+     * nothing. The canonical key is derived exactly the way the job ledger
+     * derives it, so the phrase this route judges is the phrase the job runs.
+     *
+     * A limited generation answers the same `429` before admission, and the
+     * submit counters [limitAnonymousSubmit] already charged stay charged: the
+     * request was made whether or not the work behind it is allowed.
+     */
+    private fun limitAnonymousGeneration(token: String, request: HttpServletRequest, lookup: LookupRequest) {
+        val key = LookupKey.of(lookup.sourceLanguage, lookup.phrase)
+        if (cards.findCard(key) != null) {
+            return
+        }
+        if (rateLimits.checkGeneration(tokenDigest(token), remoteAddrOf(request), clock.instant()) == RateLimitDecision.Limited) {
+            throw rateLimited()
+        }
+    }
+
+    /** §8's `429 rate_limited`, a refusal before admission like every one of them. */
+    private fun rateLimited(): ApiException =
+        ApiException(ApiErrorCode.RATE_LIMITED, RATE_LIMITED_MESSAGE)
+
+    /** Whether [owner] has already spent [rawKey] on this route — a spent key is a replay or a conflict. */
+    private fun keyIsSpent(owner: LookupOwnerId, rawKey: String?): Boolean {
+        val key = rawKey?.takeIf { it.isNotEmpty() } ?: return false
+        return jobStore.findBoundJob(owner, key) != null
+    }
+
+    /**
+     * The subject the rate-limit ledger counts this token under: the SHA-256 of
+     * its UTF-8 bytes, the same digest [DeviceTokenOwner] derives the owner id
+     * from. The token itself goes no further than here.
+     */
+    private fun tokenDigest(token: String): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(token.toByteArray(Charsets.UTF_8))
+
+    /** The client address the container reports for this request, never a header. */
+    private fun remoteAddrOf(request: HttpServletRequest): String = request.remoteAddr.orEmpty()
 
     /**
      * #297: the account behind an `X-Session-Credential` header, or `null` when
@@ -497,6 +609,9 @@ class LookupJobController(
         const val SESSION_CREDENTIAL_MESSAGE: String =
             "The X-Session-Credential header must name a current account session credential."
         const val MISSING_KEY_MESSAGE: String = "Idempotency-Key header is required."
+
+        /** #309's fixed refusal for a submit or a generation over an anonymous allowance. */
+        const val RATE_LIMITED_MESSAGE: String = "Too many lookups. Try again later."
         const val JOB_FORBIDDEN_MESSAGE: String = "This caller does not own the job."
         const val CONFLICT_MESSAGE: String = "This Idempotency-Key was already used for a different lookup request."
         const val IN_PROGRESS_MESSAGE: String = "A lookup job for this phrase is already running."

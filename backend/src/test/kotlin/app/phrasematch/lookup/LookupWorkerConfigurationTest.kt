@@ -69,6 +69,8 @@ class LookupWorkerConfigurationTest {
 
         override fun findJob(jobId: UUID): LookupJob? = null
 
+        override fun findBoundJob(owner: LookupOwnerId, key: String): LookupJob? = null
+
         override fun readEvents(jobId: UUID, after: Long): List<LookupJobEvent> = emptyList()
     }
 
