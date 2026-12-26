@@ -1,5 +1,9 @@
 package dev.phrasematch.android.knowledge
 
+import dev.phrasematch.android.community.Comment
+import dev.phrasematch.android.community.CommentThread
+import dev.phrasematch.android.community.CommunityClient
+import dev.phrasematch.android.community.LikeState
 import dev.phrasematch.android.lookup.MobileFailure
 import dev.phrasematch.android.network.ClientFailure
 import java.util.concurrent.CopyOnWriteArrayList
@@ -42,6 +46,12 @@ import org.junit.Test
 // projection is an answer rather than a failure (AC3's `sense.empty`), a failure
 // that said a retry would not help offers nothing, and a read whose caller went
 // away is neither an answer nor a failure.
+//
+// #262 adds the like toggle's own cases, over a fake CommunityClient the test
+// feeds the same way: AC1's signed-in tap sends one setLike for the opposite of
+// the shown state and shows the server's answer; AC2's anonymous tap sends
+// nothing at all and puts the account-required state up; AC3's failed request
+// leaves the previous like state standing and reports the failure.
 
 class SenseViewModelTest {
 
@@ -165,6 +175,142 @@ class SenseViewModelTest {
         assertEquals(listOf("sense read -> ok counterparts=0"), harness.log)
     }
 
+    // ---- #262 AC1: a signed-in tap sends the like once and shows it liked ----
+
+    @Test
+    fun likeSendsOnceAndShowsLiked() = senseTest { harness ->
+        harness.client.enqueue(Answer.Of(projection()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        // The tap on an unliked counterpart asks for exactly one like of the
+        // directed variant, and a second tap while that request is still in
+        // flight sends nothing: one like is one request.
+        harness.community.enqueue(LikeAnswer.Pending)
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertEquals(listOf(LIKED_VARIANT to true), harness.community.likeCalls)
+        assertEquals(LIKED_VARIANT, harness.state.likePendingId)
+        assertTrue(harness.state.likeStates.isEmpty())
+
+        // The server's own answer is the only thing that changes what the
+        // toggle shows: liked, with the count the server reported.
+        harness.community.answerLike(LikeState(liked = true, count = 3))
+        advanceUntilIdle()
+
+        assertEquals(
+            LikeState(liked = true, count = 3),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
+        assertNull(harness.state.likePendingId)
+        assertNull(harness.state.likeFailure)
+
+        // The toggle is a toggle: the next tap asks for the opposite
+        // direction and shows the state the server answers with.
+        harness.community.enqueue(LikeAnswer.Of(LikeState(liked = false, count = 2)))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(LIKED_VARIANT to true, LIKED_VARIANT to false),
+            harness.community.likeCalls,
+        )
+        assertEquals(
+            LikeState(liked = false, count = 2),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
+        assertEquals(
+            listOf("sense read -> ok counterparts=2", "like -> ok liked=true", "like -> ok liked=false"),
+            harness.log,
+        )
+    }
+
+    // ---- #262 AC2: an anonymous tap asks to sign in and sends nothing --------
+
+    @Test
+    fun anonymousLikeAsksToSignIn() = senseTest { harness ->
+        harness.client.enqueue(Answer.Of(projection()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        harness.signedIn = false
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        // No client call at all — neither the community route nor anything
+        // else — and the screen's account-required state is the answer.
+        assertEquals(0, harness.community.likeCalls.size)
+        assertTrue(harness.state.accountRequired)
+        assertTrue(harness.state.likeStates.isEmpty())
+        assertNull(harness.state.likePendingId)
+
+        // Once the writer is signed in, the same tap earns the request and
+        // clears the prompt.
+        harness.signedIn = true
+        harness.community.enqueue(LikeAnswer.Of(LikeState(liked = true, count = 1)))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertEquals(listOf(LIKED_VARIANT to true), harness.community.likeCalls)
+        assertFalse(harness.state.accountRequired)
+        assertEquals(
+            LikeState(liked = true, count = 1),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
+    }
+
+    // ---- #262 AC3: a failed request leaves the previous state standing -------
+
+    @Test
+    fun failedLikeRestoresState() = senseTest { harness ->
+        harness.client.enqueue(Answer.Of(projection()))
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        // A like whose request failed leaves the counterpart exactly as it
+        // was — unliked — releases the toggle, and reports the failure.
+        harness.community.enqueue(LikeAnswer.Err(ClientFailure.Unreachable))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertNull(harness.state.likeStates[LIKED_VARIANT])
+        assertNull(harness.state.likePendingId)
+        assertEquals(MobileFailure.Unreachable, harness.state.likeFailure)
+
+        // A like that succeeded is not undone by a later failure either: the
+        // failed unlike restores the liked state the last answer gave it.
+        harness.community.enqueue(LikeAnswer.Of(LikeState(liked = true, count = 1)))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertEquals(
+            LikeState(liked = true, count = 1),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
+        assertNull(harness.state.likeFailure)
+
+        harness.community.enqueue(LikeAnswer.Err(ClientFailure.Timeout))
+        harness.viewModel.toggleLike(LIKED_VARIANT)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                LIKED_VARIANT to true,
+                LIKED_VARIANT to true,
+                LIKED_VARIANT to false,
+            ),
+            harness.community.likeCalls,
+        )
+        assertEquals(
+            LikeState(liked = true, count = 1),
+            harness.state.likeStates[LIKED_VARIANT],
+        )
+        assertNull(harness.state.likePendingId)
+        assertEquals(MobileFailure.Timeout, harness.state.likeFailure)
+    }
+
     // ---- The read belongs to the view model that started it -------------------
 
     @Test
@@ -234,8 +380,21 @@ class SenseViewModelTest {
      *  fixture's source sense, read towards the language of a Russian input. */
     private class Harness {
         val client = FakeSenseClient()
+        val community = FakeCommunityClient()
         val log = CopyOnWriteArrayList<String>()
-        val viewModel = SenseViewModel(client, REQUESTED_SENSE, INPUT_LANGUAGE, log::add)
+
+        /** Whether the writer holds an account session, as the production
+         *  wiring reads it from the session's account owner. */
+        var signedIn = true
+
+        val viewModel = SenseViewModel(
+            senseClient = client,
+            senseId = REQUESTED_SENSE,
+            targetLanguage = INPUT_LANGUAGE,
+            communityClient = community,
+            isSignedIn = { signedIn },
+            emitLog = log::add,
+        )
 
         /** The state on screen right now, as the flow itself holds it. */
         val state: SenseScreenState get() = viewModel.state.value
@@ -302,12 +461,77 @@ class SenseViewModelTest {
         }
     }
 
+    /** One reply the fake community client can give to a like request. */
+    private sealed interface LikeAnswer {
+        /** A like state, returned as soon as the request arrives. */
+        data class Of(val state: LikeState) : LikeAnswer
+
+        /** A typed client failure, thrown at the request. */
+        data class Err(val failure: ClientFailure) : LikeAnswer
+
+        /** A request that answers only when the test releases it. */
+        data object Pending : LikeAnswer
+    }
+
+    /** The [CommunityClient] the like tests drive: it records the exact
+     *  `(variantId, liked)` pair every request was made with and answers with
+     *  what the test queued. The routes the like toggle never touches refuse
+     *  the call, so a stray use of one fails the test where it happens. */
+    private class FakeCommunityClient : CommunityClient {
+        /** Every like request this client received, as the
+         *  `(variantId, liked)` pair it was made with. */
+        val likeCalls = CopyOnWriteArrayList<Pair<String, Boolean>>()
+
+        private val answers = ArrayDeque<LikeAnswer>()
+        private var waiter: CancellableContinuation<LikeState>? = null
+
+        fun enqueue(answer: LikeAnswer) {
+            answers.addLast(answer)
+        }
+
+        override suspend fun setLike(variantId: String, liked: Boolean): LikeState {
+            likeCalls.add(variantId to liked)
+            return when (val answer = answers.removeFirstOrNull()) {
+                is LikeAnswer.Of -> answer.state
+                is LikeAnswer.Err -> throw answer.failure
+                is LikeAnswer.Pending -> suspendCancellableCoroutine { continuation ->
+                    waiter = continuation
+                }
+
+                null -> throw AssertionError("the test queued no answer for the like on $variantId")
+            }
+        }
+
+        /** Release the parked request with [state]. */
+        fun answerLike(state: LikeState) {
+            val waiting = checkNotNull(waiter) { "no like request is waiting" }
+            waiter = null
+            waiting.resume(state) { }
+        }
+
+        override suspend fun acceptTerms() {
+            throw AssertionError("the like toggle never accepts terms")
+        }
+
+        override suspend fun thread(senseId: String): CommentThread {
+            throw AssertionError("the like toggle never reads the thread")
+        }
+
+        override suspend fun addComment(senseId: String, text: String): Comment {
+            throw AssertionError("the like toggle never files a comment")
+        }
+    }
+
     private companion object {
         /** The sense the opened route names: the #151 fixture's source sense. */
         const val REQUESTED_SENSE = "11111111-1111-4111-8111-111111111111"
 
         /** The language of the input that led here, as the route carries it. */
         const val INPUT_LANGUAGE = "ru"
+
+        /** The like's subject in the like tests: the directed variant (#151
+         *  edge) the projection's first counterpart was projected through. */
+        const val LIKED_VARIANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
 
         /** The projection the #151 fixture answers for [REQUESTED_SENSE]: its two
          *  approved German candidates, in the served order, with the edges that

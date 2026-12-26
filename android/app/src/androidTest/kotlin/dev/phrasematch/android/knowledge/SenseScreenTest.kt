@@ -7,12 +7,16 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.phrasematch.android.app.AppRoutes
+import dev.phrasematch.android.community.LikeState
 import dev.phrasematch.android.lookup.MobileFailure
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
@@ -54,6 +58,12 @@ import org.junit.runner.RunWith
  * - AC3: an empty projection shows `sense.empty`.
  * The other cases prove the screen's remaining states — the read in progress, the
  * failure with its Retry, and the way back — and the served order the rows keep.
+ *
+ * #262 adds the like toggle's renderer cases: each row carries its toggle
+ * tagged `like.<variantId>` and a tap is the host's action naming the variant,
+ * the server's like state renders as its label and count, a running request
+ * disables its toggle, a failed like says its error beside the unchanged
+ * state, and the `account.required` prompt offers the way to Settings.
  */
 @RunWith(AndroidJUnit4::class)
 class SenseScreenTest {
@@ -68,8 +78,12 @@ class SenseScreenTest {
         /** Every open the screen asked for, as the `(senseId, targetLanguage)` pair
          *  it named. */
         val opens = CopyOnWriteArrayList<Pair<String, String>>()
+
+        /** Every like toggle the screen passed on, as the variant id it named. */
+        val likes = CopyOnWriteArrayList<String>()
         val retries = AtomicInteger()
         val backs = AtomicInteger()
+        val settings = AtomicInteger()
     }
 
     /** Render [SenseScreen] over an immutable state, counting every callback. */
@@ -80,6 +94,8 @@ class SenseScreenTest {
                 onOpen = { senseId, targetLanguage -> callbacks.opens += senseId to targetLanguage },
                 onRetry = { callbacks.retries.incrementAndGet() },
                 onBack = { callbacks.backs.incrementAndGet() },
+                onToggleLike = { variantId -> callbacks.likes += variantId },
+                onOpenSettings = { callbacks.settings.incrementAndGet() },
             )
         }
     }
@@ -238,6 +254,121 @@ class SenseScreenTest {
         assertEquals(0, callbacks.retries.get())
     }
 
+    // ---- #262: the like toggle on each counterpart ------------------------------
+
+    @Test
+    fun everyCounterpartCarriesItsLikeToggleAndTapsAreTheHostsAction() {
+        val callbacks = Callbacks()
+        showSenseScreen(
+            SenseScreenState(targetLanguage = INPUT_LANGUAGE, projection = projection()),
+            callbacks,
+        )
+
+        // Each counterpart row carries its own like toggle, tagged with the
+        // directed variant's id — the like's subject, the #151 edge — and a
+        // tap names that id and nothing else: the like's subject is the edge,
+        // not the sense the edge points at.
+        composeRule.onNodeWithTag("like.$EDGE_TO_DE_B").assertIsDisplayed()
+        composeRule.onNodeWithTag("like.$EDGE_TO_DE_A").assertIsDisplayed()
+        composeRule.onNodeWithTag("like.$EDGE_TO_DE_B").performClick()
+        composeRule.onNodeWithTag("like.$EDGE_TO_DE_A").performClick()
+
+        assertEquals(listOf(EDGE_TO_DE_B, EDGE_TO_DE_A), callbacks.likes)
+        assertEquals(0, callbacks.opens.size)
+
+        // No server answer has arrived for either variant: both toggles show
+        // unliked, and no total is claimed.
+        assertEquals(2, composeRule.onAllNodesWithText(LIKE_LABEL).fetchSemanticsNodes().size)
+        composeRule.onNodeWithTag("like.count.$EDGE_TO_DE_A", useUnmergedTree = true)
+            .assertDoesNotExist()
+    }
+
+    @Test
+    fun theServersLikeStateRendersTheToggleLikedWithItsCount() {
+        val callbacks = Callbacks()
+        showSenseScreen(
+            SenseScreenState(
+                targetLanguage = INPUT_LANGUAGE,
+                projection = projection(),
+                likeStates = mapOf(EDGE_TO_DE_B to LikeState(liked = true, count = 3)),
+            ),
+            callbacks,
+        )
+
+        // The variant the server answered for shows the server's own state and
+        // its total; the other counterpart keeps the unliked label.
+        composeRule.onNodeWithText(LIKE_LIKED_LABEL).assertIsDisplayed()
+        composeRule.onNodeWithText(COUNT_B).assertIsDisplayed()
+        assertEquals(1, composeRule.onAllNodesWithText(LIKE_LABEL).fetchSemanticsNodes().size)
+        assertEquals(0, callbacks.likes.size)
+    }
+
+    @Test
+    fun aRunningLikeRequestDisablesItsToggle() {
+        val callbacks = Callbacks()
+        showSenseScreen(
+            SenseScreenState(
+                targetLanguage = INPUT_LANGUAGE,
+                projection = projection(),
+                likePendingId = EDGE_TO_DE_A,
+            ),
+            callbacks,
+        )
+
+        // The toggle whose request runs is disabled; the other stays
+        // pressable, and pressing it is still the host's action.
+        composeRule.onNodeWithTag("like.$EDGE_TO_DE_A").assertIsNotEnabled()
+        composeRule.onNodeWithTag("like.$EDGE_TO_DE_B").assertIsEnabled()
+        composeRule.onNodeWithTag("like.$EDGE_TO_DE_B").performClick()
+        assertEquals(listOf(EDGE_TO_DE_B), callbacks.likes)
+    }
+
+    @Test
+    fun aFailedLikeSaysItsErrorAndTheRowKeepsTheServersState() {
+        val callbacks = Callbacks()
+        showSenseScreen(
+            SenseScreenState(
+                targetLanguage = INPUT_LANGUAGE,
+                projection = projection(),
+                likeStates = mapOf(EDGE_TO_DE_B to LikeState(liked = true, count = 1)),
+                likeFailure = MobileFailure.Unreachable,
+            ),
+            callbacks,
+        )
+
+        // The failure says itself, and the row it failed on keeps the state
+        // the last successful answer gave it — the failure changes no state.
+        composeRule.onNodeWithTag("like.failure").assertIsDisplayed()
+        composeRule.onNodeWithText(LIKE_LIKED_LABEL).assertIsDisplayed()
+        assertEquals(0, callbacks.likes.size)
+    }
+
+    @Test
+    fun accountRequiredAsksToSignInWithoutSendingAnything() {
+        val callbacks = Callbacks()
+        showSenseScreen(
+            SenseScreenState(
+                targetLanguage = INPUT_LANGUAGE,
+                projection = projection(),
+                accountRequired = true,
+            ),
+            callbacks,
+        )
+
+        // The prompt is on screen with its way to Settings, and the button is
+        // the host's navigation action.
+        composeRule.onNodeWithTag("account.required").assertIsDisplayed()
+        composeRule.onNodeWithText(ACCOUNT_REQUIRED).assertIsDisplayed()
+        composeRule.onNodeWithTag("account.required.settings").assertIsDisplayed()
+            .performClick()
+        assertEquals(1, callbacks.settings.get())
+
+        // The prompt sends nothing on its own: no like tap has been passed
+        // on, and the counterparts remain for the signed-in writer.
+        assertEquals(0, callbacks.likes.size)
+        assertEquals(2, counterpartCount())
+    }
+
     // ---- The way back -----------------------------------------------------------
 
     @Test
@@ -299,6 +430,13 @@ class SenseScreenTest {
 
         /** The empty verdict the screen owes a projection with no counterparts. */
         const val NOTHING_STORED = "Nothing stored for this expression yet"
+
+        /** The like toggle's two labels and the account-required prompt's
+         *  wording, as `strings.xml` spells them. */
+        const val LIKE_LABEL = "Like"
+        const val LIKE_LIKED_LABEL = "Liked"
+        const val COUNT_B = "3 likes"
+        const val ACCOUNT_REQUIRED = "Sign in to like a counterpart."
 
         /** The projection the #151 fixture serves for its source sense, in the
          *  served order. */

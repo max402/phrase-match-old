@@ -150,6 +150,13 @@
     <string name="terms_accept">Принять</string>
     <string name="terms_cancel">Не сейчас</string>
 
+    <!-- The like toggle on a counterpart (#262, part of #4). -->
+    <string name="like_toggle_label">Нравится</string>
+    <string name="like_toggle_liked">Нравится отмечено</string>
+    <string name="like_count">Отметок «Нравится»: %1$d</string>
+    <string name="account_required">Войдите, чтобы отметить аналог.</string>
+    <string name="account_required_open_settings">Открыть настройки</string>
+
     <!-- The card-correction editor (GH-128, part of #58). The source and the
          list structure are readonly; the form binds every approved editable
          field of the draft, and the failure wording is shared with the lookup
