@@ -20,10 +20,12 @@ import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 
 /**
- * GH-156: the principal-scoped MVP data routes — `GET /api/v2/history` and
+ * GH-156's principal-scoped MVP data routes — `GET /api/v1/history` and
  * `GET /api/v1/preferences` / `PUT /api/v1/preferences`. The preferences
- * routes moved to `/api/v1` in #288; `GET /api/v2/history` stays where it is
- * until its own ticket moves it.
+ * routes moved to `/api/v1` in #288, and GH-289 moved the history route off
+ * `/api/v2` and deleted the unscoped `HistoryController` read: after that
+ * ticket there is one history read route, `GET /api/v1/history`, and it
+ * answers account sessions only.
  *
  * The principal is bound from the session on every request: the same
  * `Authorization: Bearer <credential>` convention as
@@ -34,13 +36,21 @@ import org.springframework.web.bind.annotation.RestController
  * write a row that does not belong to the principal its credential resolves
  * to.
  *
- * `GET /api/v2/history` mirrors the v1 history contract's parsing and its
- * decimal cursor representation — default limit 20, range 1–100, an
- * exclusive decimal `before`, and `nextBefore` on the wire — scoped to the
- * caller's rows. `GET/PUT /api/v1/preferences` read and write the typed
- * [UserPreferences] value: a GET for a principal that never saved answers
- * the approved defaults, and a PUT stores the whole document (both fields
- * are required on the wire) and answers with the stored result.
+ * `GET /api/v1/history` serves the caller's own rows only — rows whose
+ * `principal_id` is the caller's account, so an anonymous installation never
+ * sees another's lookups, and a digest-owned anonymous row that has not been
+ * attached to the account yet is absent too (attaching is a later ticket).
+ * The credential must resolve to an **account**: a principal the
+ * `google_accounts` table carries, the read-only check
+ * [PrincipalDataStore.isAccount] answers. A credential that resolves to an
+ * anonymous installation — and every refusal of an unresolvable one — is the
+ * same 401 `unauthorized` envelope, before any row is read. The route keeps
+ * the v1 history contract's parsing and its decimal cursor representation:
+ * default limit 20, range 1–100, an exclusive decimal `before`, and
+ * `nextBefore` on the wire. `GET/PUT /api/v1/preferences` read and write the
+ * typed [UserPreferences] value: a GET for a principal that never saved
+ * answers the approved defaults, and a PUT stores the whole document (both
+ * fields are required on the wire) and answers with the stored result.
  *
  * Failures are answered as envelopes returned from the handlers, the
  * [IdentityController] convention for the principal-scoped routes: wrong-typed
@@ -55,14 +65,19 @@ class PrincipalDataController(
     private val data: PrincipalDataStore,
 ) {
 
-    /** The caller's history page: owner-filtered before any cursor or limit. */
-    @GetMapping("/v2/history")
+    /**
+     * The caller's own history page, for a signed-in account only: the
+     * account check ([PrincipalDataStore.isAccount]) runs before any row is
+     * read, and the owner filtering, cursor and limit follow it.
+     */
+    @GetMapping("/v1/history")
     fun getHistory(
         @RequestHeader(name = "Authorization", required = false) authorization: String?,
         @RequestParam(name = "limit", required = false) limit: String?,
         @RequestParam(name = "before", required = false) before: String?,
     ): ResponseEntity<String> {
         val principal = principalOf(authorization) ?: return unauthorized()
+        if (!data.isAccount(LookupOwnerId(principal.principalId))) return unauthorized()
         val limitValue = try {
             parseLimit(limit)
         } catch (failure: ApiException) {
@@ -143,10 +158,10 @@ class PrincipalDataController(
 
     private fun unauthorized() = apiErrorEnvelope(
         ApiErrorCode.UNAUTHORIZED,
-        "this route needs an anonymous session credential in the Authorization: Bearer header",
+        "this route needs a signed-in account session credential in the Authorization: Bearer header",
     )
 
-    /** The v1 history contract's limit rule, applied to the v2 route alike. */
+    /** The v1 history contract's limit rule, unchanged from the route it moved with. */
     private fun parseLimit(limit: String?): Int {
         if (limit == null) return CardLibrary.DEFAULT_HISTORY_LIMIT
         val value = DECIMAL.matchEntire(limit)?.groupValues?.get(1)?.toIntOrNull()

@@ -59,6 +59,7 @@ import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -67,7 +68,7 @@ import kotlin.test.assertTrue
  * — driven over real HTTP by `java.net.http.HttpClient` against the production
  * application on a real Tomcat and the pinned Testcontainers PostgreSQL of #146,
  * set up as [ApiVersionRoutesIntegrationTest] and
- * [app.phrasematch.identity.PrincipalDataIntegrationTest] set themselves up:
+ * [app.phrasematch.http.PrincipalDataIntegrationTest] set themselves up:
  * Flyway migrates the container, [app.phrasematch.storage.SeedCards] seeds it,
  * and every criterion below is met by a request the container answered, not by a
  * call into the controller.
@@ -129,10 +130,12 @@ import kotlin.test.assertTrue
  *   admission and leave no job and no bound key.
  * - AC11 `ownerIsDerivedFromTheTokenDigest` — the token `abc` stores the owner id
  *   `ba7816bf-8f01-8fea-8141-40de5dae2223`, the SHA-256 prefix stamped version 8.
- * - AC12 `completedJobAppearsInHistory` — the job's own history row shows on the
- *   unscoped `GET /api/v1/history` a version 8 owner shares, while a version 4
- *   session principal's row alongside it stays hidden (AC13 is
- *   [app.phrasematch.identity.PrincipalDataIntegrationTest]'s own suite).
+ * - AC12 `completedJobAppearsInHistory` — the job's own history row is stored
+ *   under the version 8 device-token owner with the committed card, while a
+ *   version 4 session principal's row alongside it stays hidden, and the
+ *   account-only `GET /api/v1/history` refuses a headerless read (GH-289;
+ *   [app.phrasematch.http.PrincipalDataIntegrationTest] is the suite for the
+ *   account-scoped read itself).
  */
 @Testcontainers
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -836,16 +839,21 @@ class LookupJobReplayIntegrationTest {
 
     /**
      * AC12 and the reason the owner id is version 8: [app.phrasematch.storage.JooqJobResultCommit]
-     * writes the job's owner into `lookup_history.principal_id`, and
-     * [JdbcCardLibrary]'s unscoped read now admits version 8 owners beside the
-     * legacy unowned rows, so a job this installation submitted and completed
-     * shows on `GET /api/v1/history` in the default poc mode, with its card.
+     * writes the job's owner into `lookup_history.principal_id`, so the job
+     * this installation submitted and completed leaves exactly one history row,
+     * owned by the device-token digest and carrying the card the job committed.
+     *
+     * GH-289 removed the unscoped read that row used to appear on: the single
+     * history route answers account sessions only, so the criterion is now
+     * observed where the row is stored, and the route's own account-only rule
+     * is pinned here too — a headerless read of the route answers 401 in the
+     * default poc mode.
      *
      * The other half is what stays hidden: a row recorded under a version 4
-     * session principal is written alongside, and the same page does not carry
-     * it. Without the version stamp the new predicate would have widened the
-     * unscoped read to every principal's lookups, which
-     * [app.phrasematch.identity.PrincipalDataIntegrationTest] (AC13) forbids.
+     * session principal is written beside the job's, under an owner no history
+     * read shows unless that principal signs in. Without the version stamp the
+     * two owner kinds could not be told apart, which
+     * [app.phrasematch.http.PrincipalDataIntegrationTest] (AC1) forbids.
      */
     @Test
     fun completedJobAppearsInHistory() {
@@ -869,18 +877,41 @@ class LookupJobReplayIntegrationTest {
             sessionPrincipal.toString(),
         )
 
-        val history = get("/api/v1/history")
-        assertEquals(200, history.status, "AC12: the unscoped history read answers in poc mode")
-        val phrases = history.body.path("items").map { item -> item.path("phrase").asText() }
-        assertTrue(phrase in phrases, "AC12: the completed job's lookup is on the unscoped read: $phrases")
-        val jobRowInHistory = history.body.path("items").first { item -> item.path("phrase").asText() == phrase }
-        assertFalse(jobRowInHistory.path("cardId").asText().isBlank(), "AC12: the row carries the card the job committed")
+        // The completed attempt's own history row, read where it is stored:
+        // exactly one row for the attempt, owned by the job's device-token
+        // digest, and carrying the card the job committed.
         assertEquals(1, historyRows().count { row -> row.phrase == phrase }, "AC12: one row for the attempt, not two")
-        assertFalse(
-            "gh170-ac12-session-principal" in phrases,
-            "AC12: a version 4 session principal's row stays off the unscoped read: $phrases",
+        val stored = historyRowFor(phrase)
+        checkNotNull(stored) { "AC12: the completed job's history row must be stored" }
+        assertNotNull(stored.cardId, "AC12: the row carries the card the job committed")
+        assertEquals(
+            DeviceTokenOwner.of(token).value.toString(),
+            historyPrincipalId(phrase),
+            "AC12: the row is owned by the job's device-token digest owner",
         )
+
+        // The route's account-only rule: the digest-owned row is on no
+        // unscoped page any more, and a headerless read is the refusal.
+        val history = get("/api/v1/history")
+        assertEquals(401, history.status, "AC12: the history read answers account sessions only in poc mode")
+        assertEquals("unauthorized", history.body.path("code").asText())
     }
+
+    /** The stored history row for [phrase]: its card id and owner principal id. */
+    private fun historyRowFor(phrase: String): HistoryRow? =
+        jdbc.query(
+            "SELECT phrase, card_id::text AS card_id, outcome FROM lookup_history WHERE phrase = ? ORDER BY id",
+            ROW_HISTORY,
+            phrase,
+        ).firstOrNull()
+
+    /** The stored row's `principal_id` for [phrase], as text. */
+    private fun historyPrincipalId(phrase: String): String? =
+        jdbc.queryForObject(
+            "SELECT principal_id::text FROM lookup_history WHERE phrase = ? ORDER BY id LIMIT 1",
+            String::class.java,
+            phrase,
+        )
 
     // ───────────────────────────────────────────────────────────────────── harness
 

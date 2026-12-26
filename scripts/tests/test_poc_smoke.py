@@ -21,13 +21,13 @@ in awkward shapes — or decide what a run is allowed to touch at all:
 - **Scenario evidence.** A scenario's exit status and the evidence line it prints are
   two independent claims about the same run. The audit refuses the cases where they
   disagree, where one is missing, or where the log after the claim contradicts it.
-- **Scenario checks without a backend.** Several verdicts are decided from canned streams
-  and a canned history page, because each has more than one passing shape and the smoke
-  has to accept all of them: the frame order that counts as recovering from a lookup the
-  client hung up on — the stored hit `accepted → complete` when the interrupted attempt
-  persisted, or the cold retry `accepted → preview → complete` when it aborted before
-  persistence — and the history row that proves the pre-restart rows survived a restart
-  rather than being written by the phase-two lookups that run ahead of the check.
+- **Scenario checks without a backend.** Several verdicts are decided from canned streams,
+  because each has more than one passing shape and the smoke has to accept all of them:
+  the frame order that counts as recovering from a lookup the client hung up on — the
+  stored hit `accepted → complete` when the interrupted attempt persisted, or the cold
+  retry `accepted → preview → complete` when it aborted before persistence — and the
+  unauthenticated history read, which must answer 401 `unauthorized` and nothing else
+  (GH-289 replaced the unscoped history page with that refusal).
 - **The cold path, read before it is spent.** Only one phrase is generatable here and the
   interruption spends its next cold lookup, so the uninterrupted cold completion is checked
   first — and the case it exists to catch, a cold card the server committed while its
@@ -45,7 +45,6 @@ in awkward shapes — or decide what a run is allowed to touch at all:
 
 from __future__ import annotations
 
-import copy
 import importlib.util
 import json
 import os
@@ -135,13 +134,6 @@ def fixture_frames(name: str) -> list:
     return [(event.name, event.data) for event in events]
 
 
-def edited_content() -> dict:
-    """The card phase one saves: the curated fake card with its one corrected field."""
-    edited = copy.deepcopy(poc_smoke.load_fixture(poc_smoke.FAKE_GENERATED_FIXTURE))
-    edited["meaning"] = poc_smoke.EDITED_MEANING
-    return edited
-
-
 def smoke_with_client(client) -> object:
     """The checks, pointed at canned responses instead of a backend."""
     smoke = poc_smoke.Smoke("http://127.0.0.1:18081")
@@ -161,29 +153,16 @@ class RecoveryClient:
         return self.readings.pop(0)
 
 
-def history_row(ident: int, phrase: str) -> dict:
-    """§5's history item shape, newest first by id."""
-    return {
-        "id": str(ident),
-        "cardId": CARD_ID,
-        "phrase": phrase,
-        "sourceLanguage": "ru",
-        "lookedUpAt": f"2026-12-14T10:00:{ident:02d}Z",
-    }
-
-
 class HistoryClient:
-    """The two routes the post-restart history check uses, answering from canned rows."""
+    """The one route the unauthenticated history check uses, from a canned answer."""
 
-    def __init__(self, items, card) -> None:
-        self.items = items
-        self.card = card
+    def __init__(self, response) -> None:
+        self.response = response
+        self.requests: list = []
 
-    def get_history(self, *, limit: int = 20, before=None):
-        return poc_smoke.Response(200, {}, {"items": self.items, "nextBefore": None}, "")
-
-    def get_card(self, card_id: str):
-        return poc_smoke.Response(200, {"etag": '"2"'}, self.card, "")
+    def request_json(self, method: str, path: str, **kwargs):
+        self.requests.append((method, path))
+        return self.response
 
 
 def seed_card(card_id: str = CARD_ID) -> dict:
@@ -516,7 +495,7 @@ class ColdGenerationTest(unittest.TestCase):
     still fresh, and it cannot be verified afterwards. What the check exists to catch is the
     cold card the server *committed* while its terminal frame went unsent: from the next read
     onwards every lookup of that phrase is an ordinary stored hit carrying a complete card, so
-    the recovery, the repeat, the snapshot, the history and the edit all pass and only the cold
+    the recovery, the repeat, the snapshot and the edit all pass and only the cold
     read can say the frame was ever sent.
     """
 
@@ -781,62 +760,59 @@ class ColdFixtureResetTest(unittest.TestCase):
         self.assertEqual(smoke.generated_card_id, CARD_ID)
 
 
-class PostRestartHistoryTest(unittest.TestCase):
-    """Which row on the post-restart history page is evidence of the restart.
+class HistoryUnauthorizedTest(unittest.TestCase):
+    """GH-289's smoke check: the unauthenticated history read is a 401 refusal.
 
-    The phase-two checks that run ahead of this one look up the corrected card by phrase
-    and serve both seeds again, so a page holding exactly those three phrases proves
-    nothing: a history table that had lost every pre-restart row would still answer with
-    all three, written by this phase itself. The row that cannot have come from phase two
-    is the padded lowercased spelling phase one submits and §5 stores exactly as typed.
+    The unscoped history page is gone and the single history route answers
+    account sessions only, which the smoke client cannot present — so the
+    check verifies the refusal side: 401, the `unauthorized` envelope, and no
+    history row in the body. A backend that still serves the old open page,
+    or that refuses with another code, fails the check.
     """
 
-    @staticmethod
-    def phase_two_rows() -> list:
-        """The rows phase two's own lookups leave behind, newest first."""
-        return [
-            history_row(3, poc_smoke.PHRASE_FAKE_GENERATED),
-            history_row(2, poc_smoke.PHRASE_SEED_DIRTY_LAUNDRY),
-            history_row(1, poc_smoke.PHRASE_SEED_TIGHTEN),
-        ]
+    UNAUTHORIZED = poc_smoke.Response(
+        401,
+        {},
+        {"code": "unauthorized", "message": "this route needs a signed-in account session credential", "retryable": False},
+        "",
+    )
 
-    @staticmethod
-    def smoke_with(items) -> object:
-        smoke = smoke_with_client(HistoryClient(items, {
-            "id": CARD_ID,
-            "revision": 2,
-            "updatedAt": "2026-12-14T10:04:00Z",
-            "provenance": {"origin": "generated", "provider": "fake", "model": "fake-deterministic", "promptVersion": "poc-1"},
-            "content": edited_content(),
-        }))
-        smoke.generated_card_id = CARD_ID
-        smoke.edited_revision = 2
-        return smoke
+    def smoke_with(self, response):
+        client = HistoryClient(response)
+        return smoke_with_client(client), client
 
-    def test_a_page_of_phase_two_rows_alone_proves_no_persistence(self) -> None:
-        smoke = self.smoke_with(self.phase_two_rows())
+    def test_the_401_unauthorized_refusal_passes_the_check(self) -> None:
+        smoke, client = self.smoke_with(self.UNAUTHORIZED)
+        smoke.check_history_unauthenticated()
+        self.assertEqual(client.requests, [("GET", "/api/v1/history")])
+
+    def test_the_old_open_history_page_fails_the_check(self) -> None:
+        """A backend that still serves the unscoped page has not made the move."""
+        opened = poc_smoke.Response(200, {}, {"items": [], "nextBefore": None}, "")
+        smoke, _ = self.smoke_with(opened)
         with self.assertRaises(poc_smoke.SmokeFailure) as caught:
-            smoke.check_history_persisted_across_restart()
-        self.assertIn("phase one's submitted spelling", str(caught.exception))
+            smoke.check_history_unauthenticated()
+        self.assertIn("expected 401", str(caught.exception))
 
-    def test_the_row_only_phase_one_could_have_written_is_required_verbatim(self) -> None:
-        rows = self.phase_two_rows()
-        rows.insert(0, history_row(4, poc_smoke.SEED_TIGHTEN_SUBMISSION))
-        self.smoke_with(rows).check_history_persisted_across_restart()
+    def test_another_refusal_code_fails_the_check(self) -> None:
+        """The refusal must be the session surface's own, whatever else it is."""
+        forbidden = poc_smoke.Response(
+            403, {}, {"code": "admin_required", "message": "an administrator is required", "retryable": False}, "",
+        )
+        smoke, _ = self.smoke_with(forbidden)
+        with self.assertRaises(poc_smoke.SmokeFailure) as caught:
+            smoke.check_history_unauthenticated()
+        self.assertIn("expected 401", str(caught.exception))
 
-    def test_the_shared_submission_is_a_spelling_phase_two_never_looks_up(self) -> None:
-        """Otherwise the row above would be one phase two wrote itself."""
-        for phrase in (
-            poc_smoke.PHRASE_SEED_TIGHTEN,
-            poc_smoke.PHRASE_SEED_DIRTY_LAUNDRY,
-            poc_smoke.PHRASE_FAKE_GENERATED,
-            poc_smoke.PHRASE_UNSUPPORTED,
-        ):
-            with self.subTest(phrase=phrase):
-                self.assertNotEqual(poc_smoke.SEED_TIGHTEN_SUBMISSION, phrase)
-        # And it still keys the seed's card, once §3's folding is applied to it.
-        folded = poc_smoke.SEED_TIGHTEN_SUBMISSION.strip().replace(poc_smoke.NON_BREAKING_SPACE, " ").lower()
-        self.assertEqual(folded, poc_smoke.PHRASE_SEED_TIGHTEN.lower())
+    def test_a_retryable_unauthorized_fails_the_check(self) -> None:
+        """Signing in resolves the refusal; retrying the same read cannot."""
+        retryable = poc_smoke.Response(
+            401, {}, {"code": "unauthorized", "message": "sign in", "retryable": True}, "",
+        )
+        smoke, _ = self.smoke_with(retryable)
+        with self.assertRaises(poc_smoke.SmokeFailure) as caught:
+            smoke.check_history_unauthenticated()
+        self.assertIn("not retrying", str(caught.exception))
 
 
 class ScenarioEvidenceTest(unittest.TestCase):

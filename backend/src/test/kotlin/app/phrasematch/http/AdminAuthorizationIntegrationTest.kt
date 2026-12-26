@@ -67,9 +67,11 @@ import org.testcontainers.junit.jupiter.Testcontainers
  *   refused at the boundary, while it still resolves as a session.
  * - AC3: in PoC mode the revision-safe v1 correction contract behaves exactly
  *   as before, for an anonymous caller and for a signed-in non-administrator.
- * - AC4: in shared mode an ordinary account can neither read the unscoped v1
- *   history nor apply a v1 edit, and the card's revision does not move; its own
- *   scoped v2 history is untouched.
+ * - AC4: in shared mode an ordinary account can neither read the account-scoped
+ *   v1 history nor apply a v1 edit, and the card's revision does not move; the
+ *   history route itself answers only the rows of the account its credential
+ *   belongs to, so an administrator's read reports the administrator's own rows
+ *   and nothing else (GH-289).
  */
 @Testcontainers
 class AdminAuthorizationIntegrationTest {
@@ -246,17 +248,16 @@ class AdminAuthorizationIntegrationTest {
         }
 
         @Test
-        fun `unscoped history stays readable to a caller with no session`() {
+        fun `the history read is account-only even in poc mode`() {
             val app = startPocMode()
             val cardId = anySeedCardId()
-            val rowId = insertHistoryRow(cardId, "poc unscoped probe")
+            insertHistoryRow(cardId, "poc unscoped probe")
 
-            val page = get(app.port, "/api/v1/history?limit=100")
-            assertEquals(200, page.status, "the PoC history read is open: ${page.raw}")
-            assertTrue(
-                historyIds(page.json).contains(rowId),
-                "the installation's own unscoped lookup is still reported: ${page.raw}",
-            )
+            // GH-289 removed the unscoped, session-less read: the single
+            // history route answers account sessions only, and poc mode's
+            // trust boundary does not reopen it — an unauthenticated read is
+            // the authentication refusal.
+            assertEnvelope(get(app.port, "/api/v1/history?limit=100"), "unauthorized", 401)
         }
 
         @Test
@@ -285,7 +286,7 @@ class AdminAuthorizationIntegrationTest {
             }
 
             val history = get(app.port, "/api/v1/history", credential = fixtures.ordinaryCredential)
-            assertEquals(200, history.status, "and the unscoped history read stays open to them: ${history.raw}")
+            assertEquals(200, history.status, "and the account-scoped history read answers the account's own page: ${history.raw}")
         }
 
         @Test
@@ -452,27 +453,40 @@ class AdminAuthorizationIntegrationTest {
         }
 
         @Test
-        fun `an ordinary account reads its own history but never the unscoped one`() {
+        fun `an ordinary account is refused at the history route and an administrator reads only their own rows`() {
             val app = startSharedMode(enrolled = listOf(fixtures.adminId))
             val cardId = anySeedCardId()
             val unscopedRow = insertHistoryRow(cardId, "installation-local lookup")
-            val ownRow = insertHistoryRow(cardId, "account-owned lookup", ownerPrincipalId = fixtures.ordinaryId)
+            val ordinaryRow = insertHistoryRow(cardId, "ordinary-owned lookup", ownerPrincipalId = fixtures.ordinaryId)
+            val adminRow = insertHistoryRow(cardId, "administrator-owned lookup", ownerPrincipalId = fixtures.adminId)
 
+            // The boundary still fronts the route in shared mode, ahead of
+            // the controller's account check: an ordinary account's read is
+            // the authorization refusal.
             assertEnvelope(get(app.port, "/api/v1/history", credential = fixtures.ordinaryCredential), "admin_required", 403)
 
-            val scoped = get(app.port, "/api/v2/history?limit=100", credential = fixtures.ordinaryCredential)
-            assertEquals(200, scoped.status, "the scoped read stays open to its owner: ${scoped.raw}")
-            assertTrue(historyIds(scoped.json).contains(ownRow), "the account sees the row it owns: ${scoped.raw}")
-            assertTrue(
-                !historyIds(scoped.json).contains(unscopedRow),
-                "and never the installation-local row #156 left unscoped: ${scoped.raw}",
-            )
+            // GH-289 moved the scoped read to /api/v1 and deleted the
+            // unscoped controller: the old v2 spelling answers 404.
+            assertEquals(404, get(app.port, "/api/v2/history?limit=100", credential = fixtures.ordinaryCredential).status)
 
+            // The route itself is account-scoped: the administrator's page
+            // holds only the rows the administrator owns — never the
+            // installation-local row #156 left unscoped, and never the
+            // ordinary account's row (returning another account's rows to an
+            // administrator is out of #289's scope).
             val administered = get(app.port, "/api/v1/history?limit=100", credential = fixtures.adminCredential)
-            assertEquals(200, administered.status, "the unscoped page is an administrator's read: ${administered.raw}")
+            assertEquals(200, administered.status, "the administrator reads their own history: ${administered.raw}")
             assertTrue(
-                historyIds(administered.json).contains(unscopedRow),
-                "which still reports the installation-local row: ${administered.raw}",
+                historyIds(administered.json).contains(adminRow),
+                "the administrator sees the row their own account owns: ${administered.raw}",
+            )
+            assertTrue(
+                !historyIds(administered.json).contains(unscopedRow),
+                "the installation-local row stays invisible: ${administered.raw}",
+            )
+            assertTrue(
+                !historyIds(administered.json).contains(ordinaryRow),
+                "the ordinary account's row stays invisible to the administrator: ${administered.raw}",
             )
         }
 

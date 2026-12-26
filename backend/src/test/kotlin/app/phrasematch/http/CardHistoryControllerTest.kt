@@ -4,6 +4,10 @@ import app.phrasematch.domain.ApiErrorCode
 import app.phrasematch.domain.CardContent
 import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.LookupKey
+import app.phrasematch.domain.SourceLanguage
+import app.phrasematch.identity.LookupOwnerId
+import app.phrasematch.identity.PrincipalDataStore
+import app.phrasematch.identity.SessionService
 import app.phrasematch.storage.CardLibrary
 import app.phrasematch.storage.CardStore
 import app.phrasematch.storage.POSTGRES_TEST_IMAGE
@@ -19,7 +23,6 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -46,11 +49,17 @@ import org.testcontainers.junit.jupiter.Testcontainers
 
 /**
  * T-009's HTTP suite: the §4 envelope and ETag contract of
- * `GET/PUT /cards/{id}` and `GET /history`, exercised through the real Spring
- * MVC stack — the controllers, the scoped [ApiErrorHandler] advice, and the
- * production [app.phrasematch.storage.JdbcCardLibrary] against a
- * Testcontainers PostgreSQL, with the same fresh-seeded-baseline reset T-005's
- * suite uses.
+ * `GET/PUT /cards/{id}` and the account-scoped `GET /history`, exercised
+ * through the real Spring MVC stack — the controllers, the scoped
+ * [ApiErrorHandler] advice, and the production store against a Testcontainers
+ * PostgreSQL, with the same fresh-seeded-baseline reset T-005's suite uses.
+ *
+ * GH-289 moved the history read onto the account-scoped
+ * `GET /api/v1/history`, so every history case here signs an account in the
+ * way the sign-in exchange leaves it (a `google_accounts` row plus a current
+ * session row) and presents its credential: the wire contract under test —
+ * decimal-string ids, cursor paging, the default limit, the malformed-input
+ * refusals — is unchanged by the move.
  *
  * Every error assertion reads the actual body: the §4 envelope is exactly
  * `{code, message, retryable}` with the code's own status and retry
@@ -72,6 +81,13 @@ class CardHistoryControllerTest {
     @Autowired private lateinit var jdbc: JdbcTemplate
 
     @Autowired private lateinit var seedCards: SeedCards
+
+    @Autowired private lateinit var data: PrincipalDataStore
+
+    /** This instance's signed-in account, created with the baseline reset. */
+    private lateinit var accountCredential: String
+
+    private lateinit var accountOwner: LookupOwnerId
 
     companion object {
         private const val POSTGRES_SERVICE_PORT = 5432
@@ -102,6 +118,34 @@ class CardHistoryControllerTest {
     fun resetToSeededState() {
         jdbc.execute("TRUNCATE TABLE card_documents RESTART IDENTITY CASCADE")
         seedCards.seedAll()
+        val (principalId, credential) = createAccountSession("chct-${UUID.randomUUID()}")
+        accountCredential = credential
+        accountOwner = LookupOwnerId(principalId)
+    }
+
+    /**
+     * One account session written the way the sign-in exchange leaves it: a
+     * `google_accounts` row for a fresh principal and a current
+     * `anonymous_sessions` row naming that principal, so the history route's
+     * account check answers for it.
+     */
+    private fun createAccountSession(scenario: String): Pair<UUID, String> {
+        val principalId = UUID.randomUUID()
+        val credential = SessionService.newCredential()
+        jdbc.update(
+            "INSERT INTO google_accounts (principal_id, provider_subject, email, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            principalId,
+            "$scenario-subject",
+            "$scenario@example.invalid",
+        )
+        jdbc.update(
+            "INSERT INTO anonymous_sessions (id, principal_id, credential_verifier, created_at, expires_at) " +
+                "VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + interval '1 day')",
+            UUID.randomUUID(),
+            principalId,
+            SessionService.verifierOf(credential),
+        )
+        return principalId to credential
     }
 
     // --- GET /cards/{id} ---------------------------------------------------------------
@@ -494,7 +538,7 @@ class CardHistoryControllerTest {
         val key = keyOf(content)
         val card = checkNotNull(store.findCard(key))
         val lookedUpAt = Instant.parse("2026-12-11T19:00:00Z")
-        assertNotNull(store.recordStoredLookup(key, content.source.phrase, lookedUpAt))
+        data.recordLookup(accountOwner, card.id, content.source.phrase, SourceLanguage.RU, lookedUpAt)
 
         val first = contentWithMeaning(SEED_FIXTURE, "The winning writer's corrected meaning.")
         val second = contentWithMeaning(SEED_FIXTURE, "The losing writer's corrected meaning.")
@@ -534,7 +578,7 @@ class CardHistoryControllerTest {
         // resolves to is exactly what the winner wrote. Which writer wins a
         // simultaneous race is not predetermined — the contract is that the
         // stored card is one of the two contents and history resolves to it.
-        val historyResponse = mockMvc.perform(get("/api/v1/history"))
+        val historyResponse = mockMvc.perform(historyRequest())
             .andExpect(status().isOk)
             .andReturn().response
         val page = DomainJson.readDocument(historyResponse.contentAsString)
@@ -590,10 +634,10 @@ class CardHistoryControllerTest {
         val card = checkNotNull(store.findCard(key))
         val firstAt = Instant.parse("2026-12-11T19:30:00.123456Z")
         val secondAt = Instant.parse("2026-12-11T19:31:00.654321Z")
-        assertNotNull(store.recordStoredLookup(key, content.source.phrase, firstAt))
-        assertNotNull(store.recordStoredLookup(key, "  ЗАКРУЧИВАНИЕ  ГАЕК ", secondAt))
+        data.recordLookup(accountOwner, card.id, content.source.phrase, SourceLanguage.RU, firstAt)
+        data.recordLookup(accountOwner, card.id, "  ЗАКРУЧИВАНИЕ  ГАЕК ", SourceLanguage.RU, secondAt)
 
-        val result = mockMvc.perform(get("/api/v1/history"))
+        val result = mockMvc.perform(historyRequest())
             .andExpect(status().isOk)
             .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
             .andReturn()
@@ -645,9 +689,9 @@ class CardHistoryControllerTest {
     @Test
     fun `GET history with the default limit returns twenty items and a cursor when more exist`() {
         val content = contentOf(SEED_FIXTURE)
-        val key = keyOf(content)
+        val card = checkNotNull(store.findCard(keyOf(content)))
         for (index in 1..21) {
-            assertNotNull(store.recordStoredLookup(key, "поиск $index", Instant.parse("2026-12-11T20:00:00Z").plusSeconds(index.toLong())))
+            data.recordLookup(accountOwner, card.id, "поиск $index", SourceLanguage.RU, Instant.parse("2026-12-11T20:00:00Z").plusSeconds(index.toLong()))
         }
 
         val page = historyPage(null, null)
@@ -664,7 +708,7 @@ class CardHistoryControllerTest {
     @Test
     fun `GET history with a malformed or out-of-range limit answers 400 invalid_request`() {
         for (limit in listOf("0", "101", "abc", "2.5", "-1", "", "99999999999999999999")) {
-            val response = mockMvc.perform(get("/api/v1/history").param("limit", limit))
+            val response = mockMvc.perform(historyRequest().param("limit", limit))
                 .andReturn().response
             assertEnvelope(response, "invalid_request", 400, retryable = false) { "limit=$limit" }
         }
@@ -673,10 +717,32 @@ class CardHistoryControllerTest {
     @Test
     fun `GET history with a malformed before answers 400 invalid_request`() {
         for (before in listOf("abc", "1.5", "-1", "0x2")) {
-            val response = mockMvc.perform(get("/api/v1/history").param("before", before))
+            val response = mockMvc.perform(historyRequest().param("before", before))
                 .andReturn().response
             assertEnvelope(response, "invalid_request", 400, retryable = false) { "before=$before" }
         }
+    }
+
+    @Test
+    fun `GET history without an account credential answers 401 unauthorized`() {
+        // GH-289's account-only rule on the same route: a headerless read and
+        // one whose credential resolves to an anonymous installation are the
+        // same refusal, and neither reaches a row.
+        val headerless = mockMvc.perform(get("/api/v1/history")).andReturn().response
+        assertEnvelope(headerless, "unauthorized", 401, retryable = false)
+
+        val installation = UUID.randomUUID()
+        jdbc.update(
+            "INSERT INTO anonymous_sessions (id, principal_id, credential_verifier, created_at, expires_at) " +
+                "VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + interval '1 day')",
+            UUID.randomUUID(),
+            installation,
+            SessionService.verifierOf("chct-anonymous-credential"),
+        )
+        val anonymous = mockMvc.perform(
+            get("/api/v1/history").header("Authorization", "Bearer chct-anonymous-credential"),
+        ).andReturn().response
+        assertEnvelope(anonymous, "unauthorized", 401, retryable = false)
     }
 
     @Test
@@ -709,15 +775,18 @@ class CardHistoryControllerTest {
 
     private fun insertHistoryRow(id: Long, cardId: UUID, phrase: String) {
         // lookup_history.id is GENERATED ALWAYS AS IDENTITY: OVERRIDING
-        // SYSTEM VALUE is what lets a test place a row at an exact id.
+        // SYSTEM VALUE is what lets a test place a row at an exact id, and
+        // the row carries the instance's account so the owner predicate of
+        // the account-scoped read selects it.
         jdbc.update(
             "INSERT INTO lookup_history " +
-                "(id, card_id, phrase, source_language, looked_up_at) " +
-                "OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'ru', ?::timestamptz)",
+                "(id, card_id, phrase, source_language, looked_up_at, principal_id) " +
+                "OVERRIDING SYSTEM VALUE VALUES (?, ?, ?, 'ru', ?::timestamptz, ?::uuid)",
             id,
             cardId,
             phrase,
             Instant.parse("2026-12-11T21:00:00Z").forPostgres(),
+            accountOwner.value,
         )
     }
 
@@ -726,14 +795,18 @@ class CardHistoryControllerTest {
 
     private fun recordFiveLookups() {
         val content = contentOf(SEED_FIXTURE)
-        val key = keyOf(content)
+        val card = checkNotNull(store.findCard(keyOf(content)))
         for (index in 1..5) {
-            assertNotNull(store.recordStoredLookup(key, "поиск $index", Instant.parse("2026-12-11T19:30:00Z").plusSeconds(index * 60L)))
+            data.recordLookup(accountOwner, card.id, "поиск $index", SourceLanguage.RU, Instant.parse("2026-12-11T19:30:00Z").plusSeconds(index * 60L))
         }
     }
 
+    /** The history route with the instance's account credential attached. */
+    private fun historyRequest() =
+        get("/api/v1/history").header("Authorization", "Bearer $accountCredential")
+
     private fun historyPage(before: String?, limit: String?): JsonNode {
-        val request = get("/api/v1/history")
+        val request = historyRequest()
         if (limit != null) request.param("limit", limit)
         if (before != null) request.param("before", before)
         val result = mockMvc.perform(request)

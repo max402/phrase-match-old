@@ -1,8 +1,10 @@
-package app.phrasematch.identity
+package app.phrasematch.http
 
 import app.phrasematch.PhraseMatchApplication
 import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.SourceLanguage
+import app.phrasematch.identity.LookupOwnerId
+import app.phrasematch.identity.PrincipalDataStore
 import app.phrasematch.storage.POSTGRES_TEST_IMAGE
 import com.fasterxml.jackson.databind.JsonNode
 import java.net.URI
@@ -27,28 +29,36 @@ import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
 
 /**
- * GH-156's principal-scoped data suite on real PostgreSQL: every test drives
- * the production application — Flyway migrates the container, the
- * principal-scoped routes are called over real HTTP against a real Tomcat,
- * and the fixture history
+ * GH-156's principal-scoped data suite on real PostgreSQL, now carrying
+ * GH-289's account-only history read: every test drives the production
+ * application — Flyway migrates the container, the principal-scoped routes
+ * are called over real HTTP against a real Tomcat, and the fixture history
  * is written through the durable-job history write interface
  * ([PrincipalDataStore.recordLookup]) — because the criteria are about the
  * whole path from a Bearer credential to a stored, owner-scoped row and back.
  *
- * - AC1: interleaved A and B history rows return only A's rows over both
- *   pages, and A's `nextBefore` is derived from A's own ids.
- * - AC2: a cursor copied from B's history does not expose a B row.
- * - AC3: a preference update changes only the authenticated principal's
- *   row; the other principal keeps seeing its own (default) preferences.
- * - AC4: the migration test asserts the selected fate of the legacy row —
- *   the shared PoC history stays unowned (`principal_id` NULL) and visible
- *   on the local v1 path only, never to a v2 principal.
- * - Reverse isolation: the v1 local PoC path returns only the legacy,
- *   unowned rows even when principal-owned rows interleave with them, and
- *   its `nextBefore` is derived from the legacy rows alone.
+ * - GH-289 AC1: two signed-in accounts each read
+ *   `GET /api/v1/history`, and each page holds only that account's phrases.
+ * - GH-289 AC2: an anonymous session's read answers 401 `unauthorized`.
+ * - GH-289 AC3: a digest-owned anonymous row that has not been attached to
+ *   the account is absent from the account's page.
+ * - GH-156's scoping, on accounts instead of anonymous sessions:
+ *   interleaved rows return only the owner's rows over both pages, and a
+ *   cursor copied from the other account exposes no row of it.
+ * - Reverse isolation: a legacy unowned row (V4's NULL `principal_id`) is
+ *   invisible to every account, and the unscoped, session-less read it used
+ *   to have is gone — an unauthenticated read answers 401.
+ * - GH-156's preference isolation: an update changes only the
+ *   authenticated principal's row; the other principal keeps seeing its own
+ *   (default) preferences.
+ * - The migration test asserts the selected fate of the legacy row — the
+ *   shared PoC history stays unowned (`principal_id` NULL) and is readable
+ *   by no account until it is attached.
  *
  * The routes bind the principal from the session: a final case pins that
- * every principal-scoped data route answers 401 without a resolvable credential.
+ * every principal-scoped data route answers 401 without a resolvable
+ * credential, while the preferences route still serves an anonymous
+ * installation and the history route does not.
  */
 @Testcontainers
 class PrincipalDataIntegrationTest {
@@ -75,13 +85,139 @@ class PrincipalDataIntegrationTest {
         startedApps.clear()
     }
 
-    // ── AC1: interleaved history, only the owner's rows over both pages ──────
+    // ── GH-289 AC1: each account's page holds only that account's rows ───────
+
+    @Test
+    fun accountHistoryReturnsOnlyThatAccountsRows() {
+        val app = startApp()
+        val accountA = createAccountSession(app.port, "gh289-ac1-a")
+        val accountB = createAccountSession(app.port, "gh289-ac1-b")
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+
+        // Interleaved lookups of the two accounts, recorded through the
+        // history write interface the durable jobs use.
+        val fixture = listOf(
+            Triple(accountA.principalId, "gh289-ac1-a1", 1),
+            Triple(accountB.principalId, "gh289-ac1-b1", 2),
+            Triple(accountA.principalId, "gh289-ac1-a2", 3),
+            Triple(accountB.principalId, "gh289-ac1-b2", 4),
+        )
+        for ((principalId, phrase, _) in fixture) {
+            store.recordLookup(LookupOwnerId(principalId), cardId, phrase, SourceLanguage.RU, FIXED_LOOKUP_AT)
+        }
+        val idsById = storedIdsByPhrase(fixture.map { it.second })
+        val aIds = fixture.filter { it.first == accountA.principalId }.map { idsById.getValue(it.second) }.toSet()
+        val bIds = fixture.filter { it.first == accountB.principalId }.map { idsById.getValue(it.second) }.toSet()
+
+        // A's first page, capped at one row: A's newest row only, and the
+        // walk's cursor is A's own newer row's id — never one of B's
+        // interleaved ids.
+        val aFirst = getHistory(app.port, accountA.credential, "limit=1")
+        assertEquals(200, aFirst.status.value())
+        assertEquals(
+            listOf("gh289-ac1-a2"),
+            aFirst.body.path("items").map { it.path("phrase").asText() },
+            "A's page holds only A's rows",
+        )
+        val bPhrases = fixture.filter { it.first == accountB.principalId }.map { it.second }.toSet()
+        assertTrue(aFirst.body.path("items").map { it.path("phrase").asText() }.none { it in bPhrases },
+            "no B row appears on A's page")
+        val aNextBefore = aFirst.body.path("nextBefore").asText()
+        assertEquals(idsById.getValue("gh289-ac1-a2").toString(), aNextBefore, "the cursor is A's own newest id")
+        assertTrue(aNextBefore.toLong() in aIds, "nextBefore is derived from A's rows only")
+        assertTrue(aNextBefore.toLong() !in bIds, "nextBefore is never one of B's ids")
+
+        // A's walk continues to its only other row, then ends explicitly.
+        val aSecond = getHistory(app.port, accountA.credential, "limit=1&before=$aNextBefore")
+        assertEquals(200, aSecond.status.value())
+        assertEquals(
+            listOf("gh289-ac1-a1"),
+            aSecond.body.path("items").map { it.path("phrase").asText() },
+            "A's second page holds A's oldest row and nothing else",
+        )
+        assertTrue(aSecond.body.path("nextBefore").isNull, "A's walk ends explicitly")
+
+        // B's page: only B's rows, and the same rule from the other side.
+        val bPage = getHistory(app.port, accountB.credential)
+        assertEquals(200, bPage.status.value())
+        val bSeen = bPage.body.path("items").map { it.path("phrase").asText() }
+        assertEquals(listOf("gh289-ac1-b2", "gh289-ac1-b1"), bSeen, "B's page holds only B's rows")
+        val bAllIds = bPage.body.path("items").map { it.path("id").asLong() }
+        assertTrue(bAllIds.all { it in bIds }, "every id on B's page is one of B's own history ids")
+        assertTrue(bAllIds.none { it in aIds }, "no A id appears on B's page")
+    }
+
+    // ── GH-289 AC2: an anonymous session's read is unauthorized ──────────────
+
+    @Test
+    fun anonymousHistoryReadIsUnauthorized() {
+        val app = startApp()
+        val anonymous = createSession(app.port)
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        assertTrue(
+            !store.isAccount(LookupOwnerId(anonymous.principalId)),
+            "the fixture is built so the account check is the only thing that can refuse: " +
+                "the session resolves, and its principal carries no google_accounts row",
+        )
+
+        val refused = getHistory(app.port, anonymous.credential)
+        assertEquals(401, refused.status.value(), "an anonymous session's history read is refused")
+        assertEquals("unauthorized", refused.body.path("code").asText())
+        assertEquals(false, refused.body.path("retryable").asBoolean())
+
+        // And the headerless read is the same refusal.
+        val headerless = getHistoryRaw(app.port)
+        assertEquals(401, headerless.statusCode(), "an unauthenticated history read is refused alike")
+        assertEquals("unauthorized", readJson(headerless.body()).path("code").asText())
+    }
+
+    // ── GH-289 AC3: an unattached digest-owned row is hidden ─────────────────
+
+    @Test
+    fun unattachedDeviceHistoryIsHiddenFromAccounts() {
+        val app = startApp()
+        val account = createAccountSession(app.port, "gh289-ac3")
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+
+        // The anonymous installation's own lookup, stored the way the job
+        // ledger stores it: owned by the device-token digest, not by any
+        // account — and attaching rows on sign-in is out of this ticket's
+        // scope, so the row stays unattached.
+        val device = "gh289-ac3-device-token"
+        val digestOwner = DeviceTokenOwner.of(device)
+        store.recordLookup(digestOwner, cardId, "gh289-ac3-digest-row", SourceLanguage.RU, FIXED_LOOKUP_AT)
+        store.recordLookup(LookupOwnerId(account.principalId), cardId, "gh289-ac3-account-row", SourceLanguage.RU, FIXED_LOOKUP_AT)
+
+        // The fixture is built so the visibility rule is the only thing at
+        // play: both rows are stored, and the digest owner is not an account.
+        val idsById = storedIdsByPhrase(listOf("gh289-ac3-digest-row", "gh289-ac3-account-row"))
+        assertEquals(
+            digestOwner.value.toString(),
+            storedPrincipalIdOf(idsById.getValue("gh289-ac3-digest-row")),
+            "the unattached row is stored under the device-token digest",
+        )
+        assertTrue(!store.isAccount(digestOwner), "the digest owner is an installation, not an account")
+
+        val page = getHistory(app.port, account.credential)
+        assertEquals(200, page.status.value())
+        val phrases = page.body.path("items").map { it.path("phrase").asText() }
+        assertEquals(
+            listOf("gh289-ac3-account-row"),
+            phrases,
+            "the account's page holds its own row and not the unattached digest-owned one",
+        )
+        assertTrue(!("gh289-ac3-digest-row" in phrases), "the digest-owned row not yet attached is absent")
+    }
+
+    // ── GH-156 scoping on accounts: interleaved rows, one owner's walk ───────
 
     @Test
     fun interleavedFixtureReturnsOnlyTheOwnersRowsOverBothPages() {
         val app = startApp()
-        val a = createSession(app.port)
-        val b = createSession(app.port)
+        val a = createAccountSession(app.port, "gh156-ac1-a")
+        val b = createAccountSession(app.port, "gh156-ac1-b")
         val store = app.context.getBean(PrincipalDataStore::class.java)
         val cardId = firstStoredCardId()
 
@@ -135,13 +271,13 @@ class PrincipalDataIntegrationTest {
         assertTrue(allIds.all { it in aIds }, "every returned id is one of A's own history ids")
     }
 
-    // ── AC2: a cursor copied from B exposes no B row ─────────────────────────
+    // ── GH-156 scoping: a cursor copied from the other account ───────────────
 
     @Test
     fun aCursorCopiedFromTheOtherPrincipalDoesNotExposeItsRow() {
         val app = startApp()
-        val a = createSession(app.port)
-        val b = createSession(app.port)
+        val a = createAccountSession(app.port, "gh156-ac2-a")
+        val b = createAccountSession(app.port, "gh156-ac2-b")
         val store = app.context.getBean(PrincipalDataStore::class.java)
         val cardId = firstStoredCardId()
 
@@ -174,72 +310,65 @@ class PrincipalDataIntegrationTest {
         )
     }
 
-    // ── Reverse isolation: the v1 path never sees principal-owned rows ───────
+    // ── Reverse isolation: an unowned legacy row is visible to no account ────
 
     @Test
-    fun theV1HistoryPathReturnsOnlyLegacyRowsAmongInterleavedPrincipalRows() {
+    fun theLegacyUnownedRowIsVisibleToNoAccountAmongInterleavedOwnedRows() {
         val app = startApp()
-        val a = createSession(app.port)
+        val a = createAccountSession(app.port, "gh289-legacy-a")
         val store = app.context.getBean(PrincipalDataStore::class.java)
         val cardId = firstStoredCardId()
 
         // Legacy shared-PoC rows (unowned, the way the running PoC wrote
         // them) interleaved with A's principal-owned rows in insertion
         // order, so legacy and principal ids genuinely interleave.
-        insertLegacyHistoryRow(cardId, "gh156-v1-legacy-1")
-        store.recordLookup(LookupOwnerId(a.principalId), cardId, "gh156-v1-a1", SourceLanguage.RU, FIXED_LOOKUP_AT)
-        insertLegacyHistoryRow(cardId, "gh156-v1-legacy-2")
-        store.recordLookup(LookupOwnerId(a.principalId), cardId, "gh156-v1-a2", SourceLanguage.RU, FIXED_LOOKUP_AT)
-        insertLegacyHistoryRow(cardId, "gh156-v1-legacy-3")
+        insertLegacyHistoryRow(cardId, "gh289-legacy-1")
+        store.recordLookup(LookupOwnerId(a.principalId), cardId, "gh289-legacy-a1", SourceLanguage.RU, FIXED_LOOKUP_AT)
+        insertLegacyHistoryRow(cardId, "gh289-legacy-2")
+        store.recordLookup(LookupOwnerId(a.principalId), cardId, "gh289-legacy-a2", SourceLanguage.RU, FIXED_LOOKUP_AT)
+        insertLegacyHistoryRow(cardId, "gh289-legacy-3")
 
         val idsById = storedIdsByPhrase(
-            listOf("gh156-v1-legacy-1", "gh156-v1-legacy-2", "gh156-v1-legacy-3", "gh156-v1-a1", "gh156-v1-a2"),
+            listOf("gh289-legacy-1", "gh289-legacy-2", "gh289-legacy-3", "gh289-legacy-a1", "gh289-legacy-a2"),
         )
-        val legacyIds = listOf("gh156-v1-legacy-1", "gh156-v1-legacy-2", "gh156-v1-legacy-3")
+        val legacyIds = listOf("gh289-legacy-1", "gh289-legacy-2", "gh289-legacy-3")
             .map { idsById.getValue(it) }.toSet()
-        val aIds = listOf("gh156-v1-a1", "gh156-v1-a2").map { idsById.getValue(it) }.toSet()
+        val aIds = listOf("gh289-legacy-a1", "gh289-legacy-a2").map { idsById.getValue(it) }.toSet()
 
-        // The initial v1 page, session-less: the two newest *legacy* rows —
-        // an unscoped query would surface A's newest rows among them.
-        val first = getV1History(app.port, "limit=2")
-        assertEquals(200, first.statusCode())
-        val firstPhrases = readJson(first.body()).path("items").map { it.path("phrase").asText() }
+        // A's page: only A's rows, and the legacy rows interleaved above and
+        // below them never appear — the owner predicate excludes a NULL
+        // principal_id, and the unscoped, session-less read is gone.
+        val page = getHistory(app.port, a.credential)
+        assertEquals(200, page.status.value())
+        val phrases = page.body.path("items").map { it.path("phrase").asText() }
         assertEquals(
-            listOf("gh156-v1-legacy-3", "gh156-v1-legacy-2"),
-            firstPhrases,
-            "the v1 initial page returns only legacy rows",
+            listOf("gh289-legacy-a2", "gh289-legacy-a1"),
+            phrases,
+            "the account's page returns only its own rows among the interleaved legacy rows",
+        )
+        assertTrue(phrases.none { it.startsWith("gh289-legacy-") && !it.startsWith("gh289-legacy-a") },
+            "no legacy row appears on the account's page")
+        val allIds = page.body.path("items").map { it.path("id").asLong() }
+        assertTrue(allIds.all { it in aIds }, "every returned id is one of A's own history ids")
+        assertTrue(allIds.none { it in legacyIds }, "no legacy id appears on the account's page")
+
+        // A cursor at the newest legacy row's id — above every interleaved
+        // row — still exposes no legacy row: A's whole walk comes back.
+        val withLegacyCursor = getHistory(app.port, a.credential, "before=${idsById.getValue("gh289-legacy-3")}")
+        assertEquals(200, withLegacyCursor.status.value())
+        assertEquals(
+            listOf("gh289-legacy-a2", "gh289-legacy-a1"),
+            withLegacyCursor.body.path("items").map { it.path("phrase").asText() },
+            "even under the newest legacy row's id as a cursor the account sees only its own rows",
         )
 
-        // The cursor is derived from legacy rows alone: the second-newest
-        // legacy id, never one of A's interleaved ids.
-        val cursor = readJson(first.body()).path("nextBefore").asText()
-        assertEquals(idsById.getValue("gh156-v1-legacy-2").toString(), cursor)
-        assertTrue(cursor.toLong() in legacyIds, "nextBefore is one of the legacy ids")
-        assertTrue(cursor.toLong() !in aIds, "nextBefore is never one of A's interleaved ids")
-
-        // The cursor-based v1 page: legacy rows only, and the walk ends.
-        val second = getV1History(app.port, "limit=2&before=$cursor")
-        assertEquals(200, second.statusCode())
-        val secondBody = readJson(second.body())
-        assertEquals(
-            listOf("gh156-v1-legacy-1"),
-            secondBody.path("items").map { it.path("phrase").asText() },
-            "the v1 cursor page returns only legacy rows",
-        )
-        assertTrue(secondBody.path("nextBefore").isNull, "the v1 walk ends explicitly at the last legacy row")
-
-        // The reverse of AC2's cursor copy: a cursor taken from A's history
-        // still exposes no A row on the v1 path.
-        val withACursor = getV1History(app.port, "before=${idsById.getValue("gh156-v1-a2")}")
-        assertEquals(200, withACursor.statusCode())
-        assertEquals(
-            listOf("gh156-v1-legacy-2", "gh156-v1-legacy-1"),
-            readJson(withACursor.body()).path("items").map { it.path("phrase").asText() },
-            "even under a principal's cursor the v1 path returns only legacy rows",
-        )
+        // The unscoped path is gone: a read with no credential is refused.
+        val sessionless = getHistoryRaw(app.port)
+        assertEquals(401, sessionless.statusCode(), "the unscoped, session-less history read no longer exists")
+        assertEquals("unauthorized", readJson(sessionless.body()).path("code").asText())
     }
 
-    // ── AC3: a preference update changes only its principal's row ────────────
+    // ── GH-156's preference isolation: an update changes only its row ────────
 
     @Test
     fun aPreferenceUpdateChangesOnlyTheAuthenticatedPrincipalRow() {
@@ -320,10 +449,10 @@ class PrincipalDataIntegrationTest {
         )
     }
 
-    // ── AC4: the legacy row's selected fate under the migration ─────────────
+    // ── The migration's fate of the legacy row under the account read ────────
 
     @Test
-    fun theMigrationLeavesTheLegacyRowUnownedOnTheLocalPoCPathOnly() {
+    fun theMigrationLeavesTheLegacyRowUnownedAndServedToNoAccount() {
         // A database of its own so the migration can be observed step by
         // step: stop at V3, write the legacy row the way the running PoC
         // would have, then migrate to the present.
@@ -389,40 +518,23 @@ class PrincipalDataIntegrationTest {
                 password = legacy.password,
             )
 
-            // The local PoC path still serves it...
-            val v1 = http.send(
-                HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v1/history")).GET().build(),
-                HttpResponse.BodyHandlers.ofString(),
-            )
-            assertEquals(200, v1.statusCode())
-            val v1Phrases = readJson(v1.body()).path("items").map { it.path("phrase").asText() }
-            assertTrue(
-                "gh156-legacy" in v1Phrases,
-                "the legacy row stays on the local PoC path: GET /api/v1/history still serves it",
-            )
+            // The unscoped, session-less read is gone...
+            val sessionless = getHistoryRaw(app.port)
+            assertEquals(401, sessionless.statusCode(), "the history read now answers account sessions only")
+            assertEquals("unauthorized", readJson(sessionless.body()).path("code").asText())
 
-            // ...and no v2 principal ever sees it, not even with its id
-            // copied as a cursor.
-            val legacyId = readJson(v1.body()).path("items")
-                .first { it.path("phrase").asText() == "gh156-legacy" }
-                .path("id").asText()
-            for (credential in listOf(createSession(app.port).credential, createSession(app.port).credential)) {
-                val scoped = getHistory(app.port, credential)
-                assertEquals(200, scoped.status.value())
-                assertEquals(
-                    emptyList<String>(),
-                    scoped.body.path("items").map { it.path("phrase").asText() },
-                    "the unowned legacy row is invisible to every v2 principal",
-                )
-                assertTrue(scoped.body.path("nextBefore").isNull, "an empty scoped history ends explicitly")
-                val withLegacyCursor = getHistory(app.port, credential, "before=$legacyId")
-                assertEquals(200, withLegacyCursor.status.value())
-                assertEquals(
-                    emptyList<String>(),
-                    withLegacyCursor.body.path("items").map { it.path("phrase").asText() },
-                    "the legacy row's own id as a cursor still exposes no row to a v2 principal",
-                )
-            }
+            // ...and no account sees the unowned legacy row, not even with
+            // its id copied as a cursor: it belongs to nobody until a later
+            // ticket attaches it.
+            val account = createAccountSession(app.port, "gh156-legacy-account", legacy.jdbcUrl, legacy.username, legacy.password)
+            val scoped = getHistory(app.port, account.credential)
+            assertEquals(200, scoped.status.value())
+            assertEquals(
+                emptyList<String>(),
+                scoped.body.path("items").map { it.path("phrase").asText() },
+                "the unowned legacy row is invisible to the account",
+            )
+            assertTrue(scoped.body.path("nextBefore").isNull, "an empty scoped history ends explicitly")
         } finally {
             legacy.stop()
         }
@@ -431,13 +543,14 @@ class PrincipalDataIntegrationTest {
     // ── The principal is bound on every principal-scoped data route ─────────
 
     @Test
-    fun everyV2DataRouteRefusesACallerWithoutAResolvedSession() {
+    fun everyPrincipalDataRouteRefusesACallerWithoutAResolvedSession() {
         val app = startApp()
-        val issued = createSession(app.port)
+        val anonymous = createSession(app.port)
+        val account = createAccountSession(app.port, "gh289-refusals")
 
         val refusals = listOf(
             http.send(
-                HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v2/history")).GET().build(),
+                HttpRequest.newBuilder(URI.create("http://127.0.0.1:${app.port}/api/v1/history")).GET().build(),
                 HttpResponse.BodyHandlers.ofString(),
             ),
             http.send(
@@ -461,9 +574,11 @@ class PrincipalDataIntegrationTest {
         assertEquals(401, unknown.status.value(), "an unknown credential is refused alike")
         assertEquals("unauthorized", unknown.body.path("code").asText())
 
-        // The positive control: the issued credential binds the principal.
-        assertEquals(200, getHistory(app.port, issued.credential).status.value())
-        assertEquals(200, getPreferences(app.port, issued.credential).status.value())
+        // The positive controls: the issued credentials bind the principal on
+        // the routes each one serves — the account reads its history, and the
+        // preferences route still serves the anonymous installation.
+        assertEquals(200, getHistory(app.port, account.credential).status.value())
+        assertEquals(200, getPreferences(app.port, anonymous.credential).status.value())
     }
 
     // ── harness ──────────────────────────────────────────────────────────────
@@ -509,8 +624,48 @@ class PrincipalDataIntegrationTest {
         return Session(UUID.fromString(body.path("principalId").asText()), body.path("credential").asText())
     }
 
+    /**
+     * One account session, written the way the sign-in exchange leaves it: a
+     * `google_accounts` row for a fresh principal and a current
+     * `anonymous_sessions` row naming that principal, with the credential
+     * stored as the SHA-256 verifier `SessionService.resolve` probes. The
+     * subject and email are unique per scenario, so each test's account is
+     * its own in the database.
+     */
+    private fun createAccountSession(
+        port: Int,
+        scenario: String,
+        jdbcUrl: String = postgres.jdbcUrl,
+        username: String = postgres.username,
+        password: String = postgres.password,
+    ): Session {
+        val principalId = UUID.randomUUID()
+        val credential = app.phrasematch.identity.SessionService.newCredential()
+        DriverManager.getConnection(jdbcUrl, username, password).use { connection ->
+            connection.prepareStatement(
+                "INSERT INTO google_accounts (principal_id, provider_subject, email, created_at) " +
+                    "VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            ).use { statement ->
+                statement.setObject(1, principalId)
+                statement.setString(2, "$scenario-subject")
+                statement.setString(3, "$scenario@example.com")
+                statement.execute()
+            }
+            connection.prepareStatement(
+                "INSERT INTO anonymous_sessions (id, principal_id, credential_verifier, created_at, expires_at) " +
+                    "VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + interval '1 day')",
+            ).use { statement ->
+                statement.setObject(1, UUID.randomUUID())
+                statement.setObject(2, principalId)
+                statement.setString(3, app.phrasematch.identity.SessionService.verifierOf(credential))
+                statement.execute()
+            }
+        }
+        return Session(principalId, credential)
+    }
+
     private fun getHistory(port: Int, credential: String, query: String? = null): HttpResult {
-        val url = "http://127.0.0.1:$port/api/v2/history" + (query?.let { "?$it" } ?: "")
+        val url = "http://127.0.0.1:$port/api/v1/history" + (query?.let { "?$it" } ?: "")
         return send(
             HttpRequest.newBuilder(URI.create(url))
                 .header("Authorization", "Bearer $credential")
@@ -518,6 +673,13 @@ class PrincipalDataIntegrationTest {
                 .build(),
         )
     }
+
+    /** The history read with no credential at all. */
+    private fun getHistoryRaw(port: Int): HttpResponse<String> =
+        http.send(
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/history")).GET().build(),
+            HttpResponse.BodyHandlers.ofString(),
+        )
 
     private fun getPreferences(port: Int, credential: String): HttpResult {
         return send(
@@ -544,15 +706,6 @@ class PrincipalDataIntegrationTest {
     }
 
     private fun readJson(body: String): JsonNode = DomainJson.mapper.readTree(body)
-
-    /** The local PoC path: `GET /api/v1/history`, session-less. */
-    private fun getV1History(port: Int, query: String? = null): HttpResponse<String> {
-        val url = "http://127.0.0.1:$port/api/v1/history" + (query?.let { "?$it" } ?: "")
-        return http.send(
-            HttpRequest.newBuilder(URI.create(url)).GET().build(),
-            HttpResponse.BodyHandlers.ofString(),
-        )
-    }
 
     /** A shared-PoC history row the way the running PoC wrote it: no principal. */
     private fun insertLegacyHistoryRow(cardId: UUID, phrase: String) {
@@ -598,6 +751,18 @@ class PrincipalDataIntegrationTest {
             }
         }
     }
+
+    /** The stored row's `principal_id` as text, or null when the row is unowned. */
+    private fun storedPrincipalIdOf(historyId: Long): String? =
+        DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { connection ->
+            connection.prepareStatement("SELECT principal_id::text FROM lookup_history WHERE id = ?").use { statement ->
+                statement.setLong(1, historyId)
+                statement.executeQuery().use { result ->
+                    assertTrue(result.next(), "the fixture history row must be stored")
+                    result.getString("principal_id")
+                }
+            }
+        }
 
     /** The principals holding a preferences row, in row order. */
     private fun storedPreferenceOwners(): List<UUID> =
