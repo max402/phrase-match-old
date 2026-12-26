@@ -42,8 +42,18 @@ object WireJson {
         encodeDefaults = true
     }
 
+    // The accepted event is closed to exactly one of the two identifiers
+    // (contract/wire-schemas.mjs `accepted.oneOf`): the request stream's
+    // requestId and the durable job contract's jobId (mvp-lookup-job-contract
+    // §5). Both absent or both present is a violation, never a default.
     @Serializable
-    internal data class AcceptedPayload(val requestId: String)
+    internal data class AcceptedPayload(val requestId: String? = null, val jobId: String? = null)
+
+    // The job submit's 2xx status document (mvp-lookup-job-contract §3, §4):
+    // the client uses jobId alone, so the decode is lenient about the document's
+    // other members, where every other decode here is strict.
+    @Serializable
+    internal data class JobSubmitPayload(val jobId: String)
 
     // kotlinx.serialization's Json decoders accept string-quoted numbers and
     // booleans for primitive fields, and no Json {} flag disables that. The
@@ -215,8 +225,16 @@ object WireJson {
         when (name) {
             "accepted" -> {
                 val payload = json.decodeFromString(AcceptedPayload.serializer(), data)
-                WireValidation.validateRequestId(payload.requestId)
-                LookupEvent.Accepted(payload.requestId)
+                val id = when {
+                    payload.requestId != null && payload.jobId != null ->
+                        WireValidation.fail("accepted must carry exactly one of requestId or jobId")
+
+                    payload.requestId != null -> payload.requestId
+                    payload.jobId != null -> payload.jobId
+                    else -> WireValidation.fail("accepted must carry a requestId or a jobId")
+                }
+                WireValidation.validateRequestId(id)
+                LookupEvent.Accepted(id)
             }
 
             "preview" -> {
@@ -242,10 +260,54 @@ object WireJson {
             else -> null
         }
 
-    /** Decodes an HTTP API error object (the envelopeError code set). */
+    /** Decodes an HTTP API error object (the envelopeError code set). The
+     *  optional `jobId` member of the envelope (contract/wire-schemas.mjs
+     *  envelopeError) is accepted for code `lookup_in_progress` only — the
+     *  active job's id, present when that job belongs to the caller's own
+     *  device token — validated as a UUID and not carried further: [ApiError]
+     *  stays the three-member shape. Any other code carrying `jobId` is a
+     *  violation. */
     fun decodeError(text: String): ApiError {
-        val error = json.decodeFromString(ApiError.serializer(), text)
+        val payload = json.decodeFromString(EnvelopeErrorPayload.serializer(), text)
+        val error = ApiError(payload.code, payload.message, payload.retryable)
         WireValidation.validateApiError(error, WireValidation.ENVELOPE_ERROR_CODES)
+        payload.jobId?.let { jobId ->
+            WireValidation.requireOneOf(
+                payload.code,
+                setOf("lookup_in_progress"),
+                "error code carrying a jobId",
+            )
+            WireValidation.requireUuid(jobId, "lookup_in_progress jobId")
+        }
         return error
+    }
+
+    /** The payload shape of an HTTP error envelope: the three [ApiError]
+     *  members plus the optional `jobId` member only `lookup_in_progress`
+     *  may carry. */
+    @Serializable
+    internal data class EnvelopeErrorPayload(
+        val code: String,
+        val message: String,
+        @Serializable(with = WireJson.StrictBooleanSerializer::class)
+        val retryable: Boolean,
+        val jobId: String? = null,
+    )
+
+    // The job submit's status document is the one document this surface reads
+    // leniently: the client uses jobId alone and ignores every other member.
+    private val lenientJson = Json {
+        ignoreUnknownKeys = true
+        isLenient = false
+    }
+
+    /** Reads the `jobId` of a job submit's 2xx status document
+     *  (mvp-lookup-job-contract §3, §4), validated as a UUID. The document's
+     *  other members — status, attempt, timestamps, result, error — are the
+     *  client's to ignore: a missing or malformed jobId is a violation. */
+    fun decodeJobSubmit(text: String): String {
+        val payload = lenientJson.decodeFromString(JobSubmitPayload.serializer(), text)
+        WireValidation.requireUuid(payload.jobId, "job submit jobId")
+        return payload.jobId
     }
 }

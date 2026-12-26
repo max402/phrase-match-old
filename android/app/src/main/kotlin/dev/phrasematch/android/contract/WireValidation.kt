@@ -72,6 +72,8 @@ object WireValidation {
         "provider_timeout",
         "provider_unavailable",
         "storage_failure",
+        // GH-285: the durable job contract's terminal failure for a provider
+        // call whose outcome is unknown (mvp-lookup-job-contract §7 row 3).
         "provider_uncertain",
     )
 
@@ -92,6 +94,9 @@ object WireValidation {
         // authenticated-surface code, like the entry above; `unauthorized`
         // deliberately stays outside this set.
         "terms_required",
+        // GH-285: a submit refused because another job for the same canonical
+        // lookup key is queued or running (mvp-lookup-job-contract §3, §8).
+        "lookup_in_progress",
     )
 
     val SERVED_FROM_VALUES: Set<String> = setOf("stored", "generated")
