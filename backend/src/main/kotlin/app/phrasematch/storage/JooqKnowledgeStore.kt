@@ -194,12 +194,15 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
             // GH-165: a removed sense is hidden like any removed content —
             // its navigation read answers the same NotFound an unknown id
             // answers, and the audit entry is what records the removal.
-            val senseStored = dsl.fetchCount(
-                senses.where(senses.ID.eq(request.senseId).and(senses.REMOVED_AT.isNull)),
-            ) > 0
-            if (!senseStored) {
-                return@translatingFailures StoredLookupResult.NotFound
-            }
+            // #353: the same locked read also carries the requested sense's
+            // own stored facts — its revision and gloss — so the projection
+            // answers what the sense is, not only what it points at.
+            val senseRow = dsl
+                .select(senses.REVISION, senses.GLOSS)
+                .from(senses)
+                .where(senses.ID.eq(request.senseId).and(senses.REMOVED_AT.isNull))
+                .fetchOne()
+                ?: return@translatingFailures StoredLookupResult.NotFound
 
             val candidates = dsl
                 .select(
@@ -219,7 +222,7 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
                 // GH-165: a removed target sense leaves every projection —
                 // public reads hide removed content.
                 .and(senses.REMOVED_AT.isNull)
-                .and(expressions.LANGUAGE.eq(request.targetLanguage))
+                .and(expressions.LANGUAGE.eq(request.targetLanguage.wireValue))
                 .fetch { record ->
                     CounterpartCandidate(
                         assertionId = record.get(assertions.ID),
@@ -236,6 +239,8 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
                     schemaVersion = CounterpartProjection.SCHEMA_VERSION,
                     senseId = request.senseId,
                     targetLanguage = request.targetLanguage,
+                    revision = checkNotNull(senseRow.get(senses.REVISION)) { "the stored sense carries no revision" },
+                    gloss = checkNotNull(senseRow.get(senses.GLOSS)) { "the stored sense carries no gloss" },
                     counterparts = CounterpartRanker.rank(candidates),
                 ),
             )

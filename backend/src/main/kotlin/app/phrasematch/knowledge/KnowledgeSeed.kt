@@ -119,10 +119,27 @@ data class KnowledgeSeed(
             requireNotBlank("expression key", expression.key)
             requireNotBlank("expression language \"${expression.key}\"", expression.language)
             requireNotBlank("expression display text \"${expression.key}\"", expression.displayText)
+            // #353: the projection contract bounds the display text at 160
+            // code points, so a seed that could never be served whole is
+            // refused at the import.
+            if (PhraseNormalization.codePointLength(expression.displayText) > DISPLAY_TEXT_MAX_CODE_POINTS) {
+                problems.add(
+                    "expression display text \"${expression.key}\" is ${PhraseNormalization.codePointLength(expression.displayText)} " +
+                        "code points; at most $DISPLAY_TEXT_MAX_CODE_POINTS are allowed",
+                )
+            }
             requireUnique("sense key of expression \"${expression.key}\"", expression.senses.map { it.key })
             expression.senses.forEach { sense ->
                 requireNotBlank("sense key \"${sense.key}\" of expression \"${expression.key}\"", sense.key)
                 requireNotBlank("gloss of sense \"${sense.key}\"", sense.gloss)
+                // #353: the projection contract bounds every gloss at 400
+                // code points, the same import gate applied to the sense text.
+                if (PhraseNormalization.codePointLength(sense.gloss) > GLOSS_MAX_CODE_POINTS) {
+                    problems.add(
+                        "gloss of sense \"${sense.key}\" of expression \"${expression.key}\" is ${PhraseNormalization.codePointLength(sense.gloss)} " +
+                            "code points; at most $GLOSS_MAX_CODE_POINTS are allowed",
+                    )
+                }
                 if (sense.meaningKnot !in knotKeys) {
                     problems.add("sense \"${sense.key}\" of expression \"${expression.key}\" names unknown meaning knot \"${sense.meaningKnot}\"")
                 }
@@ -163,6 +180,12 @@ data class KnowledgeSeed(
     }
 
     companion object {
+        /** The projection contract's display-text bound (#353). */
+        const val DISPLAY_TEXT_MAX_CODE_POINTS = 160
+
+        /** The projection contract's gloss bound (#353). */
+        const val GLOSS_MAX_CODE_POINTS = 400
+
         /** #108's controlled vocabulary for what an assertion claims. */
         val ASSERTION_KINDS = setOf("variant", "warning")
 

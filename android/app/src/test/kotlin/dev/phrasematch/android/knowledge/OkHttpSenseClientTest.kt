@@ -68,13 +68,16 @@ class OkHttpSenseClientTest {
         }
     """.trimIndent()
 
-    /** The #151 fixture body: the German projection the store serves for the
-     *  source sense, with the two de candidates in the served order. */
+    /** The #353 version-2 fixture body: the German projection the store
+     *  serves for the source sense, with the sense's stored revision and
+     *  gloss and the two de candidates in the served order. */
     private val fixtureBody: String = """
         {
-          "schemaVersion": 1,
+          "schemaVersion": 2,
           "senseId": "$sourceSense",
           "targetLanguage": "de",
+          "revision": 1,
+          "gloss": "to lead someone along a physical chain or path",
           "counterparts": [
             $counterpartA,
             $counterpartB
@@ -129,9 +132,14 @@ class OkHttpSenseClientTest {
         assertEquals("/pm/api/v2/senses/$sourceSense", recorded.url.encodedPath)
         assertEquals("de", recorded.url.queryParameter("targetLanguage"))
 
-        assertEquals(1, projection.schemaVersion)
+        assertEquals(2, projection.schemaVersion)
         assertEquals(sourceSense, projection.senseId)
         assertEquals("de", projection.targetLanguage)
+
+        // #353's version-2 additions: the requested sense's stored revision
+        // and gloss decode into the projection.
+        assertEquals(1, projection.revision)
+        assertEquals("to lead someone along a physical chain or path", projection.gloss)
 
         // The counterparts arrive in the fixture's order — array position is
         // rank — each carrying its stable directed edge and target sense id.
@@ -158,9 +166,11 @@ class OkHttpSenseClientTest {
     fun servedOrderIsPreservedEvenWhenNotIdAscending() = runBlocking {
         val descending = """
             {
-              "schemaVersion": 1,
+              "schemaVersion": 2,
               "senseId": "$sourceSense",
               "targetLanguage": "de",
+              "revision": 1,
+              "gloss": "to lead someone along a physical chain or path",
               "counterparts": [
                 $counterpartB,
                 $counterpartA
@@ -231,7 +241,7 @@ class OkHttpSenseClientTest {
      *  forward-compatible extra. */
     @Test
     fun unknownPropertyIsInvalid() = runBlocking {
-        val body = fixtureBody.replace("\"schemaVersion\": 1,", "\"schemaVersion\": 1,\n  \"extra\": true,")
+        val body = fixtureBody.replace("\"schemaVersion\": 2,", "\"schemaVersion\": 2,\n  \"extra\": true,")
         server.enqueue(projectionResponse(body))
 
         val failure = runCatching { client().sense(sourceSense, "de") }.exceptionOrNull()
@@ -248,21 +258,69 @@ class OkHttpSenseClientTest {
         assertSame(ClientFailure.InvalidResponse, failure)
     }
 
-    /** A shape this contract's version does not admit is refused. */
+    /** A shape this contract's version does not admit is refused — the
+     *  version-1 shape and any future version alike. */
     @Test
     fun futureSchemaVersionIsInvalid() = runBlocking {
-        val body = fixtureBody.replace("\"schemaVersion\": 1,", "\"schemaVersion\": 2,")
-        server.enqueue(projectionResponse(body))
+        for (version in listOf(1, 3)) {
+            val body = fixtureBody.replace("\"schemaVersion\": 2,", "\"schemaVersion\": $version,")
+            server.enqueue(projectionResponse(body))
 
-        val failure = runCatching { client().sense(sourceSense, "de") }.exceptionOrNull()
-        assertSame(ClientFailure.InvalidResponse, failure)
+            val failure = runCatching { client().sense(sourceSense, "de") }.exceptionOrNull()
+            assertSame(ClientFailure.InvalidResponse, failure)
+        }
     }
 
     /** A string-quoted schemaVersion is a type error: the contract types it
      *  an unquoted integer. */
     @Test
     fun quotedSchemaVersionIsInvalid() = runBlocking {
-        val body = fixtureBody.replace("\"schemaVersion\": 1,", "\"schemaVersion\": \"1\",")
+        val body = fixtureBody.replace("\"schemaVersion\": 2,", "\"schemaVersion\": \"2\",")
+        server.enqueue(projectionResponse(body))
+
+        val failure = runCatching { client().sense(sourceSense, "de") }.exceptionOrNull()
+        assertSame(ClientFailure.InvalidResponse, failure)
+    }
+
+    // ---- #353: the version-2 revision and gloss rules -----------------------------
+
+    /** The revision and gloss keys are required: a body without either is a
+     *  violation, not a defaulted document. */
+    @Test
+    fun missingRevisionOrGlossIsInvalid() = runBlocking {
+        for (key in listOf("\"revision\": 1,", "\"gloss\": \"to lead someone along a physical chain or path\",")) {
+            val body = fixtureBody.replace(key, "")
+            server.enqueue(projectionResponse(body))
+
+            val failure = runCatching { client().sense(sourceSense, "de") }.exceptionOrNull()
+            assertSame(ClientFailure.InvalidResponse, failure)
+        }
+    }
+
+    /** The revision is a strict unquoted integer with the schema's minimum:
+     *  a quoted revision and revision 0 are both violations. */
+    @Test
+    fun badRevisionIsInvalid() = runBlocking {
+        val cases = listOf(
+            fixtureBody.replace("\"revision\": 1,", "\"revision\": \"1\","),
+            fixtureBody.replace("\"revision\": 1,", "\"revision\": 0,"),
+        )
+        for (body in cases) {
+            server.enqueue(projectionResponse(body))
+
+            val failure = runCatching { client().sense(sourceSense, "de") }.exceptionOrNull()
+            assertSame(ClientFailure.InvalidResponse, failure)
+        }
+    }
+
+    /** The sense gloss is bound like every other note: an empty gloss is a
+     *  violation. */
+    @Test
+    fun emptyGlossIsInvalid() = runBlocking {
+        val body = fixtureBody.replace(
+            "\"gloss\": \"to lead someone along a physical chain or path\",",
+            "\"gloss\": \"\",",
+        )
         server.enqueue(projectionResponse(body))
 
         val failure = runCatching { client().sense(sourceSense, "de") }.exceptionOrNull()
