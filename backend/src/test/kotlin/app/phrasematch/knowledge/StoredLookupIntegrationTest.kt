@@ -288,27 +288,36 @@ class StoredLookupIntegrationTest {
      * stable directed edge id — carries neither the English candidate nor
      * the unreviewed de candidate, and answers with the version-2 contract
      * carrying the requested sense's *stored* revision and gloss (#353).
-     * The body itself is validated against the published schema inside
+     * The sense is first edited to revision 2 with a distinct gloss, so the
+     * served values are its current ones, not the seeded defaults. The body
+     * itself is validated against the published schema inside
      * [senseNavigation].
      */
     @Test
     fun germanRequestReturnsThePinnedRankedIdsAndNoEnglishCandidate() {
+        // #353: the requested sense is edited before the GET — revision 2
+        // with a distinct gloss — so the served values are the sense's
+        // *current* stored facts, not the seeded defaults.
+        val editedGloss = "to lead someone along a chain by its links"
+        val editedRows = jdbc.update(
+            "UPDATE senses SET revision = 2, gloss = ? WHERE id = ?",
+            editedGloss,
+            sourceSenseId,
+        )
+        assertEquals(1, editedRows) { "the edit landed on the requested sense's row" }
+
         val body = senseNavigation(sourceSenseId, "de")
 
         assertEquals(2, body.path("schemaVersion").asInt()) { "the projection is the version-2 contract" }
         assertEquals(sourceSenseId.toString(), body.path("senseId").asText())
         assertEquals("de", body.path("targetLanguage").asText())
 
-        // #353: the revision and gloss are the sense's own stored facts —
-        // compared against the row itself, not a fixture constant, so the
-        // assertion cannot pass on a hand-written projection.
-        val stored = checkNotNull(
-            jdbc.queryForMap("SELECT revision, gloss FROM senses WHERE id = ?", sourceSenseId),
-        ) { "the fixture stored no row for the requested sense" }
-        assertEquals(stored["revision"] as Long, body.path("revision").asLong()) { "the served revision is the stored one" }
-        assertEquals(stored["gloss"] as String, body.path("gloss").asText()) { "the served gloss is the stored one" }
+        // #353: the served revision and gloss are the edited values — not
+        // the seeded ones — so a projection pinned at revision 1 and the
+        // seeded gloss cannot pass.
+        assertEquals(2L, body.path("revision").asLong()) { "the served revision is the current stored one" }
+        assertEquals(editedGloss, body.path("gloss").asText()) { "the served gloss is the current stored one" }
         assertTrue(body.path("revision").isNumber, "the revision travels as a JSON number")
-        assertTrue(body.path("revision").asLong() >= 1L, "the stored revision is at least 1")
 
         val counterparts = body.path("counterparts")
         assertEquals(2, counterparts.size(), "exactly the two accepted de candidates are served")

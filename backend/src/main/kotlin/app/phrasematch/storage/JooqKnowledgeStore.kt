@@ -214,9 +214,9 @@ class JooqKnowledgeStore(dataSource: DataSource) : StoredLookupPort, SenseModera
             // GH-165: a removed sense is hidden like any removed content —
             // its navigation read answers the same NotFound an unknown id
             // answers, and the audit entry is what records the removal.
-            // #353: the same locked read also carries the requested sense's
-            // own stored facts — its revision and gloss — so the projection
-            // answers what the sense is, not only what it points at.
+            // #353: this select reads the requested sense's revision and
+            // gloss together, so the projection answers what the sense is,
+            // not only what it points at.
             val senseRow = dsl
                 .select(senses.REVISION, senses.GLOSS)
                 .from(senses)
