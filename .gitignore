@@ -26,5 +26,9 @@ DerivedData/
 xcuserdata/
 /ios/**/*.mobileprovision
 /ios/**/*.provisionprofile
+.lw
 __pycache__/
 *.pyc
+node_modules/
+/web/e2e/test-results/
+/web/e2e/playwright-report/
