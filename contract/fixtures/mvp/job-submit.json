@@ -1,0 +1,10 @@
+{
+  "jobId": "0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4",
+  "status": "queued",
+  "attempt": 0,
+  "createdAt": "2026-12-20T12:00:00Z",
+  "updatedAt": "2026-12-20T12:00:00Z",
+  "terminalAt": null,
+  "result": null,
+  "error": null
+}

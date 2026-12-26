@@ -1,0 +1,15 @@
+: job-error.sse — a typed failure of the durable lookup job (docs/plan/mvp-lookup-job-contract.md §5, §9). Event order: accepted -> progress generating -> lookup_error. Terminal event: lookup_error. Exactly one terminal event. The provisional display must be cleared when lookup_error arrives.
+: Frame rule: each frame is one "id:" line, one "event:" line and one "data:" line (a single UTF-8 JSON object on one line), followed by a blank line. Event ids are 1, 2, 3 ... with no gap. ": " lines are SSE comments; a client must ignore them anywhere.
+: The accepted frame carries the job's jobId, which equals job-submit.json's jobId. The lookup_error data line is byte-identical to the lookup_error frame of fixtures/wire/error.sse.
+id: 1
+event: accepted
+data: {"jobId":"0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4"}
+
+id: 2
+event: progress
+data: {"phase":"generating","attempt":1}
+
+id: 3
+event: lookup_error
+data: {"code":"unsupported_phrase","message":"Phrase is not in the seed data — no provider output was available for it.","retryable":false}
+

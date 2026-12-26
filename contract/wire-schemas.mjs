@@ -62,11 +62,25 @@ export const WIRE_SCHEMAS = {
       },
     },
   },
+  // The lookup job contract (docs/plan/mvp-lookup-job-contract.md §5) replaces
+  // the request-tied requestId with the durable jobId, but the old request
+  // stream keeps sending requestId: accepted is closed to exactly one of the
+  // two, so a stream can never carry both or neither.
   accepted: {
-    type: "object",
-    additionalProperties: false,
-    required: ["requestId"],
-    properties: { requestId: uuidString },
+    oneOf: [
+      {
+        type: "object",
+        additionalProperties: false,
+        required: ["requestId"],
+        properties: { requestId: uuidString },
+      },
+      {
+        type: "object",
+        additionalProperties: false,
+        required: ["jobId"],
+        properties: { jobId: uuidString },
+      },
+    ],
   },
   preview: {
     type: "object",
@@ -102,6 +116,7 @@ export const WIRE_SCHEMAS = {
           "provider_timeout",
           "provider_unavailable",
           "storage_failure",
+          "provider_uncertain",
         ],
       },
       message: { type: "string", minLength: 1, maxLength: 500 },
@@ -125,10 +140,17 @@ export const WIRE_SCHEMAS = {
           "precondition_required",
           "busy",
           "storage_failure",
+          "lookup_in_progress",
         ],
       },
       message: { type: "string", minLength: 1, maxLength: 500 },
       retryable: { type: "boolean" },
+      // Optional, and only meaningful with code "lookup_in_progress": the
+      // active job's id, present only when that job belongs to the caller's
+      // own device token (mvp-lookup-job-contract §3, §8). The object stays
+      // closed; jobId is optional, so the envelope validates with and
+      // without it.
+      jobId: uuidString,
     },
   },
   historyPage: {

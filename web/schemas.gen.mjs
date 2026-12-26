@@ -326,17 +326,34 @@ export const WIRE_SCHEMAS = {
     }
   },
   "accepted": {
-    "type": "object",
-    "additionalProperties": false,
-    "required": [
-      "requestId"
-    ],
-    "properties": {
-      "requestId": {
-        "type": "string",
-        "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    "oneOf": [
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requestId"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "jobId"
+        ],
+        "properties": {
+          "jobId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+          }
+        }
       }
-    }
+    ]
   },
   "preview": {
     "type": "object",
@@ -400,7 +417,8 @@ export const WIRE_SCHEMAS = {
           "busy",
           "provider_timeout",
           "provider_unavailable",
-          "storage_failure"
+          "storage_failure",
+          "provider_uncertain"
         ]
       },
       "message": {
@@ -433,7 +451,8 @@ export const WIRE_SCHEMAS = {
           "unsupported_media_type",
           "precondition_required",
           "busy",
-          "storage_failure"
+          "storage_failure",
+          "lookup_in_progress"
         ]
       },
       "message": {
@@ -443,6 +462,10 @@ export const WIRE_SCHEMAS = {
       },
       "retryable": {
         "type": "boolean"
+      },
+      "jobId": {
+        "type": "string",
+        "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
       }
     }
   },
