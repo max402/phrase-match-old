@@ -23,9 +23,10 @@ import org.springframework.dao.DataAccessException
  * key, its target selection) is derived from the row that claim fenced, and the
  * provider and persistence transactions the pipeline opens are its own, outside any
  * transaction the worker holds. [GenerationPipeline.process] already runs exactly
- * this work from a `(claim, admission record)` pair; the generation service that
- * lands in a separate ticket adapts it to this single-argument port. [LookupJobWorker]
- * is written against the port so the worker and the pipeline can land independently.
+ * this work from a `(claim, admission record)` pair; [PipelineJobProcessor] is the
+ * adapter that ports it to this single-argument call, taking the admission record
+ * from [LookupJobStore.readAdmittedWork]. [LookupJobWorker] is written against the
+ * port so the worker and the pipeline can land independently.
  *
  * The returned [JobExecutionOutcome] is the job's durable state after the call — a
  * committed outcome, or a [JobExecutionOutcome.StorageFailure] that left the claim
@@ -84,7 +85,9 @@ fun interface JobProcessor {
  * otherwise lose its claim mid-flight). The scheduler starts and stops with the
  * component's lifecycle; `phrasematch.lookup-worker.enabled` selects whether the
  * bean exists at all, and it defaults off because a *live* provider must not run
- * under this worker until §7's dispatch/outcome records and lease renewal land.
+ * under this worker until §7's dispatch/outcome records and lease renewal land — and
+ * enabling it while an ordinary live provider is selected is refused at startup by
+ * [LookupWorkerConfiguration] rather than quietly preferred.
  */
 class LookupJobWorker internal constructor(
     private val jobStore: LookupJobStore,

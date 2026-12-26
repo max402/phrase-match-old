@@ -898,6 +898,9 @@ class GenerationPipelineIntegrationTest {
         override fun claimNext(now: Instant): JobClaim? =
             delegate.claimNext(now)
 
+        override fun readAdmittedWork(jobId: UUID): JobWork? =
+            delegate.readAdmittedWork(jobId)
+
         override fun append(claim: JobClaim, event: LookupJobEventData): AppendEventResult {
             appends += 1
             throw DataAccessResourceFailureException("storage refused the append")

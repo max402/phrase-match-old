@@ -1,10 +1,6 @@
 package app.phrasematch.lookup
 
-import app.phrasematch.domain.LookupRequest
-import app.phrasematch.domain.SourceLanguage
-import app.phrasematch.domain.TargetLanguage
-import app.phrasematch.identity.LookupOwnerId
-import java.util.UUID
+import app.phrasematch.provider.KnowledgeProviderConfiguration
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.context.annotation.Condition
@@ -12,8 +8,6 @@ import org.springframework.context.annotation.ConditionContext
 import org.springframework.context.annotation.Conditional
 import org.springframework.core.env.Environment
 import org.springframework.core.type.AnnotatedTypeMetadata
-import org.springframework.jdbc.core.JdbcTemplate
-import org.springframework.jdbc.core.RowMapper
 
 /**
  * GH-169: the wiring for the bounded job worker — the [LookupJobWorker] bean and the
@@ -30,17 +24,32 @@ import org.springframework.jdbc.core.RowMapper
  * is also what keeps a development or test start free of a background claimer racing
  * its own admitted rows.
  *
+ * While those prerequisites are missing the worker refuses to be wired beside that
+ * adapter rather than quietly overriding it: [lookupJobWorker] checks the live
+ * provider's own selection rule ([ordinaryLiveProviderSelected], the rule
+ * [app.phrasematch.provider.OrdinaryLiveProviderCondition] applies) and fails the
+ * start when the worker is enabled and any `phrasematch.provider.live.*` setting is
+ * set. A slow live call would otherwise occupy the worker beyond its lease and lose
+ * its result at the commit, and nothing settles such a job without a second paid call.
+ * The fixture provider — every one of those settings blank, the shipped default —
+ * leaves the worker free to start when it is enabled.
+ *
  * The two beans carry the approved operation deadline through the [JobClaim] they
  * pass to the pipeline: the claim is issued by [LookupJobStore.claimNext] on the
  * injected clock, so its lease expiry is the operation deadline and its token fences
  * every write the pipeline makes. [PipelineJobProcessor] reads the claimed row's own
- * admission record — the pair [GenerationPipeline] needs and the ledger's claim does
- * not return — and hands the job to the pipeline outside any transaction of its own.
+ * admission record through [LookupJobStore.readAdmittedWork] — the pair
+ * [GenerationPipeline] needs and the ledger's claim does not return — and hands the
+ * job to the pipeline outside any transaction of its own.
  */
 @Configuration(proxyBeanMethods = false)
 class LookupWorkerConfiguration {
 
-    /** The worker bean: present only when the worker is enabled, so its lifecycle never runs by default. */
+    /**
+     * The worker bean: present only when the worker is enabled, so its lifecycle
+     * never runs by default, and refused when the ordinary live provider is selected
+     * alongside it — see this class's documentation for the precondition.
+     */
     @Bean
     @Conditional(LookupWorkerEnabledCondition::class)
     fun lookupJobWorker(
@@ -48,17 +57,38 @@ class LookupWorkerConfiguration {
         commit: JobResultCommit,
         processor: JobProcessor,
         clock: java.time.Clock,
-    ): LookupJobWorker = LookupJobWorker(jobStore, commit, processor, clock)
+        environment: Environment,
+    ): LookupJobWorker {
+        check(!ordinaryLiveProviderSelected(environment)) {
+            "the lookup job worker cannot run while an ordinary live provider is selected, because §7's " +
+                "dispatch/outcome records and lease renewal do not exist yet — leave every " +
+                "phrasematch.provider.live.* setting blank or set phrasematch.lookup-worker.enabled=false"
+        }
+        return LookupJobWorker(jobStore, commit, processor, clock)
+    }
 
     /** The processing port: [GenerationPipeline] adapted to the worker's single-argument claim call. */
     @Bean
     @Conditional(LookupWorkerEnabledCondition::class)
-    fun pipelineJobProcessor(pipeline: GenerationPipeline, jdbc: JdbcTemplate): JobProcessor =
-        PipelineJobProcessor(pipeline, jdbc)
+    fun pipelineJobProcessor(pipeline: GenerationPipeline, jobStore: LookupJobStore): JobProcessor =
+        PipelineJobProcessor(pipeline, jobStore)
 
     companion object {
         /** The setting that selects whether the worker beans exist at all; default off. */
         internal const val ENABLED_PROPERTY = "phrasematch.lookup-worker.enabled"
+
+        /**
+         * Whether the ordinary live provider is the selected one: exactly the rule
+         * [app.phrasematch.provider.OrdinaryLiveProviderCondition] applies, over
+         * #168's five `phrasematch.provider.live.*` settings — any one of them
+         * non-blank selects it, all blank is the fixture provider. The worker's own
+         * guard reads this so the two selections can never disagree about what the
+         * environment says.
+         */
+        internal fun ordinaryLiveProviderSelected(environment: Environment): Boolean =
+            KnowledgeProviderConfiguration.LIVE_PROPERTY_NAMES.any { name ->
+                !environment.getProperty(name).isNullOrBlank()
+            }
     }
 }
 
@@ -71,47 +101,20 @@ class LookupWorkerEnabledCondition : Condition {
 /**
  * The [JobProcessor] the worker runs claimed jobs through: it reads the claimed job's
  * admission record — the owner and the request [GenerationPipeline] needs but
- * [LookupJobStore.claimNext] does not return — and drives the pipeline with the claim
- * that fenced the row. The read is a single statement outside any pipeline
+ * [LookupJobStore.claimNext] does not return — through the ledger's own
+ * [LookupJobStore.readAdmittedWork], and drives the pipeline with the claim that
+ * fenced the row. The read is the ledger's single statement outside any pipeline
  * transaction, and the pipeline opens its own transactions from there, so no provider
  * or persistence call is nested inside another. A claimed row that is gone before the
  * read is a storage failure the claim can survive; §7's sweep re-drives it.
  */
-private class PipelineJobProcessor(
+internal class PipelineJobProcessor(
     private val pipeline: GenerationPipeline,
-    private val jdbc: JdbcTemplate,
+    private val jobStore: LookupJobStore,
 ) : JobProcessor {
 
     override fun process(claim: JobClaim): JobExecutionOutcome {
-        val work = jdbc.query(
-            "SELECT owner_id, phrase, source_language, target_languages FROM lookup_jobs WHERE id = ?",
-            JOB_WORK_MAPPER,
-            claim.jobId,
-        ).singleOrNull() ?: return JobExecutionOutcome.StorageFailure
+        val work = jobStore.readAdmittedWork(claim.jobId) ?: return JobExecutionOutcome.StorageFailure
         return pipeline.process(claim, work)
-    }
-
-    private companion object {
-        private val JOB_WORK_MAPPER: RowMapper<JobWork> = RowMapper { rs, _ ->
-            val sourceWire = rs.getString("source_language")
-            val targetWire = (rs.getArray("target_languages")?.array as? Array<Any>) ?: emptyArray()
-            val targets = targetWire.map { targetOf(it.toString()) }
-            JobWork(
-                owner = LookupOwnerId(rs.getObject("owner_id", UUID::class.java)),
-                request = LookupRequest(
-                    phrase = rs.getString("phrase"),
-                    sourceLanguage = sourceOf(sourceWire),
-                    targetLanguages = targets,
-                ),
-            )
-        }
-
-        private fun sourceOf(wire: String): SourceLanguage =
-            SourceLanguage.entries.firstOrNull { it.wireValue == wire }
-                ?: error("job row carries unknown source language \"$wire\"")
-
-        private fun targetOf(wire: String): TargetLanguage =
-            TargetLanguage.entries.firstOrNull { it.wireValue == wire }
-                ?: error("job row carries unknown target language \"$wire\"")
     }
 }

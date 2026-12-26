@@ -139,11 +139,12 @@ class GenerationPipeline internal constructor(
 
     /**
      * Run the job [claim] holds to its terminal outcome. [job] is the claimed
-     * job's admission record — the worker's copy of the job row's owner and
-     * request, which [app.phrasematch.lookup.LookupJobStore.claimNext] does not
-     * return and no ledger method reads back for the caller. The returned
-     * [JobExecutionOutcome] is what the job's durable state now says, except
-     * [JobExecutionOutcome.StorageFailure], where it says nothing yet.
+     * job's admission record — the job row's own owner and request, which the
+     * worker reads back through [LookupJobStore.readAdmittedWork] because
+     * [app.phrasematch.lookup.LookupJobStore.claimNext] answers the [JobClaim]
+     * alone. The returned [JobExecutionOutcome] is what the job's durable state
+     * now says, except [JobExecutionOutcome.StorageFailure], where it says
+     * nothing yet.
      */
     fun process(claim: JobClaim, job: JobWork): JobExecutionOutcome {
         val startedAt = nanoTime()
@@ -516,10 +517,10 @@ class GenerationPipeline internal constructor(
  * The claimed job's admission record — what the worker read from the job row
  * (#153's `lookup_jobs`): the owner the job was admitted under and the request
  * it was admitted with. [LookupJobStore.claimNext] returns the [JobClaim]
- * alone, and no ledger method reads the request back for the caller, so the
- * worker that holds the claim hands the pipeline the row's own values with it;
- * the commit's fence and history row are written from the job row itself, not
- * from this value, so a mismatch here cannot misrecord the attempt.
+ * alone, so the worker takes this pair from [LookupJobStore.readAdmittedWork]
+ * and hands it to [GenerationPipeline.process] beside the claim; the commit's
+ * fence and history row are written from the job row itself, not from this
+ * value, so a mismatch here cannot misrecord the attempt.
  */
 data class JobWork(
     val owner: LookupOwnerId,
