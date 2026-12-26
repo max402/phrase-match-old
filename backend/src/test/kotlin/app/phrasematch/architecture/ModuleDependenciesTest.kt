@@ -357,8 +357,8 @@ class ModuleDependenciesTest {
         private const val LOOKUP_TREE = "lookup"
 
         /**
-         * The package tree a class belongs to, or null for classes outside
-         * the five trees (the root composition package).
+         * The package tree a class belongs to, or null for names outside
+         * the trees listed in [TREES].
          */
         private fun treeOf(fullName: String): String? = TREES.firstOrNull { tree ->
             val prefix = "$ROOT_PACKAGE.$tree"

@@ -2,6 +2,7 @@ package app.phrasematch.storage
 
 import app.phrasematch.knowledge.KnowledgeSeed
 import app.phrasematch.knowledge.SeedEvidence
+import app.phrasematch.knowledge.SeedMeaningKnot
 import app.phrasematch.knowledge.SeedSenseRef
 import app.phrasematch.knowledge.seedAssertionId
 import app.phrasematch.knowledge.seedExpressionId
@@ -396,8 +397,10 @@ class KnowledgeStoreIntegrationTest {
     fun changedKindFailsTheWholeImport() {
         knowledgeStore.importSeed(directedSeed())
 
+        val newKnot = SeedMeaningKnot("synthetic:knot-rollback", "a new meaning knot")
         val contradicting = directedSeed().let { seed ->
             seed.copy(
+                meaningKnots = seed.meaningKnots + newKnot,
                 directedAssertions = seed.directedAssertions.map {
                     it.copy(
                         kind = "warning",
@@ -408,6 +411,13 @@ class KnowledgeStoreIntegrationTest {
         }
 
         assertThrows<IllegalStateException> { knowledgeStore.importSeed(contradicting) }
+
+        val storedNewKnot = jdbc.queryForObject(
+            "SELECT count(*) FROM meaning_knots WHERE knot_key = ?",
+            Int::class.java,
+            newKnot.key,
+        )
+        assertEquals(0, storedNewKnot) { "the knot inserted before the conflict must roll back" }
 
         val stored = jdbc.queryForList(
             "SELECT kind, review_status FROM directed_assertions",
