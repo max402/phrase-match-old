@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.phrasematch.android.R
+import dev.phrasematch.android.contract.PhraseKey
 import dev.phrasematch.android.ui.FailureMessage
 
 // The proposal section of one opened sense (#264, part of #4): the
@@ -57,6 +58,9 @@ import dev.phrasematch.android.ui.FailureMessage
 // on screen under a failure so the writer never retypes what the server
 // refused.
 
+/** The merged route's ceiling on a proposed label, in Unicode code points. */
+private const val MAX_LABEL_CODE_POINTS = 200
+
 /** Renders one sense's proposal section: the `proposal.open` action, and
  *  behind it the correction form over [state]. */
 @Composable
@@ -81,10 +85,17 @@ fun ProposalSection(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Counted as the backend counts it: code points after trimming.
+        val labelLength = PhraseKey.codePointLength(state.label.trim())
+
         OutlinedTextField(
             value = state.label,
             onValueChange = onLabelChange,
             label = { Text(stringResource(R.string.proposal_label)) },
+            // The prefilled gloss can be longer than the route accepts, so
+            // the field states the limit before a submit is refused.
+            supportingText = { Text("$labelLength/$MAX_LABEL_CODE_POINTS") },
+            isError = labelLength > MAX_LABEL_CODE_POINTS,
             singleLine = true,
             enabled = !state.submitting,
             modifier = Modifier
