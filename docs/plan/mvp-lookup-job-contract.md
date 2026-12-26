@@ -66,6 +66,23 @@ Required headers:
   collide on it. Missing it is `400` with
   `{"code":"missing_idempotency_key","message":"Idempotency-Key header is required.","retryable":false}`.
 
+Optional header (#297):
+
+- `X-Session-Credential: <account session credential>` — a signed-in writer's account session
+  credential, read exactly as the session routes read one. When the header is present it must name
+  a **current account session**: a credential that resolves to a session whose principal `google_accounts`
+  carries. An unknown credential, an expired one, or one that resolves to an anonymous (non-account)
+  session is refused `401 {"code":"unauthorized","message":"The X-Session-Credential header must name a current account session credential.","retryable":false}`
+  before admission — no job, no events, and the `Idempotency-Key` stays unused. When the header is
+  present and valid, the job stores that account's `principal_id` beside the device-token owner it
+  already carries, and the job's one `lookup_history` row takes the same owner, so a signed-in
+  writer's lookups come back from the server as the account's. When the header is absent or its
+  value is blank, the job and its history row are owned by the device-token digest alone:
+  `lookup_jobs.principal_id` stays null, while `lookup_history.principal_id` holds the version-8
+  owner id derived from the device token, which is the value sign-in attachment must match on.
+  Attaching those digest-owned rows to an account at sign-in is a separate ticket. The credential
+  is used to resolve the principal and is never stored.
+
 ### Idempotency scope
 
 The key is scoped to the caller and this route — the triple (device token, route
@@ -74,7 +91,9 @@ until that job is purged with its replay data 24 hours after its terminal event 
 window the key always resolves to the same job. After the purge the same string is a fresh key and creates a new job.
 A resubmission after a terminal failure therefore uses a **new** key; the old key keeps pointing
 at the failed job until the purge, so a blind retry of the original request replays the failure
-instead of silently starting a second provider call.
+instead of silently starting a second provider call. An idempotent replay keeps the first submit's
+owner (#297): a replay writes nothing, so it never rewrites the job's stored `principal_id` or
+device-token owner, whatever credential the replaying submit presents.
 
 ### Equivalent-request comparison
 
@@ -189,6 +208,7 @@ Examples:
 | Unknown key, and the active job for that canonical lookup key belongs to another device token. | `409 {"code":"lookup_in_progress","message":"A lookup job for this phrase is already running.","retryable":true}` with **no** `jobId`, because naming it would leak a job this caller cannot reach. The caller waits and resubmits with a new key; the stored card then answers it as a stored hit. |
 | Invalid body or missing `Idempotency-Key`. | `400`, §8 envelope; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | Missing `Authorization`. | `401 {"code":"job_unauthorized",…}`, §4 — no job, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
+| `X-Session-Credential` present but not a current account session. | `401 {"code":"unauthorized",…}`, §3 — no job, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | Overload (queue full; refused before admission). | `503 {"code":"busy",…,"retryable":true}`. No job, no events, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | Storage failure: the admission transaction rolls back. | `503 {"code":"storage_failure",…,"retryable":true}`. No job, no events, key unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 
@@ -201,6 +221,12 @@ with the idempotency-key binding and with the tombstone (§6) — so a copied da
 presented as the token. An installation owns exactly the jobs whose stored digest matches the token
 it presents; no accounts are needed. An installation that loses the token loses access to its own
 jobs, which age out like anyone else's, and simply generates a new one.
+
+**Account ownership (#297).** A job submitted under a valid `X-Session-Credential` (§3) additionally
+carries that account's `principal_id`, and its history row is scoped to the account as well, so a
+signed-in writer gets those lookups back from the server. The ordered check below is unchanged and
+still runs on the device token alone — the account is an owner recorded beside it, not a second way
+to read a job — and an anonymous submit leaves the job's account `principal_id` null.
 
 **One ordered check, shared by this status route and the replay route (§5), where `token` means
 the device token that submitted the job.** Evaluate in this order and stop at the first match;
@@ -418,6 +444,7 @@ events on the admitted job (§5). Codes, with their statuses:
 | `idempotency_conflict` | 409 | false | Reuse of a key already bound to this device token and route, with a changed request (§3). |
 | `forbidden_origin` | 403 | false | Host or Origin refused by the existing loopback guard, as in the current lookup contract (poc-plan §4). Runs before the device-token checks. |
 | `job_unauthorized` | 401 | false | Missing `Authorization` device token on submit, status or replay; first access check after the guard (§4). At submit it creates no job and leaves the key unused. |
+| `unauthorized` | 401 | false | Submit whose `X-Session-Credential` is not a current account session (§3). No job is created and the key stays unused; one history row only when `phrase` is a valid 1–160 code-point string (§3 History). |
 | `job_forbidden` | 403 | false | Owner device token that does not match this job — a token from another installation, a mistyped token, any token against an unknown ID, or a token that does not match a purged tombstone. The only answer for those cases, so the routes leak no existence and never use `404`. A matching token on a purged job is `job_expired` (`410`). |
 | `job_expired` | 410 | false | Purged job whose device token digest matched the tombstone (§6). |
 | `rate_limited` | 429 | true | Submit over the rate limit, refused before admission: no job, no events, key unused (§3), one history row only when `phrase` is a valid 1–160 code-point string (§3 History). The rate-limit implementation itself is out of scope for this document; the row fixes the code and its history outcome so history and clients agree. |

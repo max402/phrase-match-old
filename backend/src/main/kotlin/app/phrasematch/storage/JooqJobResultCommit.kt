@@ -192,7 +192,7 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
      * another transaction was still committing, not a guess about an in-flight one.
      */
     private fun fencedJob(tx: DSLContext, claim: JobClaim): ClaimedJob? =
-        tx.select(jobs.PHRASE, jobs.SOURCE_LANGUAGE, jobs.NORMALIZED_PHRASE, jobs.OWNER_ID, jobs.CREATED_AT)
+        tx.select(jobs.PHRASE, jobs.SOURCE_LANGUAGE, jobs.NORMALIZED_PHRASE, jobs.OWNER_ID, jobs.PRINCIPAL_ID, jobs.CREATED_AT)
             .from(jobs)
             .where(jobs.ID.eq(claim.jobId))
             .and(jobs.STATUS.eq(LookupJobStatus.RUNNING.wireValue))
@@ -205,7 +205,10 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
                     submittedPhrase = row[jobs.PHRASE],
                     sourceLanguage = row[jobs.SOURCE_LANGUAGE],
                     normalizedPhrase = row[jobs.NORMALIZED_PHRASE],
-                    principalId = row[jobs.OWNER_ID],
+                    // #297: the job's owner is the account it was submitted under
+                    // when it carries one, and the device-token owner otherwise —
+                    // the history row takes whichever the job row holds.
+                    principalId = row[jobs.PRINCIPAL_ID] ?: row[jobs.OWNER_ID],
                     submittedAt = row[jobs.CREATED_AT],
                 )
             }
@@ -509,9 +512,11 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
     /**
      * The fenced job row, in the four forms this commit needs it: the attempt as
      * submitted (its phrase and source language), its canonical lookup key (what a
-     * submission must match), its owner (what the history row is scoped to), and its
-     * submitted time — `created_at`, the instant §3's History writes to
-     * `looked_up_at` and which [fencedJob] reads with the row it locks.
+     * submission must match), its owner — the account `principal_id` when the job
+     * carries one and the device-token `owner_id` otherwise (#297), which is what
+     * the history row is scoped to — and its submitted time: `created_at`, the
+     * instant §3's History writes to `looked_up_at` and which [fencedJob] reads
+     * with the row it locks.
      */
     private data class ClaimedJob(
         val submittedPhrase: String,

@@ -138,7 +138,7 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
      */
     private val activeJobStatuses = listOf(LookupJobStatus.QUEUED, LookupJobStatus.RUNNING).map { it.wireValue }
 
-    override fun submit(owner: LookupOwnerId, key: String, request: LookupRequest): SubmitJobResult {
+    override fun submit(owner: LookupOwnerId, key: String, request: LookupRequest, accountPrincipal: UUID?): SubmitJobResult {
         val keyLength = PhraseNormalization.codePointLength(key)
         require(keyLength in 1..LookupJobStore.MAX_KEY_CODE_POINTS) {
             "idempotency key must be 1-${LookupJobStore.MAX_KEY_CODE_POINTS} characters, got $keyLength"
@@ -154,7 +154,7 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
             var attemptsRun = 0
             while (admitted == null && attemptsRun < MAX_ADMISSION_ATTEMPTS) {
                 attemptsRun++
-                admitted = admit(Admission(owner, key, request, normalizedPhrase, digest, UUID.randomUUID()))
+                admitted = admit(Admission(owner, accountPrincipal, key, request, normalizedPhrase, digest, UUID.randomUUID()))
             }
             // The only way here is the race [admit] describes: every attempt was
             // refused by a job that had already stopped being live by the time that
@@ -192,6 +192,10 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
             val inserted = tx.insertInto(jobs)
                 .set(jobs.ID, admission.jobId)
                 .set(jobs.OWNER_ID, admission.owner.value)
+                // #297: the account behind a signed-in submit, or null for an
+                // anonymous one — the device-token owner above is stored either
+                // way, and a replay never rewrites either column.
+                .set(jobs.PRINCIPAL_ID, admission.accountPrincipal)
                 .set(jobs.IDEMPOTENCY_KEY, admission.key)
                 .set(jobs.PHRASE, admission.request.phrase)
                 .set(jobs.NORMALIZED_PHRASE, admission.normalizedPhrase)
@@ -515,12 +519,14 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
     /**
      * One admission attempt: everything §3's Admission writes, in both forms the
      * table wants it — [request] as submitted, and the canonical values derived from
-     * it ([normalizedPhrase] and [digest]) — plus the id this attempt would insert, so
-     * a retried admission is a whole new unit of work over a row of its own rather
-     * than a second look at a row it already failed on.
+     * it ([normalizedPhrase] and [digest]) — plus #297's [accountPrincipal], the
+     * account behind a signed-in submit or null for an anonymous one, plus the id
+     * this attempt would insert, so a retried admission is a whole new unit of work
+     * over a row of its own rather than a second look at a row it already failed on.
      */
     private data class Admission(
         val owner: LookupOwnerId,
+        val accountPrincipal: UUID?,
         val key: String,
         val request: LookupRequest,
         val normalizedPhrase: String,

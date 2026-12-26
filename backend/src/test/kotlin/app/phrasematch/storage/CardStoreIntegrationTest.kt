@@ -223,6 +223,9 @@ class CardStoreIntegrationTest {
                 // #352: and the meaning-knot-key migration, which re-keys a
                 // knot's uniqueness from its label to its own key.
                 listOf("17", "meaning knot key", true),
+                // #297: and the lookup-job account migration, which adds the
+                // nullable account principal a signed-in submit stores.
+                listOf("18", "lookup job account", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }

@@ -892,8 +892,8 @@ class GenerationPipelineIntegrationTest {
         var appends: Int = 0
             private set
 
-        override fun submit(owner: LookupOwnerId, key: String, request: LookupRequest): SubmitJobResult =
-            delegate.submit(owner, key, request)
+        override fun submit(owner: LookupOwnerId, key: String, request: LookupRequest, accountPrincipal: UUID?): SubmitJobResult =
+            delegate.submit(owner, key, request, accountPrincipal)
 
         override fun claimNext(now: Instant): JobClaim? =
             delegate.claimNext(now)
