@@ -137,8 +137,8 @@ internal class JsonExchange(
 
     /** The envelope error when the failure body carries one this contract
      *  recognizes. A redirect, an empty body, or a code outside the
-     *  envelopeError set (such as `unauthorized` or `terms_required`) carries
-     *  no decodable error; the status alone is the verdict. */
+     *  envelopeError set (such as `unauthorized`) carries no decodable
+     *  error; the status alone is the verdict. */
     private fun decodeError(text: String): ApiError? = try {
         WireJson.decodeError(text)
     } catch (failure: Exception) {

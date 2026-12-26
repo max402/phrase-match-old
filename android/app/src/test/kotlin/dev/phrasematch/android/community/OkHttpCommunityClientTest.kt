@@ -37,9 +37,10 @@ import org.junit.Test
 // bodies the routes require; AC2 — thread decodes the comments in the
 // server's order and keeps nextBefore; AC3 — a 401 invalidates the credential
 // the request used (the store's read-then-clear trace and the Anonymous
-// state) and makes no second request. The `unauthorized` and
-// `terms_required` codes stay outside the envelopeError decoding, so those
-// refusals are classified by their HTTP status; plus the wrong-status and
+// state) and makes no second request. The `unauthorized` code stays outside
+// the envelopeError decoding, so that refusal is classified by its HTTP
+// status, while `terms_required` is in the set (GH-381): the terms refusal
+// arrives with its decoded envelope beside the 403; plus the wrong-status and
 // unknown-field strictness and a recognized envelope code riding along on a
 // non-success status. The report route (GH-265) is covered by
 // reportSendsTargetAndReason and repeatedReportIsSuccess: one authenticated
@@ -358,8 +359,9 @@ class OkHttpCommunityClientTest {
 
     @Test
     fun termsRequiredIsAHttp403AndKeepsTheSession() = runBlocking {
-        // `terms_required` is not in the envelopeError set either, so the 403
-        // is classified by its status — and only a 401 clears the credential.
+        // `terms_required` is in the envelopeError set (GH-381), so the 403
+        // arrives with its decoded envelope beside the status verdict — and
+        // only a 401 clears the credential.
         server.enqueue(
             jsonResponse(
                 403,
@@ -372,7 +374,9 @@ class OkHttpCommunityClientTest {
         }
 
         assertEquals(403, failure.status)
-        assertNull(failure.error)
+        val error = requireNotNull(failure.error) { "the decoded envelope rides along with the 403" }
+        assertEquals(ApiError("terms_required", "contributing to the community requires accepting the terms first", false), error)
+        assertEquals(false, error.retryable)
         assertEquals(1, server.requestCount)
         assertEquals("a 403 leaves the stored session alone", listOf("store read $BACKEND_KEY"), trace)
         assertEquals(

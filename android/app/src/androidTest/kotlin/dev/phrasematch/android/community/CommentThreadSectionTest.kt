@@ -43,6 +43,10 @@ import org.junit.runner.RunWith
  * - AC5: the terms dialog shows the `terms_development_text` string and
  *   `terms.accept`.
  *
+ * GH-381 extracted that dialog into the shared [DevelopmentTermsDialog];
+ * sharedTermsDialogKeepsTheCommentCallbacks proves the section's binding to
+ * it still invokes the supplied accept and dismiss callbacks.
+ *
  * The report path (GH-265) is covered by reportDialogOffersThreeReasons —
  * tapping `comment.report.<id>` shows the spam, abuse and other choices —
  * with the two verdicts the dialog shows (`report.sent`, `report.error`), and
@@ -159,6 +163,33 @@ class CommentThreadSectionTest {
         assertEquals(1, callbacks.accepts.get())
         assertEquals(0, callbacks.dismissals.get())
         assertEquals(0, callbacks.retries.get())
+    }
+
+    // ---- GH-381: the extracted dialog keeps the comment callbacks -----------
+
+    @Test
+    fun sharedTermsDialogKeepsTheCommentCallbacks() {
+        val callbacks = Callbacks()
+        showSection(
+            CommentThreadState(thread = EMPTY_THREAD, signedIn = true, draft = DRAFT, termsDialog = true),
+            callbacks,
+        )
+
+        // The section's terms UI is now the extracted, stateless
+        // [DevelopmentTermsDialog]: it shows the same copy and its controls
+        // are wired to the section's supplied callbacks — the accept button
+        // runs onAcceptTerms, and the cancel control runs onDismissTerms.
+        composeRule.onNodeWithTag("terms.dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("terms.text").assertIsDisplayed()
+        assertEquals(DEVELOPMENT_TERMS_TEXT, textOf("terms.text", 0))
+
+        composeRule.onNodeWithTag("terms.accept").assertIsDisplayed().performClick()
+        assertEquals(1, callbacks.accepts.get())
+        assertEquals(0, callbacks.dismissals.get())
+
+        composeRule.onNodeWithTag("terms.cancel").assertIsDisplayed().performClick()
+        assertEquals(1, callbacks.accepts.get())
+        assertEquals(1, callbacks.dismissals.get())
     }
 
     @Test

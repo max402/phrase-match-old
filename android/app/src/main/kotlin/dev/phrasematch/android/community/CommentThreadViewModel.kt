@@ -108,12 +108,13 @@ private const val COMMENT_LOG_TAG = "PhraseMatchComments"
  * # The write path
  *
  * [send] takes the writer's text, keeps it as [CommentThreadState.draft]
- * before the request leaves, and posts it once. An HTTP 403 without a decoded
- * envelope raises [CommentThreadState.termsDialog] with the draft kept because
- * the Android envelopeError set omits `terms_required`. [acceptTerms] then
- * runs `client.acceptTerms()` and posts the kept draft exactly once. Every
- * other failure is [FailureMapper]'s verdict beside the kept draft: the
- * writer never retypes what the server refused.
+ * before the request leaves, and posts it once. The missing-terms refusal —
+ * an HTTP 403 whose decoded envelope says `terms_required`, or a 403 that
+ * carried no decoded envelope — raises [CommentThreadState.termsDialog] with
+ * the draft kept. [acceptTerms] then runs `client.acceptTerms()` and posts
+ * the kept draft exactly once. Every other failure is [FailureMapper]'s
+ * verdict beside the kept draft: the writer never retypes what the server
+ * refused.
  *
  * [signedIn] is derived from the session owner's own
  * [AccountSessionManager.state], collected from construction, so a sign-in
@@ -343,15 +344,18 @@ class CommentThreadViewModel(
      *  it: a success clears it once the comment is on the thread, a refusal
      *  raises the terms dialog, and any other failure lands beside it.
      *
-     *  Use HTTP 403 as the missing-terms fallback when no envelope was
-     *  decoded. The Android envelopeError set omits `terms_required`. */
+     *  The terms refusal is the HTTP 403 whose decoded envelope says
+     *  `terms_required` — or the 403 that carried no decoded envelope at all,
+     *  which stays the missing-terms fallback: an unreadable refusal body
+     *  leaves the status as the only verdict. Any other decoded code
+     *  (`forbidden_origin`, …) is an ordinary failure beside the kept draft. */
     private suspend fun runSend(text: String) {
         val comment = try {
             client.addComment(senseId, text)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (failure: ClientFailure) {
-            if (failure is ClientFailure.Http && failure.status == HTTP_FORBIDDEN && failure.error == null) {
+            if (isTermsRefusal(failure)) {
                 publish { it.copy(sending = false, termsDialog = true) }
                 emitLog("comment send -> refused terms required")
                 return
@@ -418,11 +422,22 @@ class CommentThreadViewModel(
         _state.update(transform)
     }
 
+    /** The merged route's missing-terms refusal: HTTP 403 whose decoded
+     *  envelope says `terms_required` (GH-381), or the 403 that carried no
+     *  decoded envelope — the status alone as the fallback verdict. Every
+     *  other decoded code on a 403 is an ordinary failure. */
+    private fun isTermsRefusal(failure: ClientFailure): Boolean =
+        failure is ClientFailure.Http &&
+            failure.status == HTTP_FORBIDDEN &&
+            (failure.error == null || failure.error.code == TERMS_REQUIRED_CODE)
+
     private companion object {
-        /** The status of the merged route's missing-terms refusal — the
-         *  403 `terms_required` the ticket states, classified by status
-         *  because the code is not in the Android envelopeError set. */
+        /** The status of the merged route's missing-terms refusal. */
         const val HTTP_FORBIDDEN = 403
+
+        /** The envelope code the backend files the missing-terms refusal
+         *  under; in the Android envelopeError set since GH-381. */
+        const val TERMS_REQUIRED_CODE = "terms_required"
     }
 }
 

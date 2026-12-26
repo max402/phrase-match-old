@@ -88,6 +88,10 @@ object WireValidation {
         // GH-299: the exchange's restore offer for an account whose deletion
         // is still inside its recovery window.
         "account_deletion_pending",
+        // GH-381: the community routes' missing-terms refusal — an
+        // authenticated-surface code, like the entry above; `unauthorized`
+        // deliberately stays outside this set.
+        "terms_required",
     )
 
     val SERVED_FROM_VALUES: Set<String> = setOf("stored", "generated")
