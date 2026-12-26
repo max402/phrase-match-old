@@ -6,11 +6,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,7 +47,10 @@ import dev.phrasematch.android.ui.FailureMessage
 //    - the failure of a submit that brought no verdict — [FailureMessage]
 //      beside the kept drafts, and the submit button itself is the retry;
 //    - the `account.required` note — an anonymous writer's submit met the
-//      account wall without any request being sent.
+//      account wall without any request being sent;
+//    - the terms dialog — a missing-terms refusal (HTTP 403): the dialog shows
+//      the owner's development-terms placeholder, and its accept button runs
+//      the host's flow — accept the terms, then the kept drafts once.
 //
 // A proposal never changes the shown content, and this section says so
 // where it matters: the pending note names the review, and the drafts stay
@@ -61,6 +66,8 @@ fun ProposalSection(
     onLabelChange: (String) -> Unit,
     onNoteChange: (String) -> Unit,
     onSubmit: () -> Unit,
+    onAcceptTerms: () -> Unit,
+    onDismissTerms: () -> Unit,
 ) {
     if (!state.formOpen) {
         Button(
@@ -157,5 +164,44 @@ fun ProposalSection(
             // drafts, and the submit button itself is the retry.
             FailureMessage(failure = failure, onRetry = null)
         }
+    }
+
+    if (state.termsDialog) {
+        // The backend refused the proposal for missing terms: the dialog
+        // shows the owner's development-terms placeholder, and the accept
+        // button runs the host's flow — accept the terms, then the kept
+        // drafts once. Cancelling answers nothing and keeps the drafts.
+        AlertDialog(
+            onDismissRequest = onDismissTerms,
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.terms_development_text),
+                        modifier = Modifier.testTag("proposal.terms.text"),
+                    )
+                    state.failure?.let { failure ->
+                        FailureMessage(failure = failure, onRetry = null)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onAcceptTerms,
+                    enabled = !state.submitting,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("proposal.terms.accept"),
+                ) { Text(stringResource(R.string.terms_accept)) }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismissTerms,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("proposal.terms.cancel"),
+                ) { Text(stringResource(R.string.terms_cancel)) }
+            },
+            modifier = Modifier.testTag("proposal.terms.dialog"),
+        )
     }
 }

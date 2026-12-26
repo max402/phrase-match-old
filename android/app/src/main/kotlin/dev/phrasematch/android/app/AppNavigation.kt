@@ -734,6 +734,8 @@ private fun SenseDestination(
                     onProposalLabelChange = proposalViewModel::labelChanged,
                     onProposalNoteChange = proposalViewModel::noteChanged,
                     onProposalSubmit = proposalViewModel::submit,
+                    onProposalAcceptTerms = proposalViewModel::acceptTerms,
+                    onProposalDismissTerms = proposalViewModel::dismissTerms,
                 )
             }
         }
@@ -763,10 +765,12 @@ class CommentThreadViewModelFactory(
 
 /** Builds the [ProposalViewModel] of one opened sense (#264): the #161
  *  proposal routes on one backend answer it, over the session's own
- *  [AccountSessionManager] that decides who may submit. One factory instance
- *  belongs to one backend, one session and one opened sense, so the form
- *  survives rotation and a re-created destination while a replaced backend
- *  gets a fresh one. */
+ *  [AccountSessionManager] that decides who may submit, and over the session's
+ *  community routes so a missing-terms refusal can be accepted through the
+ *  same route the comment thread accepts the terms through. One factory
+ *  instance belongs to one backend, one session and one opened sense, so the
+ *  form survives rotation and a re-created destination while a replaced
+ *  backend gets a fresh one. */
 class ProposalViewModelFactory(
     private val endpoint: BackendEndpoint,
     private val account: AccountSessionManager,
@@ -778,6 +782,7 @@ class ProposalViewModelFactory(
         ProposalViewModel(
             senseId = senseId,
             client = OkHttpProposalClient(ClientConfiguration(endpoint), account),
+            community = OkHttpCommunityClient(ClientConfiguration(endpoint), account),
             account = account,
         ) as T
 }

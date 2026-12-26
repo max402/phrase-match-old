@@ -94,6 +94,8 @@ fun SenseScreen(
     onProposalLabelChange: (String) -> Unit = {},
     onProposalNoteChange: (String) -> Unit = {},
     onProposalSubmit: () -> Unit = {},
+    onProposalAcceptTerms: () -> Unit = {},
+    onProposalDismissTerms: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -166,6 +168,8 @@ fun SenseScreen(
                 onLabelChange = onProposalLabelChange,
                 onNoteChange = onProposalNoteChange,
                 onSubmit = onProposalSubmit,
+                onAcceptTerms = onProposalAcceptTerms,
+                onDismissTerms = onProposalDismissTerms,
             )
         }
 

@@ -52,6 +52,11 @@ import org.junit.Test
 //   failure beside them;
 // - AC4: anonymousSubmitSendsNothing — an anonymous writer's submit makes no
 //   client call at all and lands in the account-required state.
+//
+// The write path's terms flow is proved here too: missingTermsRefusal...
+// records the full sequence submit (403 terms_required) → acceptTerms →
+// submit → pending, and the account wall's note retires on a sign-in that
+// lands while the screen is up (signingInClears...).
 
 class ProposalViewModelTest {
 
@@ -222,6 +227,139 @@ class ProposalViewModelTest {
         assertEquals(GLOSS, harness.state.label)
     }
 
+    // ---- the terms flow: accept, then file the kept drafts once ---------------
+
+    @Test
+    fun missingTermsRefusalShowsTheTermsDialogAndAcceptFilesTheDraftsOnce() = proposalTest { harness ->
+        harness.store.seed(accountSession())
+        harness.viewModel.openForm(GLOSS, BASE_REVISION)
+        harness.viewModel.labelChanged(PROPOSED)
+        advanceUntilIdle()
+
+        // The account that has not yet accepted the terms is refused with
+        // 403 terms_required — a code outside the envelopeError set, so the
+        // status alone is the verdict: the terms dialog is raised with the
+        // drafts kept, and no generic failure is shown.
+        harness.client.enqueue(SubmitAnswer.Err(ClientFailure.Http(403, null)))
+        harness.viewModel.submit()
+        advanceUntilIdle()
+
+        assertTrue(harness.state.termsDialog)
+        assertFalse(harness.state.submitting)
+        assertFalse(harness.state.pending)
+        assertNull(harness.state.failure)
+        assertEquals(PROPOSED, harness.state.label)
+
+        // Accepting runs the terms acceptance and files the kept drafts
+        // exactly once — the proposal is pending.
+        harness.client.enqueue(SubmitAnswer.Of(pendingProposal(label = PROPOSED)))
+        harness.viewModel.acceptTerms()
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                "store read $BACKEND_KEY",
+                "client submit $SENSE_ID $BASE_REVISION label=$PROPOSED note=null",
+                "client acceptTerms",
+                "client submit $SENSE_ID $BASE_REVISION label=$PROPOSED note=null",
+            ),
+            harness.trace,
+        )
+        assertEquals(1, harness.community.acceptTermsCalls)
+        assertFalse(harness.state.termsDialog)
+        assertTrue(harness.state.pending)
+        assertFalse(harness.state.submitting)
+        assertEquals(PROPOSED, harness.state.label)
+    }
+
+    @Test
+    fun dismissingTheTermsDialogKeepsTheDraftsAndTheNextSubmitMeetsTheSameRefusal() = proposalTest { harness ->
+        harness.store.seed(accountSession())
+        harness.viewModel.openForm(GLOSS, BASE_REVISION)
+        harness.viewModel.labelChanged(PROPOSED)
+        advanceUntilIdle()
+
+        harness.client.enqueue(SubmitAnswer.Err(ClientFailure.Http(403, null)))
+        harness.viewModel.submit()
+        advanceUntilIdle()
+        assertTrue(harness.state.termsDialog)
+
+        // Cancelling answers nothing: the dialog comes down, the drafts stay,
+        // and the terms are still unaccepted.
+        harness.viewModel.dismissTerms()
+        advanceUntilIdle()
+
+        assertFalse(harness.state.termsDialog)
+        assertEquals(PROPOSED, harness.state.label)
+        assertEquals(0, harness.community.acceptTermsCalls)
+
+        // The next submit meets the same refusal and the same dialog again.
+        harness.client.enqueue(SubmitAnswer.Err(ClientFailure.Http(403, null)))
+        harness.viewModel.submit()
+        advanceUntilIdle()
+
+        assertTrue(harness.state.termsDialog)
+        assertEquals(PROPOSED, harness.state.label)
+        assertEquals(
+            listOf(
+                "store read $BACKEND_KEY",
+                "client submit $SENSE_ID $BASE_REVISION label=$PROPOSED note=null",
+                "client submit $SENSE_ID $BASE_REVISION label=$PROPOSED note=null",
+            ),
+            harness.trace,
+        )
+    }
+
+    @Test
+    fun aRefusedTermsAcceptanceKeepsTheDialogAndTheDrafts() = proposalTest { harness ->
+        harness.store.seed(accountSession())
+        harness.viewModel.openForm(GLOSS, BASE_REVISION)
+        harness.viewModel.labelChanged(PROPOSED)
+        advanceUntilIdle()
+
+        harness.client.enqueue(SubmitAnswer.Err(ClientFailure.Http(403, null)))
+        harness.viewModel.submit()
+        advanceUntilIdle()
+        assertTrue(harness.state.termsDialog)
+
+        // The acceptance itself is refused: the dialog stays up with the
+        // failure beside it, the drafts stay, and no submit follows it.
+        harness.community.acceptTermsFailure = ClientFailure.Unreachable
+        harness.viewModel.acceptTerms()
+        advanceUntilIdle()
+
+        assertTrue(harness.state.termsDialog)
+        assertEquals(MobileFailure.Unreachable, harness.state.failure)
+        assertEquals(PROPOSED, harness.state.label)
+        assertFalse(harness.state.submitting)
+        assertFalse(harness.state.pending)
+        assertEquals(1, harness.community.acceptTermsCalls)
+        assertEquals(1, harness.client.submissions.size)
+    }
+
+    // ---- the account wall's note retires on a sign-in ---------------------------
+
+    @Test
+    fun signingInClearsTheAccountRequiredNote() = proposalTest { harness ->
+        // No session is seeded: the writer is anonymous and the submit meets
+        // the account wall.
+        harness.viewModel.openForm(GLOSS, BASE_REVISION)
+        advanceUntilIdle()
+        harness.viewModel.submit()
+        advanceUntilIdle()
+        assertTrue(harness.state.accountRequired)
+
+        // The writer signs in while the screen is up: the note was the
+        // anonymous writer's ask, so the sign-in retires it and the signed-in
+        // submit stands alone.
+        harness.store.seed(accountSession())
+        harness.viewModel.openForm(GLOSS, BASE_REVISION)
+        advanceUntilIdle()
+
+        assertTrue(harness.state.signedIn)
+        assertFalse(harness.state.accountRequired)
+    }
+
     // ---- harness ---------------------------------------------------------------
 
     /** Run [body] against a [Harness] whose main dispatcher is the test
@@ -246,17 +384,19 @@ class ProposalViewModelTest {
         }
     }
 
-    /** One proposal form under test: a client the test feeds, the production
+    /** One proposal form under test: a client the test feeds, the community
+     *  client whose terms acceptance the terms flow walks, the production
      *  session owner over fakes, and a log sink — every collaborator
      *  recording into one [trace]. */
     private class Harness {
         val trace = mutableListOf<String>()
         val client = FakeProposalClient(trace)
+        val community = FakeCommunityClient(trace)
         val store = FakeSessionStore(trace)
         val identity = FakeIdentityClient()
         val manager = AccountSessionManager(BACKEND_KEY, identity, store, pinnedClock())
         val logs = mutableListOf<String>()
-        val viewModel = ProposalViewModel(SENSE_ID, client, manager, logs::add)
+        val viewModel = ProposalViewModel(SENSE_ID, client, community, manager, logs::add)
 
         /** The state on screen right now, as the flow itself holds it. */
         val state: ProposalState get() = viewModel.state.value
@@ -296,6 +436,35 @@ class ProposalViewModelTest {
 
         override suspend fun mine(): List<Proposal> =
             throw UnsupportedOperationException("the form files proposals and reads none back")
+    }
+
+    /** The [CommunityClient] whose terms acceptance the form's terms flow
+     *  walks: it records the acceptance into the shared trace and can be told
+     *  to refuse it. The form walks no other community route, so every other
+     *  method says so rather than guessing an answer. */
+    private class FakeCommunityClient(private val trace: MutableList<String>) : CommunityClient {
+
+        var acceptTermsCalls = 0
+        var acceptTermsFailure: ClientFailure? = null
+
+        override suspend fun acceptTerms() {
+            trace += "client acceptTerms"
+            acceptTermsCalls += 1
+            acceptTermsFailure?.let { throw it }
+        }
+
+        override suspend fun setLike(variantId: String, liked: Boolean): LikeState =
+            throw UnsupportedOperationException("the form sets no like")
+
+        override suspend fun thread(senseId: String): CommentThread =
+            throw UnsupportedOperationException("the form reads no thread")
+
+        override suspend fun addComment(senseId: String, text: String): Comment =
+            throw UnsupportedOperationException("the form posts no comment")
+
+        override suspend fun report(target: ReportTarget, reason: ReportReason) {
+            throw UnsupportedOperationException("the form reports nothing")
+        }
     }
 
     /** The identity routes the proposal form never walks, so every method
