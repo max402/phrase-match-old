@@ -72,6 +72,7 @@ object WireValidation {
         "provider_timeout",
         "provider_unavailable",
         "storage_failure",
+        "provider_uncertain",
     )
 
     val ENVELOPE_ERROR_CODES: Set<String> = setOf(

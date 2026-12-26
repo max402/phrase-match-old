@@ -400,7 +400,8 @@ export const WIRE_SCHEMAS = {
           "busy",
           "provider_timeout",
           "provider_unavailable",
-          "storage_failure"
+          "storage_failure",
+          "provider_uncertain"
         ]
       },
       "message": {

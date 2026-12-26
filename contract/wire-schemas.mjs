@@ -102,6 +102,7 @@ export const WIRE_SCHEMAS = {
           "provider_timeout",
           "provider_unavailable",
           "storage_failure",
+          "provider_uncertain",
         ],
       },
       message: { type: "string", minLength: 1, maxLength: 500 },

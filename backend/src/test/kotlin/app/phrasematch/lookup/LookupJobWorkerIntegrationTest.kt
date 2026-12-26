@@ -292,10 +292,14 @@ class LookupJobWorkerIntegrationTest {
         val events = rawEvents(jobId)
         assertEquals(1, events.count { it.eventType in TERMINAL_EVENT_TYPES }) { "AC3: exactly one terminal frame" }
         assertEquals("lookup_error", events.last().eventType)
-        assertEquals("provider_uncertain", DomainJson.readDocument(events.last().payload).path("code").asText()) {
+
+        val replayed = jobStore.readEvents(jobId, events.last().sequence - 1).single()
+        assertEquals(LookupJobEventKind.LOOKUP_ERROR, replayed.kind)
+        val payload = DomainJson.readDocument(replayed.payload)
+        assertEquals("provider_uncertain", payload.path("code").asText()) {
             "AC3: §7 row 3's provider_uncertain terminal frame"
         }
-        assertTrue(DomainJson.readDocument(events.last().payload).path("retryable").asBoolean()) {
+        assertEquals(true, payload.path("retryable").booleanValue()) {
             "§7 row 3: the client resubmits with a new key, so the frame is retryable"
         }
 

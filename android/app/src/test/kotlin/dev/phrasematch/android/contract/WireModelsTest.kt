@@ -520,6 +520,18 @@ class WireModelsTest {
     }
 
     @Test
+    fun lookupErrorDecodingPreservesRetryableProviderUncertain() {
+        val message = "The lookup provider's outcome is unknown."
+        val payload = """{"code":"provider_uncertain","message":"$message","retryable":true}"""
+
+        assertEquals(
+            LookupEvent.LookupError(ApiError(code = "provider_uncertain", message = message, retryable = true)),
+            WireJson.decodeEvent("lookup_error", payload),
+        )
+        assertRejected("provider_uncertain is stream-only", payload) { WireJson.decodeError(it) }
+    }
+
+    @Test
     fun lookupEventDecodingRejectsMalformedPayloadsAndIgnoresUnknownNames() {
         // Unknown event names are ignored for forward compatibility.
         assertNull(WireJson.decodeEvent("frobnicate", "{}"))
