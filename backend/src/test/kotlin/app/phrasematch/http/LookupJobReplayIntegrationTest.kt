@@ -9,6 +9,8 @@ import app.phrasematch.domain.TargetLanguage
 import app.phrasematch.identity.LookupOwnerId
 import app.phrasematch.lookup.GenerationPipeline
 import app.phrasematch.lookup.GenerationQuota
+import app.phrasematch.lookup.LookupJobEvent
+import app.phrasematch.lookup.LookupJobStore
 import app.phrasematch.lookup.LookupJobWorker
 import app.phrasematch.lookup.PipelineJobProcessor
 import app.phrasematch.provider.KnowledgeGenerationProvider
@@ -50,6 +52,8 @@ import org.springframework.context.ConfigurableApplicationContext
 import org.springframework.http.MediaType
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.core.RowMapper
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+import org.springframework.test.web.servlet.setup.MockMvcBuilders
 import org.testcontainers.containers.PostgreSQLContainer
 import org.testcontainers.junit.jupiter.Container
 import org.testcontainers.junit.jupiter.Testcontainers
@@ -110,11 +114,13 @@ import kotlin.test.assertTrue
  * - AC6 `statusReportsTheTerminalEvent` — a completed job's document carries
  *   `completed`, a terminal time, a `result` equal to the terminal frame's data,
  *   and `error` written as `null` rather than left off.
- * - AC7 `reconnectReplaysAfterTheCursor` and `terminalCursorClosesTheStreamWithoutFrames`
- *   — frames carry `id:` numbers, a client that disconnects after event 3 while
- *   the provider is gated reconnects with `Last-Event-ID: 3` and gets 4 onward
- *   ending in one `complete` with one provider call, and a cursor at a terminal
- *   job's terminal event gets an empty closed body.
+ * - AC7 `reconnectReplaysAfterTheCursor`, `liveTailDeliversATerminalFrameCommittedDuringThePoll`
+ *   and `terminalCursorClosesTheStreamWithoutFrames` — frames carry `id:`
+ *   numbers, a client that disconnects after event 3 while the provider is
+ *   gated reconnects with `Last-Event-ID: 3` and gets 4 onward ending in one
+ *   `complete` with one provider call, a subscriber open while the worker
+ *   commits mid-poll still receives that terminal frame, and a cursor at a
+ *   terminal job's terminal event gets an empty closed body.
  * - AC8 `invalidCursorIsRefused` — `Last-Event-ID: abc` is 400
  *   `invalid_event_cursor` as a plain envelope with no stream body, and only for
  *   a caller that owns the job.
@@ -568,6 +574,61 @@ class LookupJobReplayIntegrationTest {
     }
 
     /**
+     * AC7's live tail under the race its reconnect test cannot reach: the job
+     * commits its terminal event while a connected subscriber's poll is between
+     * reads. A store wrapper fires the real worker from inside the first empty
+     * cursor read, so the commit lands between the tail's status read and the
+     * event read that follows it; [LookupJobEventStream.tail] reads the closed
+     * state *before* the events precisely so the frame that commit wrote is
+     * still found. The subscriber receives `event: complete` on its open stream
+     * instead of a stream that closed empty beside the just-committed job.
+     */
+    @Test
+    fun liveTailDeliversATerminalFrameCommittedDuringThePoll() {
+        val token = deviceToken("live-tail")
+        val phrase = seedPhrase()
+        val jobId = submit(token, newKey(), phrase).body.path("jobId").asText()
+
+        val provider = ControlledGenerationProvider(contentOf(SEED_FIXTURE), Mode.IMMEDIATE)
+        val fired = AtomicBoolean(false)
+        val real = jobStore
+        val racing = object : LookupJobStore by real {
+            override fun readEvents(jobId: UUID, after: Long): List<LookupJobEvent> {
+                val found = real.readEvents(jobId, after)
+                if (found.isEmpty() && fired.compareAndSet(false, true)) {
+                    workerFor(provider).runOnce()
+                }
+                return found
+            }
+        }
+
+        val tail = LookupJobEventStream(racing)
+        try {
+            val mvc = MockMvcBuilders.standaloneSetup(LookupJobController(racing, tail)).build()
+            val result = mvc.perform(
+                MockMvcRequestBuilders.get("/api/v1/lookup-jobs/$jobId/events")
+                    .header("Authorization", "Bearer $token")
+                    .header("Last-Event-ID", "1"),
+            ).andReturn()
+
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WAIT_MILLISECONDS)
+            var body = result.response.contentAsString
+            while ("event: complete" !in body && System.nanoTime() < deadline) {
+                Thread.sleep(20)
+                body = result.response.contentAsString
+            }
+            assertTrue(
+                "event: complete" in body,
+                "AC7: a commit during a poll still reaches the open stream as its terminal frame, " +
+                    "but the stream said: ${body.replace("\r", "\\r").replace("\n", "\\n")}",
+            )
+            assertTrue(fired.get(), "AC7: the worker was fired from inside the first empty cursor read")
+        } finally {
+            tail.destroy()
+        }
+    }
+
+    /**
      * §5's other cursor rule, which AC7's reconnect depends on and which no
      * reconnect test can reach: a client that already has the terminal frame gets
      * no events at all. The body is empty and the stream closes rather than
@@ -847,12 +908,11 @@ class LookupJobReplayIntegrationTest {
         body: String,
         authorization: String?,
         origin: String? = null,
-        authorizationOverride: String? = null,
     ): Response {
         val builder = HttpRequest.newBuilder(uri("/api/v1/lookup-jobs"))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
-        (authorizationOverride ?: authorization)?.let { builder.header("Authorization", it) }
+        authorization?.let { builder.header("Authorization", it) }
         key?.let { builder.header("Idempotency-Key", it) }
         origin?.let { builder.header("Origin", it) }
         return send(builder.build())

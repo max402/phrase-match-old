@@ -534,8 +534,7 @@ private data class JobStatusDocument(
  * §8's `lookup_in_progress` body with the one extra member §3 gives that code:
  * the active job's id, present only when the caller owns that job. Everything
  * else about the envelope is §8's, including `retryable` coming from the code
- * itself — hence [retryable] being checked by [ApiError]'s own rule rather than
- * restated freely here.
+ * itself.
  */
 private data class ApiErrorWithJobId(
     val code: ApiErrorCode,

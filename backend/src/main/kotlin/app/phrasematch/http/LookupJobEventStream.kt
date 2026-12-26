@@ -157,22 +157,43 @@ class LookupJobEventStream(private val jobStore: LookupJobStore) : DisposableBea
      */
     private fun tail(jobId: UUID, cursor: Long, emitter: ResponseBodyEmitter, subscription: Subscription) {
         var lastSent = cursor
+        var lastWrite = System.nanoTime()
         try {
             while (!subscription.isStopped) {
+                // The status is read first because §7 commits a job's terminal
+                // event and its terminal status in one transaction: a log that
+                // already reads as closed has its terminal frame in the rows the
+                // event read below can still find. Asking the other way round
+                // could answer an empty read with "closed" — the commit landing
+                // between the two queries — and end the exchange without ever
+                // sending that frame.
+                val closed = isLogClosed(jobId)
                 val events = jobStore.readEvents(jobId, lastSent)
                 if (events.isEmpty()) {
                     // Nothing past the cursor. Either the job is still running
                     // and its next frame has not been written yet — poll again —
-                    // or the log is closed: §5 keeps a terminal job's log closed
-                    // and a purged job has no log at all, and both answer this
-                    // cursor with no frames and a closed body.
-                    if (isLogClosed(jobId)) {
+                    // or the log was already closed before this read: §5 keeps a
+                    // terminal job's log closed and a purged job has no log at
+                    // all, and both answer this cursor with no frames and a
+                    // closed body.
+                    if (closed) {
                         break
+                    }
+                    // §5 allows comment lines, and this one is how a subscriber
+                    // that went away mid-call is noticed: nothing is written to
+                    // an idle stream otherwise, so a client whose socket is gone
+                    // shows up as a failed write here, within HEARTBEAT_SECONDS
+                    // of the last frame, instead of holding a pool thread until
+                    // the exchange times out.
+                    if (System.nanoTime() - lastWrite >= TimeUnit.SECONDS.toNanos(HEARTBEAT_SECONDS)) {
+                        emitter.send(":\n\n", SSE_MEDIA_TYPE)
+                        lastWrite = System.nanoTime()
                     }
                 } else {
                     var reachedTerminal = false
                     for (event in events) {
                         emitter.send(frameOf(event), SSE_MEDIA_TYPE)
+                        lastWrite = System.nanoTime()
                         lastSent = event.sequence
                         if (event.kind.terminal) {
                             reachedTerminal = true
@@ -261,6 +282,9 @@ class LookupJobEventStream(private val jobStore: LookupJobStore) : DisposableBea
 
         /** How often the tail looks at the log again while its subscriber is still watching. */
         const val POLL_MILLIS: Long = 100L
+
+        /** How long one subscriber may hold the stream without a write before a §5 comment line probes whether it is still there. */
+        const val HEARTBEAT_SECONDS: Long = 15L
 
         /** A pool of core-sized size never idles a thread down, so the keep-alive is nothing's. */
         const val KEEP_ALIVE_MILLIS: Long = 0L
