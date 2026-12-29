@@ -8,7 +8,7 @@ import dev.phrasematch.android.persistence.PhraseMatchDatabase.Companion.DATABAS
 
 /**
  * The app's single Room database: the card cache, the device history and the
- * server-history cache (schema version 2). Eviction and background sync
+ * server-history cache (schema version 3). Eviction and background sync
  * arrive as later, explicitly registered migrations — [DatabaseMigrations] is
  * where they are declared and [open] is where every builder registers them.
  *
@@ -25,7 +25,7 @@ import dev.phrasematch.android.persistence.PhraseMatchDatabase.Companion.DATABAS
  */
 @Database(
     entities = [CardEntity::class, DeviceHistoryEntity::class, ServerHistoryEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class PhraseMatchDatabase : RoomDatabase() {

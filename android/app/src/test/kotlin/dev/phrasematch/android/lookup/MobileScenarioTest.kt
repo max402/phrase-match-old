@@ -333,11 +333,11 @@ class MobileScenarioTest {
             for (completion in harness.store.completions) {
                 assertEquals("$id: a completion wrote text other than what was submitted", submittedPhrase, completion.submittedPhrase)
             }
-            // The clock is read once per completion claimed, which is a different
-            // number of times again from the deliveries that reached a result.
+            // The clock is read once per row recorded — one per completion
+            // claimed, plus one per failure recorded through recordFailure.
             assertEquals(
-                "$id: the clock was read a different number of times than completions were claimed",
-                harness.store.completions.size,
+                "$id: the clock was read a different number of times than rows were recorded",
+                harness.store.completions.size + harness.store.failureRecords.size,
                 harness.clock.reads,
             )
 

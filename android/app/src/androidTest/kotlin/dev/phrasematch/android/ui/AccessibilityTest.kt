@@ -499,7 +499,7 @@ class AccessibilityTest {
 
     @Test
     fun everyHistoryListControlExposesALocalizedAccessibleName() {
-        // The list: both scope chips, the row and the Load more control.
+        // The list: the source caption, the row and the Load more control.
         setContentLocalized("en") {
             HistoryScreen(
                 state = HistoryScreenState(
@@ -515,17 +515,14 @@ class AccessibilityTest {
                     ),
                     hasMore = true,
                 ),
-                onScopeChange = {},
                 onSelect = {},
                 onLoadMore = {},
                 onRetry = {},
             )
         }
 
-        assertOperable("history.device")
-        assertNamed("history.device", "On this device")
-        assertOperable("history.server")
-        assertNamed("history.server", "On the server")
+        assertOperable("history.source.server")
+        assertNamed("history.source.server", "On the server")
         assertOperable("history.loadMore")
         assertNamed("history.loadMore", "Load more")
         // The row announces its phrase and its time.
@@ -737,7 +734,6 @@ class AccessibilityTest {
                     offline = true,
                     listFailure = MobileFailure.Timeout,
                 ),
-                onScopeChange = {},
                 onSelect = {},
                 onLoadMore = {},
                 onRetry = {},
@@ -842,13 +838,12 @@ class AccessibilityTest {
                     ),
                     hasMore = true,
                 ),
-                onScopeChange = {},
                 onSelect = {},
                 onLoadMore = {},
                 onRetry = {},
             )
         }
-        for (tag in listOf("history.device", "history.server", "history.loadMore", "history.row")) {
+        for (tag in listOf("history.loadMore", "history.row")) {
             assertMinTarget(tag)
         }
     }
@@ -1029,22 +1024,19 @@ class AccessibilityTest {
     }
 
     @Test
-    fun historyScopesStayReachableAtDoubleFontScale() {
+    fun historyCaptionStaysReachableAtDoubleFontScale() {
         setContentAtFontScale("ru", 2.0f) {
             HistoryScreen(
                 state = HistoryScreenState(scope = HistoryScope.SERVER),
-                onScopeChange = {},
                 onSelect = {},
                 onLoadMore = {},
                 onRetry = {},
             )
         }
-        // The chips sit above the list, outside its scroller: at 2.0 they
-        // must already be on the phone-sized viewport, wrapping if needed.
-        for (tag in listOf("history.device", "history.server")) {
-            composeRule.waitUntil(10_000) {
-                runCatching { node(tag).assertIsDisplayed() }.isSuccess
-            }
+        // The caption sits above the list, outside its scroller: at 2.0 it
+        // must already be on the phone-sized viewport.
+        composeRule.waitUntil(10_000) {
+            runCatching { node("history.source.server").assertIsDisplayed() }.isSuccess
         }
     }
 
@@ -1087,7 +1079,6 @@ class AccessibilityTest {
                         ),
                     ),
                 ),
-                onScopeChange = {},
                 onSelect = {},
                 onLoadMore = {},
                 onRetry = {},

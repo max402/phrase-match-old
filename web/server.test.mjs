@@ -40,6 +40,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  HISTORY_ROUTE,
   LOOKUP_JOBS_ROUTE,
   LOOKUP_ROUTE,
   MAX_REQUEST_BYTES,
@@ -64,6 +65,10 @@ const JOB_SUBMIT = JSON.parse(
   readFileSync(path.resolve(here, "..", "contract", "fixtures", "mvp", "job-submit.json"), "utf8")
 );
 const JOB_ID = JOB_SUBMIT.jobId;
+
+const HISTORY_PAGE = JSON.parse(
+  readFileSync(path.resolve(here, "..", "contract", "fixtures", "wire", "history-page.json"), "utf8")
+);
 const JOB_GENERATED_SSE = readFileSync(
   path.resolve(here, "..", "contract", "fixtures", "mvp", "job-generated.sse"),
   "utf8"
@@ -194,7 +199,7 @@ function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
         // A non-JSON body is recorded as null; routing falls through.
       }
       const isLookupPost = req.method === "POST" && pathname === LOOKUP_ROUTE;
-      requests.push({ method: req.method, pathname, headers: req.headers, phrase, body });
+      requests.push({ method: req.method, url: req.url, pathname, headers: req.headers, phrase, body });
       if (isLookupPost) lookupPosts += 1;
       onRequest?.({ method: req.method, pathname, phrase, lookupPosts });
 
@@ -207,6 +212,10 @@ function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
         res.end(text);
       };
 
+      if (req.method === "GET" && pathname === "/api/v1/history") {
+        json(200, HISTORY_PAGE);
+        return;
+      }
       if (req.method === "GET" && pathname === "/health") {
         json(200, { status: "ok" });
         return;
@@ -959,6 +968,43 @@ if (process.argv.includes("--serve-mock")) {
         assert.equal(deviceToken.headers["content-type"], "text/javascript; charset=utf-8");
         assert.ok(deviceToken.body.includes("getDeviceToken"));
         // None of the above reached the upstream.
+        assert.deepEqual(mock.requests, []);
+      });
+    });
+  });
+
+  describe("companion proxy: history route (feature 3)", () => {
+    it("forwards GET /api/v1/history with Authorization and its query", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        const res = await rawRequest(proxyPort, {
+          pathname: `${HISTORY_ROUTE}?limit=20&before=7&extra=ignored`,
+          headers: { authorization: "Bearer acct-9", accept: "application/json", "x-device-token": "must-not-forward" },
+        });
+        assert.equal(res.status, 200);
+        assert.equal(JSON.parse(res.body).items.length, 2);
+        assert.equal(mock.requests.length, 1);
+        const [request] = mock.requests;
+        assert.equal(request.method, "GET");
+        assert.equal(request.url, `${HISTORY_ROUTE}?limit=20&before=7`, "only limit and before are forwarded");
+        assert.equal(request.headers.authorization, "Bearer acct-9");
+        assert.equal(request.headers.accept, "application/json");
+        assert.equal(request.headers["x-device-token"], undefined);
+      });
+    });
+
+    it("serves /history.mjs", async () => {
+      await withProxy(async ({ proxyPort }) => {
+        const res = await rawRequest(proxyPort, { pathname: "/history.mjs" });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers["content-type"], "text/javascript; charset=utf-8");
+        assert.ok(res.body.includes("HISTORY_KEY"));
+      });
+    });
+
+    it("refuses non-GET history requests here, never upstream", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        assert.equal((await rawRequest(proxyPort, { method: "POST", pathname: HISTORY_ROUTE, body: "" })).status, 405);
+        assert.equal((await rawRequest(proxyPort, { method: "DELETE", pathname: HISTORY_ROUTE })).status, 405);
         assert.deepEqual(mock.requests, []);
       });
     });

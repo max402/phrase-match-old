@@ -16,7 +16,8 @@
 //
 // - Static routes are an exact allowlist: /, /index.html, /styles.css,
 //   /app.mjs, /card.mjs, /session.mjs, /lookup-client.mjs, /sse.mjs,
-//   /contract-validate.mjs, /schemas.gen.mjs and /device-token.mjs,
+//   /contract-validate.mjs, /schemas.gen.mjs, /device-token.mjs and
+//   /history.mjs,
 //   served as GET/HEAD from this directory. The allowlist is matched by
 //   exact pathname, so nothing outside it (and no traversal trick) ever
 //   reaches a file or upstream.
@@ -43,7 +44,9 @@
 //   Authorization and X-Device-Token on the session routes (#314), and on
 //   the lookup-job routes additionally Authorization, Idempotency-Key and
 //   X-Session-Credential (#398); the legacy lookup route forwards neither
-//   of those, as before.
+//   of those, as before. The history route forwards only Authorization and
+//   Accept, and its upstream path is rebuilt from the limit and before
+//   parameters only (feature 3).
 // - Response bytes are piped through as they arrive — no buffering — so an
 //   SSE frame reaches the browser as soon as the backend flushes it.
 // - Cancellation propagates both ways: when the browser disconnects or
@@ -73,6 +76,9 @@ export const LOOKUP_ROUTE = "/api/v1/lookups";
 
 /** The lookup-job submit route forwarded upstream (#398); its events route is `${LOOKUP_JOBS_ROUTE}/{jobId}/events`. */
 export const LOOKUP_JOBS_ROUTE = "/api/v1/lookup-jobs";
+
+/** The history route forwarded upstream (feature 3). */
+export const HISTORY_ROUTE = "/api/v1/history";
 
 /** The UUID shape a job id in a forwarded events path must carry (#398). */
 const JOB_ID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -112,6 +118,7 @@ export const STATIC_ROUTES = Object.freeze({
   "/contract-validate.mjs": Object.freeze(["contract-validate.mjs", "text/javascript; charset=utf-8"]),
   "/schemas.gen.mjs": Object.freeze(["schemas.gen.mjs", "text/javascript; charset=utf-8"]),
   "/device-token.mjs": Object.freeze(["device-token.mjs", "text/javascript; charset=utf-8"]),
+  "/history.mjs": Object.freeze(["history.mjs", "text/javascript; charset=utf-8"]),
 });
 
 /** Browser request headers forwarded upstream; everything else stays here. */
@@ -148,6 +155,9 @@ export const FORWARDED_JOBS_REQUEST_HEADERS = Object.freeze([
   "x-session-credential",
 ]);
 
+/** The history route forwards only the account credential and Accept (feature 3). */
+export const FORWARDED_HISTORY_REQUEST_HEADERS = Object.freeze(["authorization", "accept"]);
+
 /** Backend response headers forwarded to the browser. */
 const FORWARDED_RESPONSE_HEADERS = Object.freeze(["content-type", "location", "cache-control"]);
 
@@ -156,6 +166,18 @@ const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1"]);
 /** The contract's pre-stream error envelope (poc-plan §4). */
 function envelope(code, message, retryable) {
   return { code, message, retryable };
+}
+
+/** Rebuild the history upstream path from the limit and before parameters only. */
+export function historyUpstreamPath(rawUrl) {
+  const query = rawUrl.split("?", 2)[1] ?? "";
+  const params = new URLSearchParams(query);
+  const parts = [];
+  for (const name of ["limit", "before"]) {
+    const value = params.get(name);
+    if (value !== null) parts.push(`${name}=${encodeURIComponent(value)}`);
+  }
+  return parts.length === 0 ? HISTORY_ROUTE : `${HISTORY_ROUTE}?${parts.join("&")}`;
 }
 
 /**
@@ -348,12 +370,28 @@ export async function startProxy({
       return;
     }
 
+    // The history route (feature 3): GET only, forwarding only
+    // authorization and accept, with the upstream path rebuilt from the
+    // limit and before parameters only.
+    if (pathname === HISTORY_ROUTE) {
+      if (req.method !== "GET") {
+        sendJson(
+          res,
+          405,
+          envelope("invalid_request", `The history route accepts GET only, not ${req.method}.`, false)
+        );
+        return;
+      }
+      await proxyUpstreamRequest(req, res, HISTORY_ROUTE, FORWARDED_HISTORY_REQUEST_HEADERS, "GET", historyUpstreamPath(url));
+      return;
+    }
+
     // Everything else is refused here and never reaches the upstream.
     sendJson(res, 404, envelope("not_found", `No route for ${req.method} ${pathname}.`, false));
   }
 
   /** Forward one buffered request on `routePath` and pipe the response through. */
-  async function proxyUpstreamRequest(req, res, routePath, forwardedHeaders, method) {
+  async function proxyUpstreamRequest(req, res, routePath, forwardedHeaders, method, upstreamPath = routePath) {
     // Buffer the request body up to the contract's 32 KiB cap (poc-plan §4).
     // An oversized body keeps being drained (so the socket is not left
     // hanging) but is not buffered; the answer is the contract's 413.
@@ -384,7 +422,7 @@ export async function startProxy({
 
     let upstreamRes;
     try {
-      upstreamRes = await requestUpstream(backend, controller.signal, req.headers, body, routePath, forwardedHeaders, method);
+      upstreamRes = await requestUpstream(backend, controller.signal, req.headers, body, upstreamPath, forwardedHeaders, method);
     } catch (cause) {
       if (res.destroyed || controller.signal.aborted) return;
       if (cause?.code === "aborted" || controller.signal.aborted) return;
@@ -487,7 +525,7 @@ if (invokedDirectly) {
     .then(({ port }) => {
       console.log(`Phrase Match browser companion serving http://127.0.0.1:${port}`);
       console.log(
-        `Forwarding POST ${LOOKUP_ROUTE}, the /api/v1/lookup-jobs routes and the /api/v1/sessions routes to ${parseBackendUrl(backendUrl)}`
+        `Forwarding POST ${LOOKUP_ROUTE}, the /api/v1/lookup-jobs routes, the /api/v1/sessions routes and GET ${HISTORY_ROUTE} to ${parseBackendUrl(backendUrl)}`
       );
     })
     .catch((cause) => {

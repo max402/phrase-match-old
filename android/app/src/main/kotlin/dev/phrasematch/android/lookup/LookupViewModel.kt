@@ -168,6 +168,10 @@ class LookupViewModel(
     /** The request whose completion write has been claimed. */
     private var claimedRequestId: Int? = null
 
+    /** The request whose failure has already been recorded (feature 3), so a
+     *  failure landing twice records one row. */
+    private var failureRecordedRequestId: Int? = null
+
     private var cacheJob: Job? = null
     private var lookupJob: Job? = null
 
@@ -219,8 +223,16 @@ class LookupViewModel(
 
         if (!PhraseKey.isValid(phrase)) {
             // Refused input sends nothing and reads nothing: there is no phrase to
-            // look up, and no key to read a snapshot under.
+            // look up, and no key to read a snapshot under. A non-blank refusal
+            // of at most 160 code points with a session still earns one failed
+            // device-history row (feature 3, rule 3); NotConfigured never does.
             publishRefused(MobileFailure.InvalidInput)
+            val refusedSession = session
+            if (refusedSession != null && phrase.isNotBlank() &&
+                phrase.codePointCount(0, phrase.length) <= 160
+            ) {
+                workScope.launch { recordFailureGuarded(id, refusedSession, phrase, localOutcome(MobileFailure.InvalidInput)) }
+            }
             return
         }
 
@@ -360,6 +372,7 @@ class LookupViewModel(
         activeRequestId = nextRequestId
         answeredRequestId = null
         claimedRequestId = null
+        failureRecordedRequestId = null
         return nextRequestId
     }
 
@@ -416,22 +429,22 @@ class LookupViewModel(
                     is LookupEvent.Complete -> onComplete(id, captured, event.result)
 
                     is LookupEvent.LookupError ->
-                        onFailure(id, captured, FailureMapper.fromLookupError(event.error))
+                        onFailure(id, captured, phrase, FailureMapper.fromLookupError(event.error))
                 }
             }
             val left = _state.value.lookup
             if (left is LookupState.Submitting || left is LookupState.Provisional) {
-                onFailure(id, captured, MobileFailure.Interrupted)
+                onFailure(id, captured, phrase, MobileFailure.Interrupted)
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (failure: ClientFailure) {
-            onFailure(id, captured, FailureMapper.from(failure))
+            onFailure(id, captured, phrase, FailureMapper.from(failure))
         } catch (refusal: SerializationException) {
             // The only contract error the client raises before its first byte: the
             // text this submission handed it was refused on its way out, which is a
             // verdict on the input, not on the backend.
-            onFailure(id, captured, MobileFailure.InvalidInput)
+            onFailure(id, captured, phrase, MobileFailure.InvalidInput)
         }
     }
 
@@ -471,13 +484,31 @@ class LookupViewModel(
      *
      *  Not marked as an answer: a cache read that is still in flight when the stream
      *  breaks may still finish and put the snapshot up beside this failure. */
-    private fun onFailure(id: Int, captured: BackendSession, failure: MobileFailure) {
-        land(id, captured, false, "lookup failure ignored -> late") { current ->
+    private suspend fun onFailure(id: Int, captured: BackendSession, phrase: String, failure: MobileFailure) {
+        val landed = land(id, captured, false, "lookup failure ignored -> late") { current ->
             current.copy(
                 lookup = LookupState.Failed(failure),
                 failure = failure,
                 isRefreshing = false,
             )
+        }
+        // Only a failure that actually landed on its own screen is recorded;
+        // a superseded or cancelled request's failure lands nowhere (AC15).
+        if (landed) recordFailureGuarded(id, captured, phrase, localOutcome(failure))
+    }
+
+    /** Append one failed device-history row for request [id], once. Store
+     *  failures are ignored (the failure verdict already landed); cancellation
+     *  is rethrown. */
+    private suspend fun recordFailureGuarded(id: Int, captured: BackendSession, phrase: String, outcome: String) {
+        if (failureRecordedRequestId == id) return
+        failureRecordedRequestId = id
+        try {
+            captured.store.recordFailure(phrase, outcome, clock.instant())
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (storageFailure: Exception) {
+            emitLog("failure record refused -> storage")
         }
     }
 
@@ -509,12 +540,12 @@ class LookupViewModel(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (refusal: Exception) {
-            if (offline) landOffline(id, captured, null) else emitLog("cache read refused -> storage")
+            if (offline) landOffline(id, captured, phrase, null) else emitLog("cache read refused -> storage")
             return
         }
 
         if (offline) {
-            landOffline(id, captured, snapshot)
+            landOffline(id, captured, phrase, snapshot)
             return
         }
 
@@ -532,7 +563,7 @@ class LookupViewModel(
      *  `retryable: true`, which is what [MobileFailure.Offline] is: no envelope
      *  exists behind it, and resubmitting is the fix once the device can reach a
      *  backend again. */
-    private fun landOffline(id: Int, captured: BackendSession, snapshot: CardEnvelope?) {
+    private suspend fun landOffline(id: Int, captured: BackendSession, phrase: String, snapshot: CardEnvelope?) {
         val landed = land(id, captured, true, "offline verdict ignored -> late") { current ->
             current.copy(
                 lookup = LookupState.Failed(MobileFailure.Offline),
@@ -542,6 +573,7 @@ class LookupViewModel(
             )
         }
         if (!landed) return
+        recordFailureGuarded(id, captured, phrase, localOutcome(MobileFailure.Offline))
         answeredRequestId = id
         emitLog(if (snapshot == null) "lookup offline -> no snapshot" else "lookup offline -> snapshot")
         if (snapshot != null) observeShownCard(captured, snapshot.id)

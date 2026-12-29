@@ -552,7 +552,7 @@ class FixtureBackendTest {
 
             var refusal: Exception? = null
             try {
-                container.session.client.history(10)
+                container.session.client.history("test-credential", 10)
             } catch (expected: Exception) {
                 refusal = expected
             }
@@ -580,7 +580,7 @@ class FixtureBackendTest {
             val container = newContainer(endpoint)
             try {
                 try {
-                    container.session.client.history(10)
+                    container.session.client.history("test-credential", 10)
                 } catch (refused: Exception) {
                     // The refusal is expected; the route is left unclaimed.
                 }

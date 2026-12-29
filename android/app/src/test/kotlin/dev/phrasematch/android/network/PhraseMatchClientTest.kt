@@ -795,7 +795,7 @@ class PhraseMatchClientTest {
 
         val failure = runCatching {
             within(20.seconds) {
-                client(lookupDeadline = 120.seconds, requestDeadline = 300.milliseconds).history(20, null)
+                client(lookupDeadline = 120.seconds, requestDeadline = 300.milliseconds).history("test-credential", 20, null)
             }
         }.exceptionOrNull()
 
@@ -813,7 +813,7 @@ class PhraseMatchClientTest {
         val subject = client()
 
         within {
-            subject.history(20, "00009007199254740997")
+            subject.history("test-credential", 20, "00009007199254740997")
             subject.fetchCard(cardId)
             subject.saveCard(cardId, seedContent(), 3)
         }
@@ -840,8 +840,8 @@ class PhraseMatchClientTest {
     fun theJsonHalfRefusesLimitsOutsideOneToHundredWithoutARequest() {
         val subject = client()
 
-        assertThrows(IllegalArgumentException::class.java) { within { subject.history(0, null) } }
-        assertThrows(IllegalArgumentException::class.java) { within { subject.history(101, null) } }
+        assertThrows(IllegalArgumentException::class.java) { within { subject.history("test-credential", 0, null) } }
+        assertThrows(IllegalArgumentException::class.java) { within { subject.history("test-credential", 101, null) } }
         assertEquals(0, server.requestCount)
     }
 

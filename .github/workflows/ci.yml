@@ -93,6 +93,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/setup-node@v5
+        with:
+          # The story end-to-end test (HistoryFollowsAccountEndToEndTest)
+          # drives the web page through `node ../web/e2e/story-journey.mjs`.
+          node-version: '24'
       - uses: gradle/actions/setup-gradle@v4
         with:
           # setup-gradle is the sole Gradle cache manager: pushes to main

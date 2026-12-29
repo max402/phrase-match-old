@@ -25,7 +25,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { InterruptedLookupError } from "./lookup-client.mjs";
+import { AbortLookupError, InterruptedLookupError, StreamLookupError } from "./lookup-client.mjs";
 import { bindLookupPage } from "./app.mjs";
 import { renderCard } from "./card.mjs";
 
@@ -1508,6 +1508,165 @@ describe("signed-in lookups (#398)", () => {
     for (const call of calls.filter((c) => c.url !== "/api/v1/sessions/google")) {
       assert.equal(call.headers["x-device-token"], undefined, `${call.url} carries no device token`);
     }
+  });
+});
+
+describe("history (feature 3)", () => {
+  function addHistoryControls(page) {
+    const status = new DomElement("p", page.doc);
+    status.id = "history-status";
+    const list = new DomElement("ol", page.doc);
+    list.id = "history-list";
+    const more = new DomElement("button", page.doc);
+    more.id = "history-more";
+    more.hidden = true;
+    more.textContent = "Load more";
+    page.elements.set("history-status", status);
+    page.elements.set("history-list", list);
+    page.elements.set("history-more", more);
+    page.historyStatus = status;
+    page.historyList = list;
+    page.historyMore = more;
+    return page;
+  }
+
+  function controlledLookup() {
+    const calls = [];
+    const lookupImpl = (phrase, options) => {
+      const call = { phrase, options };
+      call.promise = new Promise((resolve, reject) => {
+        call.resolve = resolve;
+        call.reject = reject;
+      });
+      calls.push(call);
+      return call.promise;
+    };
+    return { calls, lookupImpl };
+  }
+
+  const historyRows = (page) => elementsWithTag(page.historyList, "LI");
+
+  it("records a completed lookup and a provider_timeout failure", async () => {
+    const page = addHistoryControls(makePage());
+    const { calls, lookupImpl } = controlledLookup();
+    bindLookupPage(page.doc, { lookupImpl, storage: memoryStorage() });
+    await waitFor(() => page.historyStatus.textContent === "No lookups yet.");
+
+    submitOnPage(page, "делать из мухи слона");
+    calls[0].resolve({ card: SEED_CARD, servedFrom: "stored" });
+    await waitFor(() => historyRows(page).length === 1);
+
+    submitOnPage(page, "небывалая фраза");
+    calls[1].reject(new StreamLookupError({ code: "provider_timeout", message: "Provider timed out.", retryable: true }));
+    await waitFor(() => historyRows(page).length === 2);
+
+    const rows = historyRows(page);
+    assert.equal(rows[0].dataset.outcome, "provider_timeout");
+    assert.ok(rows[0].textContent.includes("небывалая фраза"));
+    assert.ok(rows[0].textContent.includes("Failed: provider_timeout"));
+    assert.equal(rows[1].dataset.outcome, "completed");
+    assert.ok(rows[1].textContent.includes("делать из мухи слона"));
+    assert.ok(!rows[1].textContent.includes("Failed:"));
+  });
+
+  it("records nothing for a superseded lookup", async () => {
+    const page = addHistoryControls(makePage());
+    const { calls, lookupImpl } = controlledLookup();
+    bindLookupPage(page.doc, { lookupImpl, storage: memoryStorage() });
+    submitOnPage(page, "первая фраза");
+    submitOnPage(page, "вторая фраза");
+    calls[1].resolve({ card: SEED_CARD, servedFrom: "stored" });
+    await waitFor(() => historyRows(page).length === 1);
+    calls[0].reject(new AbortLookupError("cancelled"));
+    await delay(25);
+    assert.equal(historyRows(page).length, 1);
+    assert.ok(historyRows(page)[0].textContent.includes("вторая фраза"));
+  });
+
+  it("signed out history stays local and makes no history GET", async () => {
+    const page = addHistoryControls(makePage());
+    const calls = [];
+    const fetchImpl = (url) => {
+      calls.push(url);
+      return Promise.resolve(new Response("", { status: 404 }));
+    };
+    const { calls: lookupCalls, lookupImpl } = controlledLookup();
+    bindLookupPage(page.doc, { lookupImpl, fetchImpl, storage: memoryStorage() });
+    await waitFor(() => page.historyStatus.textContent === "No lookups yet.");
+    submitOnPage(page, "делать из мухи слона");
+    lookupCalls[0].resolve({ card: SEED_CARD, servedFrom: "stored" });
+    await waitFor(() => historyRows(page).length === 1);
+    assert.deepEqual(calls, [], "no history request while signed out");
+  });
+
+  it("signed in history renders the server page", async () => {
+    const page = addHistoryControls(makePage());
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
+    storage.setItem("phrasematch.history", JSON.stringify([{ phrase: "local only", lookedUpAt: "2026-12-28T10:00:00.000Z", outcome: "completed" }]));
+    const fetchImpl = (url) => {
+      assert.equal(url, "/api/v1/history?limit=20");
+      return Promise.resolve(Response.json(readJson("wire/history-page.json")));
+    };
+    bindLookupPage(page.doc, { fetchImpl, storage });
+    await waitFor(() => historyRows(page).length === 2);
+    const rows = historyRows(page);
+    assert.ok(rows[0].textContent.includes("делать из мухи слона"));
+    assert.ok(rows[1].textContent.includes("Делать из мухи слона"));
+    assert.ok(!page.historyList.textContent.includes("local only"), "local rows are not shown signed in");
+    assert.equal(page.historyMore.hidden, false, "nextBefore is non-null");
+  });
+
+  it("a failed history row fills the field without submitting", async () => {
+    const page = addHistoryControls(makePage());
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.history", JSON.stringify([{ phrase: "небывалая фраза", lookedUpAt: "2026-12-28T10:00:00.000Z", outcome: "unsupported_phrase" }]));
+    const { calls, lookupImpl } = controlledLookup();
+    bindLookupPage(page.doc, { lookupImpl, storage });
+    await waitFor(() => historyRows(page).length === 1);
+    const button = elementsWithTag(page.historyList, "BUTTON")[0];
+    button.dispatch("click");
+    assert.equal(page.input.value, "небывалая фраза");
+    assert.equal(page.doc.activeElement, page.input);
+    assert.equal(calls.length, 0, "a failed row makes no lookup");
+  });
+
+  it("a completed history row fills the field and submits", async () => {
+    const page = addHistoryControls(makePage());
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.history", JSON.stringify([{ phrase: "делать из мухи слона", lookedUpAt: "2026-12-28T10:00:00.000Z", outcome: "completed" }]));
+    const { calls, lookupImpl } = controlledLookup();
+    bindLookupPage(page.doc, { lookupImpl, storage });
+    await waitFor(() => historyRows(page).length === 1);
+    elementsWithTag(page.historyList, "BUTTON")[0].dispatch("click");
+    assert.equal(page.input.value, "делать из мухи слона");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].phrase, "делать из мухи слона");
+  });
+
+  it("a rejected history credential falls back to the local list", async () => {
+    const page = addHistoryControls(makePage());
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
+    storage.setItem("phrasematch.history", JSON.stringify([{ phrase: "local phrase", lookedUpAt: "2026-12-28T10:00:00.000Z", outcome: "completed" }]));
+    const fetchImpl = () => Promise.resolve(new Response("", { status: 401 }));
+    bindLookupPage(page.doc, { fetchImpl, storage });
+    await waitFor(() => historyRows(page).length === 1 && storage.getItem("phrasematch.session") === null);
+    assert.ok(page.historyList.textContent.includes("local phrase"));
+  });
+
+  it("Load more appends the next server page", async () => {
+    const page = addHistoryControls(makePage());
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
+    const pageOne = readJson("wire/history-page.json");
+    const pageTwo = { items: [pageOne.items[0]], nextBefore: null };
+    const fetchImpl = (url) =>
+      Promise.resolve(Response.json(url.includes("before=") ? pageTwo : pageOne));
+    bindLookupPage(page.doc, { fetchImpl, storage });
+    await waitFor(() => historyRows(page).length === 2 && page.historyMore.hidden === false);
+    page.historyMore.dispatch("click");
+    await waitFor(() => historyRows(page).length === 3 && page.historyMore.hidden === true);
   });
 });
 

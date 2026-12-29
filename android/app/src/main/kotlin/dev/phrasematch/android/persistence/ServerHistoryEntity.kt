@@ -33,8 +33,9 @@ import androidx.room.Entity
 data class ServerHistoryEntity(
     @ColumnInfo(name = "backend") val backend: String,
     val id: String,
-    @ColumnInfo(name = "card_id") val cardId: String,
+    @ColumnInfo(name = "card_id") val cardId: String?,
     val phrase: String,
-    @ColumnInfo(name = "source_language") val sourceLanguage: String,
+    @ColumnInfo(name = "source_language") val sourceLanguage: String?,
     @ColumnInfo(name = "looked_up_at") val lookedUpAt: String,
+    val outcome: String,
 )

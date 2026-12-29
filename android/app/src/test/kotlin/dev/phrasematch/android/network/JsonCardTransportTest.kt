@@ -135,7 +135,7 @@ class JsonCardTransportTest {
     @Test
     fun historyRequestPreservesConfiguredPrefix() = runBlocking {
         server.enqueue(historyResponse())
-        val page = transport().history(20, null)
+        val page = transport().history("test-credential", 20, null)
 
         val recorded = takeRequest()
         assertEquals("GET", recorded.method)
@@ -146,6 +146,18 @@ class JsonCardTransportTest {
         assertEquals(2, page.items.size)
         assertEquals("9007199254740993", page.nextBefore)
         assertEquals("9007199254740997", page.items.first().id)
+    }
+
+    // AC12 (feature 3): the account credential rides as a Bearer header.
+    @Test
+    fun historySendsTheAccountCredential() = runBlocking {
+        server.enqueue(historyResponse())
+        transport().history("acct-credential-42", 20, null)
+
+        assertEquals(
+            "Bearer acct-credential-42",
+            takeRequest().getHeader("Authorization"),
+        )
     }
 
     @Test
@@ -182,7 +194,7 @@ class JsonCardTransportTest {
         server.enqueue(historyResponse())
         server.enqueue(cardResponse(3))
 
-        transport(endpoint = root).history(20, null)
+        transport(endpoint = root).history("test-credential", 20, null)
         assertEquals("/api/v1/history", takeRequest().url.encodedPath)
 
         transport(endpoint = root).fetchCard(cardId)
@@ -194,7 +206,7 @@ class JsonCardTransportTest {
     @Test
     fun beforeCursorTravelsExactly() = runBlocking {
         server.enqueue(historyResponse())
-        transport().history(20, "00009007199254740997")
+        transport().history("test-credential", 20, "00009007199254740997")
 
         val recorded = takeRequest()
         // The decimal cursor is never round-tripped through a binary integer:
@@ -206,13 +218,13 @@ class JsonCardTransportTest {
     fun limitsOutsideOneToHundredAreRejectedWithoutARequest() {
         val subject = transport()
         assertThrows(IllegalArgumentException::class.java) {
-            runBlocking { subject.history(0, null) }
+            runBlocking { subject.history("test-credential", 0, null) }
         }
         assertThrows(IllegalArgumentException::class.java) {
-            runBlocking { subject.history(101, null) }
+            runBlocking { subject.history("test-credential", 101, null) }
         }
         assertThrows(IllegalArgumentException::class.java) {
-            runBlocking { subject.history(-1, null) }
+            runBlocking { subject.history("test-credential", -1, null) }
         }
         assertEquals(0, server.requestCount)
     }
@@ -223,10 +235,10 @@ class JsonCardTransportTest {
         server.enqueue(historyResponse())
         val subject = transport()
 
-        subject.history(1, null)
+        subject.history("test-credential", 1, null)
         assertEquals("1", takeRequest().url.queryParameter("limit"))
 
-        subject.history(100, null)
+        subject.history("test-credential", 100, null)
         assertEquals("100", takeRequest().url.queryParameter("limit"))
     }
 

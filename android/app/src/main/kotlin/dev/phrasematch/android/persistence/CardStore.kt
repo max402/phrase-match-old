@@ -51,6 +51,13 @@ interface CardStore {
      *  keeps the submitted text exactly as typed. */
     suspend fun recordCompletion(card: CardEnvelope, submittedPhrase: String, completedAt: Instant)
 
+    /** Append exactly one device-history row for a failed lookup at [at],
+     *  carrying [outcome]; touches no card (feature 3, rule 3). */
+    suspend fun recordFailure(phrase: String, outcome: String, at: Instant) {}
+
+    /** Delete this scope's cached server history (feature 3, rule 8). */
+    suspend fun clearServerHistory() {}
+
     /** Store [card] as this scope's snapshot under the card's own id, guarded
      *  the same way [recordCompletion] guards it: an older arriving revision
      *  cannot replace a newer cached snapshot of the same card (ADR 0001
@@ -111,7 +118,8 @@ interface CardStore {
  */
 data class DeviceHistoryEntry(
     val id: UUID,
-    val cardId: UUID,
+    val cardId: UUID?,
     val phrase: String,
     val completedAt: Instant,
+    val outcome: String = "completed",
 )

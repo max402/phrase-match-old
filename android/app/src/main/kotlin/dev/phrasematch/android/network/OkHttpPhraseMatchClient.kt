@@ -112,8 +112,8 @@ class OkHttpPhraseMatchClient(
      *  #172's. */
     private val idempotencyKeys = ConcurrentHashMap<String, String>()
 
-    override suspend fun history(limit: Int, before: String?): HistoryPage =
-        jsonTransport.history(limit, before)
+    override suspend fun history(credential: String, limit: Int, before: String?): HistoryPage =
+        jsonTransport.history(credential, limit, before)
 
     override suspend fun fetchCard(id: UUID): FetchedCard = jsonTransport.fetchCard(id)
 

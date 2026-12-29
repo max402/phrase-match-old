@@ -78,6 +78,7 @@ import {
 import { renderCard, renderPreview } from "./card.mjs";
 import { accountCredential, createSessionStore, isExpired } from "./session.mjs";
 import { getDeviceToken } from "./device-token.mjs";
+import { createHistory, fetchHistoryPage, localOutcome } from "./history.mjs";
 
 /** The session routes the sign-in flow calls, all proxied (#314). */
 export const SESSION_ANONYMOUS_ROUTE = "/api/v1/sessions/anonymous";
@@ -112,6 +113,7 @@ export function createSession({
   clearResult = () => {},
   setRetry = () => {},
   lookupContext = () => ({}),
+  onSettled = () => {},
 } = {}) {
   let activeId = 0;
   let activeController = null;
@@ -179,6 +181,7 @@ export function createSession({
       // superseded lookup cannot repaint the current result. The completed
       // card is rendered from this resolved promise, not from the event.
       if (id !== activeId) return;
+      onSettled(phrase, "completed");
       showCard(result?.card);
       setStatus(result?.servedFrom === "stored" ? "Lookup complete (stored card)." : "Lookup complete.");
     } catch (error) {
@@ -195,6 +198,7 @@ export function createSession({
         // message is presented verbatim (with its code) in the status
         // region, the provisional display is cleared, and a retryable
         // envelope offers the Retry button.
+        onSettled(phrase, localOutcome(error.code));
         failWithRetry(error, phrase, formatStreamError(error));
         return;
       }
@@ -204,6 +208,7 @@ export function createSession({
         // the redirect status itself. Both mean the same thing, and the POST
         // was not replayed either way. The redirect guidance is kept as-is
         // from T-015; a redirect carries no retry envelope, so no Retry.
+        onSettled(phrase, localOutcome(error.code));
         clearResult();
         fail(redirectMessage(error.status));
         return;
@@ -211,6 +216,7 @@ export function createSession({
       if (error instanceof HttpLookupError) {
         // A typed HTTP failure: the envelope's message is presented in the
         // status region, and a retryable envelope offers the Retry button.
+        onSettled(phrase, localOutcome(error.code));
         failWithRetry(error, phrase, formatStreamError(error));
         return;
       }
@@ -221,9 +227,11 @@ export function createSession({
       ) {
         // eof / transport / timeout: the stream never delivered a terminal
         // event; the failure is always explicitly recoverable.
+        onSettled(phrase, "no_response");
         failWithRetry(error, phrase, error.message);
         return;
       }
+      onSettled(phrase, "no_response");
       clearResult();
       fail(error instanceof Error && error.message !== "" ? error.message : "The lookup failed.");
     }
@@ -361,6 +369,7 @@ export function createSignInController({
   tokenFn,
   store = createSessionStore(resolvePageStorage()),
   deviceToken = () => "",
+  onSignedIn = () => {},
 } = {}) {
   const setStatus = (text) => {
     if (statusRegion !== null) statusRegion.textContent = text;
@@ -449,6 +458,7 @@ export function createSignInController({
       // cancelled or failed exchange never leaves the tab announced as
       // signed in.
       store.save({ ...issued, account: true });
+      onSignedIn();
       setStatus("Signed in.");
     } catch (error) {
       const detail =
@@ -542,6 +552,138 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
   const sessionStore = createSessionStore(pageStorage);
   const deviceToken = getDeviceToken(pageStorage);
 
+  // --- History (feature 3) ----------------------------------------------------
+  // Optional elements: page doubles without them bind the rest of the page.
+  const historyStatusEl = doc.getElementById("history-status");
+  const historyListEl = doc.getElementById("history-list");
+  const historyMoreEl = doc.getElementById("history-more");
+  const historyHasElements = historyStatusEl !== null && historyListEl !== null && historyMoreEl !== null;
+  const historyStore = createHistory(pageStorage);
+  const historyFetchImpl = fetchImpl ?? ((url, init) => fetch(url, init));
+  let historyGeneration = 0;
+  let historyNextBefore = null;
+
+  function clearHistoryList() {
+    if (historyListEl === null) return;
+    while (historyListEl.firstChild !== null) historyListEl.removeChild(historyListEl.firstChild);
+  }
+
+  function historyRowTime(lookedUpAt) {
+    const date = new Date(lookedUpAt);
+    return Number.isNaN(date.getTime()) ? String(lookedUpAt) : date.toLocaleString();
+  }
+
+  function appendHistoryRow(entry) {
+    if (historyListEl === null) return;
+    const item = doc.createElement("li");
+    item.dataset.outcome = entry.outcome;
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.textContent = entry.phrase;
+    button.addEventListener("click", () => {
+      input.value = entry.phrase;
+      if (entry.outcome === "completed") {
+        runSubmit();
+      } else {
+        syncRetry();
+        input.focus();
+      }
+    });
+    const time = doc.createElement("span");
+    time.textContent = historyRowTime(entry.lookedUpAt);
+    item.appendChild(button);
+    item.appendChild(time);
+    if (entry.outcome !== "completed") {
+      item.appendChild(doc.createTextNode(` · Failed: ${entry.outcome}`));
+    }
+    historyListEl.appendChild(item);
+  }
+
+  function renderLocalHistory() {
+    if (!historyHasElements) return;
+    clearHistoryList();
+    const entries = historyStore.list();
+    for (const entry of entries) appendHistoryRow(entry);
+    historyNextBefore = null;
+    historyMoreEl.hidden = true;
+    historyStatusEl.textContent = entries.length === 0 ? "No lookups yet." : "";
+  }
+
+  function historyCredential() {
+    try {
+      return accountCredential(sessionStore);
+    } catch {
+      return null;
+    }
+  }
+
+  function handleHistoryUnauthorized(sentCredential) {
+    if (sessionStore.get()?.credential === sentCredential) {
+      sessionStore.clear();
+      if (accountStatusEl !== null) accountStatusEl.textContent = "";
+    }
+    renderLocalHistory();
+  }
+
+  async function renderHistory() {
+    if (!historyHasElements) return;
+    const generation = ++historyGeneration;
+    const credential = historyCredential();
+    if (credential === null) {
+      renderLocalHistory();
+      return;
+    }
+    let page;
+    try {
+      page = await fetchHistoryPage({ fetchImpl: historyFetchImpl, credential });
+    } catch (error) {
+      if (generation !== historyGeneration) return;
+      if (error?.status === 401) {
+        handleHistoryUnauthorized(credential);
+        return;
+      }
+      clearHistoryList();
+      historyNextBefore = null;
+      historyMoreEl.hidden = true;
+      historyStatusEl.textContent = "History could not be loaded.";
+      return;
+    }
+    if (generation !== historyGeneration) return;
+    clearHistoryList();
+    for (const entry of page.items) appendHistoryRow(entry);
+    historyNextBefore = page.nextBefore;
+    historyMoreEl.hidden = page.nextBefore === null || page.nextBefore === undefined;
+    historyStatusEl.textContent = page.items.length === 0 ? "No lookups yet." : "";
+  }
+
+  async function loadMoreHistory() {
+    if (!historyHasElements || historyNextBefore === null) return;
+    const generation = historyGeneration;
+    const credential = historyCredential();
+    if (credential === null) {
+      renderHistory();
+      return;
+    }
+    const before = historyNextBefore;
+    let page;
+    try {
+      page = await fetchHistoryPage({ fetchImpl: historyFetchImpl, credential, before });
+    } catch (error) {
+      if (generation !== historyGeneration) return;
+      if (error?.status === 401) {
+        handleHistoryUnauthorized(credential);
+        return;
+      }
+      historyMoreEl.hidden = true;
+      historyStatusEl.textContent = "History could not be loaded.";
+      return;
+    }
+    if (generation !== historyGeneration) return;
+    for (const entry of page.items) appendHistoryRow(entry);
+    historyNextBefore = page.nextBefore;
+    historyMoreEl.hidden = page.nextBefore === null || page.nextBefore === undefined;
+  }
+
   // --- Retry state -----------------------------------------------------------
   // Retry is offered for the failed phrase and shown only while the field
   // still holds exactly that phrase. Every submission clears it, and anything
@@ -595,6 +737,10 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
   const session = createSession({
     lookupImpl,
     fetchImpl,
+    onSettled: (phrase, outcome) => {
+      historyStore.add(phrase, new Date().toISOString(), outcome);
+      renderHistory();
+    },
     setRetry,
     // Signed-in lookups (#398): the page submits jobs with the device
     // token, and with the stored account credential when one is live at
@@ -618,6 +764,7 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
             sessionStore.clear();
             if (accountStatusEl !== null) accountStatusEl.textContent = "";
           }
+          renderHistory();
         },
       };
     },
@@ -716,6 +863,9 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
       tokenFn,
       store: sessionStore,
       deviceToken: () => deviceToken,
+      onSignedIn: () => {
+        renderHistory();
+      },
     });
   }
 
@@ -733,6 +883,14 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
       input.focus();
     });
   }
+
+  if (historyMoreEl !== null) {
+    historyMoreEl.addEventListener("click", () => {
+      void loadMoreHistory();
+    });
+  }
+
+  renderHistory();
 }
 
 /**

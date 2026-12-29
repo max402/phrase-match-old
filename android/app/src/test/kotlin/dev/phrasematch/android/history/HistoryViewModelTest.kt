@@ -2,6 +2,10 @@ package dev.phrasematch.android.history
 
 import dev.phrasematch.android.configuration.BackendEndpoint
 import dev.phrasematch.android.configuration.BackendSession
+import dev.phrasematch.android.account.AccountSessionManager
+import dev.phrasematch.android.account.IdentityClient
+import dev.phrasematch.android.account.SessionCredentialStore
+import dev.phrasematch.android.account.StoredSession
 import dev.phrasematch.android.configuration.NetworkMonitor
 import dev.phrasematch.android.contract.ApiError
 import dev.phrasematch.android.contract.CardContent
@@ -19,7 +23,9 @@ import dev.phrasematch.android.network.FetchedCard
 import dev.phrasematch.android.network.PhraseMatchClient
 import dev.phrasematch.android.persistence.CardStore
 import dev.phrasematch.android.persistence.DeviceHistoryEntry
+import java.time.Clock
 import java.time.Instant
+import java.time.ZoneOffset
 import java.util.UUID
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.suspendCoroutine
@@ -119,7 +125,7 @@ private class Call<T>(private val ignoresCancellation: Boolean = false) {
 }
 
 /** One `history` call, with the arguments it was made with. */
-private class HistoryCall(val limit: Int, val before: String?, ignoresCancellation: Boolean) {
+private class HistoryCall(val credential: String, val limit: Int, val before: String?, ignoresCancellation: Boolean) {
     private val call = Call<HistoryPage>(ignoresCancellation)
     val abandoned: Boolean get() = call.abandoned
     fun complete(page: HistoryPage) = call.complete(page)
@@ -150,8 +156,8 @@ private class FakeHistoryClient : PhraseMatchClient {
     override fun lookup(phrase: String): Flow<LookupEvent> =
         throw UnsupportedOperationException("the history surface streams no lookups")
 
-    override suspend fun history(limit: Int, before: String?): HistoryPage {
-        val call = HistoryCall(limit, before, ignoresCancellation)
+    override suspend fun history(credential: String, limit: Int, before: String?): HistoryPage {
+        val call = HistoryCall(credential, limit, before, ignoresCancellation)
         historyCalls += call
         return call.await()
     }
@@ -255,6 +261,15 @@ private class FakeHistoryStore : CardStore {
         // Device history is a separate collection: merging a page never appends to it.
     }
 
+    var clearServerHistoryCalls = 0
+        private set
+
+    override suspend fun clearServerHistory() {
+        clearServerHistoryCalls += 1
+        serverById.clear()
+        serverFlow.value = emptyList()
+    }
+
     override fun serverHistory(): Flow<List<HistoryItem>> = serverFlow
 
     override suspend fun clearAll() {
@@ -315,20 +330,61 @@ private fun pageOf(items: List<HistoryItem>, nextBefore: String?): HistoryPage =
  *  connectivity flag, one log sink, and a collector recording every published
  *  state. The session hangs off the test dispatcher with its job parented to the
  *  test job, so cancelling it is one line and nothing outlives the test. */
+private class MemorySessionStore(initial: StoredSession?) : SessionCredentialStore {
+    var stored: StoredSession? = initial
+    override suspend fun read(backendKey: String): StoredSession? = stored
+    override suspend fun write(backendKey: String, session: StoredSession) {
+        stored = session
+    }
+
+    override suspend fun clear(backendKey: String) {
+        stored = null
+    }
+}
+
+private class NoopIdentityClient : IdentityClient {
+    override suspend fun createAnonymous() = throw UnsupportedOperationException()
+    override suspend fun current(credential: String) = throw UnsupportedOperationException()
+    override suspend fun googleNonce(credential: String) = throw UnsupportedOperationException()
+    override suspend fun exchangeGoogle(credential: String, idToken: String) = throw UnsupportedOperationException()
+    override suspend fun restoreGoogle(credential: String, idToken: String) = throw UnsupportedOperationException()
+    override suspend fun deleteAccount(credential: String) = throw UnsupportedOperationException()
+}
+
 private class Harness(
     testScope: TestScope,
     connected: Boolean = true,
+    signedIn: Boolean = true,
 ) {
     val client = FakeHistoryClient()
     val store = FakeHistoryStore()
     val network = FakeNetwork(connected)
     val log = LogRecorder()
+    val sessionStore = MemorySessionStore(
+        if (signedIn) {
+            StoredSession(
+                principalId = "account-1",
+                credential = "acct-credential",
+                expiresAt = "2027-01-01T00:00:00Z",
+                isAccount = true,
+            )
+        } else {
+            null
+        },
+    )
+    val account = AccountSessionManager(
+        BackendEndpoint.parse("http://127.0.0.1:8080").backendKey,
+        NoopIdentityClient(),
+        sessionStore,
+        Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC),
+    )
 
     val session: BackendSession = BackendSession(
         id = UUID.randomUUID(),
         endpoint = BackendEndpoint.parse("http://127.0.0.1:8080"),
         client = client,
         store = store,
+        account = account,
         scope = CoroutineScope(testScope.coroutineContext + SupervisorJob()),
     )
 
@@ -357,12 +413,13 @@ private class Harness(
 private fun historyTest(
     dispatcher: TestDispatcher = UnconfinedTestDispatcher(),
     connected: Boolean = true,
+    signedIn: Boolean = true,
     body: suspend TestScope.(Harness) -> Unit,
 ): Unit {
     Dispatchers.setMain(dispatcher)
     try {
         runTest(dispatcher) {
-            val harness = Harness(this, connected)
+            val harness = Harness(this, connected, signedIn)
             advanceUntilIdle()
             try {
                 body(harness)
@@ -445,6 +502,55 @@ class HistoryViewModelTest {
         assertTrue("the device is offline", harness.state.offline)
         assertFalse("an offline open is not loading", harness.state.loading)
         assertEquals("the cached server rows are the answer", listOf("10"), harness.state.serverRows.map { it.id })
+    }
+
+    // ---- account decides the list (feature 3) ------------------------------
+
+    /** AC16: open() without an account credential makes zero history requests
+     *  and clears cached server rows, selecting the device list. */
+    @Test
+    fun anonymousWriterNeverRequestsServerHistory() = historyTest(signedIn = false) { harness ->
+        harness.store.seedServer(listOf(item("10", CARD_A, "альфа")))
+        harness.store.seedDevice(listOf(DeviceHistoryEntry(UUID.randomUUID(), CARD_A_ID, "альфа", Instant.EPOCH)))
+
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        assertEquals(0, harness.client.historyCallCount)
+        assertEquals(HistoryScope.DEVICE, harness.state.scope)
+        assertEquals(1, harness.store.clearServerHistoryCalls)
+        assertTrue("cached server rows are cleared", harness.store.serverIds().isEmpty())
+        assertEquals(1, harness.state.deviceRows.size)
+    }
+
+    /** AC17: open() with a live account session requests history with its
+     *  credential and selects the server list. */
+    @Test
+    fun signedInWriterLoadsServerHistoryWithCredential() = historyTest(signedIn = true) { harness ->
+        harness.viewModel.open()
+        advanceUntilIdle()
+
+        assertEquals(1, harness.client.historyCallCount)
+        assertEquals("acct-credential", harness.client.historyCalls[0].credential)
+        assertEquals(20, harness.client.historyCalls[0].limit)
+        assertNull(harness.client.historyCalls[0].before)
+        assertEquals(HistoryScope.SERVER, harness.state.scope)
+    }
+
+    /** AC18: a 401 history answer invalidates the sent credential and
+     *  selects the device list. */
+    @Test
+    fun rejectedCredentialFallsBackToDeviceHistory() = historyTest(signedIn = true) { harness ->
+        harness.store.seedDevice(listOf(DeviceHistoryEntry(UUID.randomUUID(), CARD_A_ID, "альфа", Instant.EPOCH)))
+
+        harness.viewModel.open()
+        advanceUntilIdle()
+        harness.client.historyCalls[0].fail(ClientFailure.Http(401, null))
+        advanceUntilIdle()
+
+        assertEquals(HistoryScope.DEVICE, harness.state.scope)
+        assertNull("the rejected credential is invalidated", harness.sessionStore.stored)
+        assertEquals(1, harness.state.deviceRows.size)
     }
 
     // ---- pagination: cursor, failure and retry ------------------------------

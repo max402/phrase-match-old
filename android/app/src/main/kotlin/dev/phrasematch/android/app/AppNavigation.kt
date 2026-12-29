@@ -466,11 +466,13 @@ private fun HistoryDestination(
         } else {
             // Back on the list, no card is open: a selection left behind would
             // let its card failure take the list's Retry.
-            LaunchedEffect(viewModel) { viewModel.clearSelection() }
+            LaunchedEffect(viewModel) {
+                viewModel.clearSelection()
+                viewModel.open()
+            }
             val state by viewModel.state.collectAsStateWithLifecycle()
             HistoryScreen(
                 state = state,
-                onScopeChange = viewModel::refresh,
                 onSelect = { cardId ->
                     viewModel.select(cardId)
                     navController.navigate(AppRoutes.historyCard(cardId))

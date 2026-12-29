@@ -101,6 +101,25 @@ object WireValidation {
 
     val SERVED_FROM_VALUES: Set<String> = setOf("stored", "generated")
 
+    /** The 15 history outcomes of contract/wire-schemas.mjs' historyPage enum. */
+    val HISTORY_OUTCOMES: Set<String> = setOf(
+        "completed",
+        "invalid_request",
+        "missing_idempotency_key",
+        "unauthorized",
+        "job_unauthorized",
+        "lookup_in_progress",
+        "idempotency_conflict",
+        "rate_limited",
+        "busy",
+        "storage_failure",
+        "unsupported_phrase",
+        "invalid_provider_output",
+        "provider_timeout",
+        "provider_unavailable",
+        "provider_uncertain",
+    )
+
     val TARGET_LANGUAGES: List<String> = listOf("de", "en")
 
     // Shared with CardContentValidator so the semantic layer reports the same
@@ -264,10 +283,23 @@ object WireValidation {
 
     fun validateHistoryItem(item: HistoryItem, field: String) {
         requireDecimalString(item.id, "$field id")
-        requireUuid(item.cardId, "$field cardId")
-        requireNonBlank(item.phrase, "$field phrase", PHRASE_MAX_LENGTH)
-        if (item.sourceLanguage != "ru") {
-            fail("$field sourceLanguage must be \"ru\", was: ${describe(item.sourceLanguage)}")
+        requireOneOf(item.outcome, HISTORY_OUTCOMES, "$field outcome")
+        if (item.outcome == "completed") {
+            if (item.cardId == null) fail("$field cardId must be a UUID for a completed item")
+            requireUuid(item.cardId, "$field cardId")
+            if (item.sourceLanguage != "ru") {
+                fail("$field sourceLanguage must be \"ru\" for a completed item, was: ${describe(item.sourceLanguage ?: "")}")
+            }
+        } else if (item.cardId != null) {
+            fail("$field cardId must be null when outcome is ${item.outcome}")
+        }
+        // Phrase: 1 to 160 code points; blank (spaces only) is allowed.
+        if (item.phrase.isEmpty()) {
+            fail("$field phrase must contain at least one character")
+        }
+        val codePoints = item.phrase.codePointCount(0, item.phrase.length)
+        if (codePoints > PHRASE_MAX_LENGTH) {
+            fail("$field phrase must be at most $PHRASE_MAX_LENGTH characters, was $codePoints")
         }
         requireUtcTimestamp(item.lookedUpAt, "$field lookedUpAt")
     }

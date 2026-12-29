@@ -258,7 +258,7 @@ internal class FakeEditorClient : PhraseMatchClient {
         throw UnsupportedOperationException("the editor sends no lookup request")
     }
 
-    override suspend fun history(limit: Int, before: String?): HistoryPage =
+    override suspend fun history(credential: String, limit: Int, before: String?): HistoryPage =
         throw UnsupportedOperationException("the editor sends no history request")
 
     override suspend fun fetchCard(id: UUID): FetchedCard {

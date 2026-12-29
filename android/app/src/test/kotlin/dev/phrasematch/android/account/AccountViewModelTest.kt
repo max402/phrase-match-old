@@ -78,6 +78,7 @@ class AccountViewModelTest {
                 "idToken nonce-1",
                 "client exchangeGoogle anon-1 token-for-nonce-1",
                 "store write $BACKEND_KEY acct-1 account",
+                "cards clearServerHistory",
             ),
             harness.trace,
         )
@@ -85,6 +86,33 @@ class AccountViewModelTest {
         assertFalse(harness.state.inProgress)
         assertFalse(harness.state.failed)
         assertEquals(AccountState.SignedIn, harness.manager.state.value)
+    }
+
+    // ---- AC20 (feature 3): a successful sign-in drops the cached server history --
+
+    @Test
+    fun signInClearsCachedServerHistory() = accountTest { harness ->
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+
+        assertTrue("the sign-in still ends signed in", harness.state.signedIn)
+        assertEquals(
+            "the cached server history is dropped once, right after the session lands",
+            1,
+            harness.cards.clearServerHistoryCalls,
+        )
+    }
+
+    @Test
+    fun aFailingCacheClearDoesNotFailTheSignIn() = accountTest { harness ->
+        harness.cards.clearServerHistoryFailure = RuntimeException("cache table gone")
+
+        harness.viewModel.signIn(standIn())
+        advanceUntilIdle()
+
+        assertTrue("the sign-in still ends signed in", harness.state.signedIn)
+        assertFalse("the cache-clear failure is not shown as a sign-in failure", harness.state.failed)
+        assertEquals(1, harness.cards.clearServerHistoryCalls)
     }
 
     // ---- AC2: a cancelled sign-in is silent ---------------------------------
@@ -209,6 +237,7 @@ class AccountViewModelTest {
                 "client exchangeGoogle anon-1 token-for-nonce-1",
                 "client restoreGoogle anon-1 token-for-nonce-1",
                 "store write $BACKEND_KEY acct-1 account",
+                "cards clearServerHistory",
             ),
             harness.trace,
         )
@@ -324,6 +353,7 @@ class AccountViewModelTest {
                 "idToken nonce-1",
                 "client exchangeGoogle anon-1 token-for-nonce-1",
                 "store write $BACKEND_KEY acct-1 account",
+                "cards clearServerHistory",
             ),
             harness.trace,
         )
@@ -363,6 +393,7 @@ class AccountViewModelTest {
                 "idToken nonce-1",
                 "client exchangeGoogle anon-1 token-for-nonce-1",
                 "store write $BACKEND_KEY acct-1 account",
+                "cards clearServerHistory",
                 "store read $BACKEND_KEY",
                 "client deleteAccount acct-1",
                 "store read $BACKEND_KEY",
@@ -404,6 +435,7 @@ class AccountViewModelTest {
                 "idToken nonce-1",
                 "client exchangeGoogle anon-1 token-for-nonce-1",
                 "store write $BACKEND_KEY acct-1 account",
+                "cards clearServerHistory",
                 "store read $BACKEND_KEY",
                 "client deleteAccount acct-1",
             ),
@@ -443,6 +475,7 @@ class AccountViewModelTest {
                 "idToken nonce-1",
                 "client exchangeGoogle anon-1 token-for-nonce-1",
                 "store write $BACKEND_KEY acct-1 account",
+                "cards clearServerHistory",
                 "store read $BACKEND_KEY",
                 "client deleteAccount acct-1",
                 "store read $BACKEND_KEY",
@@ -492,6 +525,7 @@ class AccountViewModelTest {
                 "idToken nonce-1",
                 "client exchangeGoogle anon-1 token-for-nonce-1",
                 "store write $BACKEND_KEY acct-1 account",
+                "cards clearServerHistory",
                 "store read $BACKEND_KEY",
                 "client deleteAccount acct-1",
                 "store read $BACKEND_KEY",
@@ -639,9 +673,21 @@ class AccountViewModelTest {
         var clearAllCalls = 0
             private set
 
+        var clearServerHistoryCalls = 0
+            private set
+
+        /** Set to make the server-history cache clear fail. */
+        var clearServerHistoryFailure: Throwable? = null
+
         override suspend fun clearAll() {
             trace += "cards clearAll"
             clearAllCalls += 1
+        }
+
+        override suspend fun clearServerHistory() {
+            trace += "cards clearServerHistory"
+            clearServerHistoryCalls += 1
+            clearServerHistoryFailure?.let { throw it }
         }
 
         override suspend fun card(id: UUID): CardEnvelope? =
