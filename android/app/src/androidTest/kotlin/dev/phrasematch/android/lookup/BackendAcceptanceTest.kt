@@ -26,7 +26,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * GH-157 on device: the shipped transport against a real disposable backend.
+ * GH-157 on device; the durable-job switch (#360): the shipped transport against
+ * a real disposable backend.
  *
  * Every other instrumentation suite here drives a fixture server that answers with
  * recorded frames. This one has no fixture: `scripts/android-backend-acceptance.py`
@@ -36,9 +37,10 @@ import org.junit.runner.RunWith
  * with the backend's URL as the `phraseMatchBackendUrl` instrumentation argument.
  * So the case exercises what no fixture can: the endpoint parser accepting a real
  * host, the installed cleartext policy permitting it, OkHttp crossing a reverse
- * route, the SSE parser reading frames a Spring Boot process is actually writing,
- * and the card a real lookup persists — cache miss, provider generation, storage —
- * read back a second time as a stored hit under the same card id.
+ * route, the job exchange — `POST /api/v1/lookup-jobs` and the events stream that
+ * follows — reading frames a Spring Boot process is actually writing, and the card
+ * a real lookup persists — cache miss, provider generation, storage — read back a
+ * second time as a stored hit under the same card id.
  *
  * With no `phraseMatchBackendUrl` in the instrumentation arguments the case skips
  * itself: an ordinary `connectedDebugAndroidTest` run supplies none, has no backend
@@ -48,7 +50,10 @@ import org.junit.runner.RunWith
  * to hear about.
  *
  * Acceptance criteria:
- * - AC1 `GET /health` on the supplied endpoint answers 200 with `{"status":"ok"}`;
+ * - AC1 `GET /health` on the supplied endpoint answers 200 with `{"status":"ok"}`,
+ *   and the job route the lookup exchange runs on is live: a submit with no
+ *   device token is refused `401 job_unauthorized`, the contract's own
+ *   pre-admission refusal, creating no job;
  * - AC2 the curated seed phrase is served `stored`, with `die Daumenschrauben
  *   anziehen` and `to tighten the screws` leading their respective targets;
  * - AC3 the generatable phrase is served `generated` with `aus einer Mücke einen
@@ -117,6 +122,22 @@ class BackendAcceptanceTest {
         assertTrue("GET /health body carries no status key: ${health.body}", document.has("status"))
         assertEquals("GET /health did not report status ok: ${health.body}", "ok", document.optString("status"))
 
+        // AC1 — the lookup surface the app runs on is the job route, and the
+        // backend serves it: a submit with no device token is refused with the
+        // contract's own pre-admission 401 job_unauthorized, creating no job.
+        val probe = postSubmitWithoutToken(endpoint)
+        assertEquals(
+            "POST ${jobsUrl(endpoint)} answered ${probe.status} with ${probe.body}",
+            HttpURLConnection.HTTP_UNAUTHORIZED,
+            probe.status,
+        )
+        val probeDocument = parseJsonBody(probe)
+        assertEquals(
+            "the job route did not refuse a tokenless submit with job_unauthorized: ${probe.body}",
+            "job_unauthorized",
+            probeDocument.optString("code"),
+        )
+
         val client = container.session.client
 
         // AC2 — the curated seed is already stored: no preview, and the curated variants.
@@ -147,17 +168,36 @@ class BackendAcceptanceTest {
 
     /** One `GET /health`, off the instrumentation thread: the platform refuses network
      *  I/O on the main thread, and the reverse route is real network. */
-    private fun requestHealth(endpoint: BackendEndpoint): HealthReading = runBlocking {
+    private fun requestHealth(endpoint: BackendEndpoint): HealthReading =
+        request(endpoint, HEALTH_PATH, "GET", null)
+
+    /** One `POST /api/v1/lookup-jobs` with no Authorization header, the probe that
+     *  the job route the app's lookups run on is live on this backend. */
+    private fun postSubmitWithoutToken(endpoint: BackendEndpoint): HealthReading =
+        request(endpoint, JOBS_PATH, "POST", """{"phrase":"probe"}""")
+
+    private fun request(
+        endpoint: BackendEndpoint,
+        path: String,
+        method: String,
+        body: String?,
+    ): HealthReading = runBlocking {
         withContext(Dispatchers.IO) {
-            val connection = healthUrl(endpoint).toUrl().openConnection() as HttpURLConnection
+            val url = endpoint.baseUrl.newBuilder().addEncodedPathSegments(path).build()
+            val connection = url.toUrl().openConnection() as HttpURLConnection
             connection.apply {
-                requestMethod = "GET"
+                requestMethod = method
                 connectTimeout = REQUEST_TIMEOUT_MS
                 readTimeout = REQUEST_TIMEOUT_MS
                 instanceFollowRedirects = false
                 setRequestProperty("Accept", "application/json")
+                if (body != null) {
+                    setRequestProperty("Content-Type", "application/json")
+                    doOutput = true
+                }
             }
             try {
+                if (body != null) connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
                 val status = connection.responseCode
                 val stream = if (status in HttpURLConnection.HTTP_OK..399) connection.inputStream else connection.errorStream
                 HealthReading(status, stream?.use { it.readBytes().toString(Charsets.UTF_8) }.orEmpty())
@@ -172,11 +212,17 @@ class BackendAcceptanceTest {
     private fun healthUrl(endpoint: BackendEndpoint) =
         endpoint.baseUrl.newBuilder().addEncodedPathSegments(HEALTH_PATH).build()
 
-    private fun parseHealthBody(health: HealthReading): JSONObject =
+    /** The job submit route appended to the endpoint prefix. */
+    private fun jobsUrl(endpoint: BackendEndpoint) =
+        endpoint.baseUrl.newBuilder().addEncodedPathSegments(JOBS_PATH).build()
+
+    private fun parseHealthBody(health: HealthReading): JSONObject = parseJsonBody(health, "GET /health")
+
+    private fun parseJsonBody(reading: HealthReading, label: String = "the request"): JSONObject =
         try {
-            JSONObject(health.body)
+            JSONObject(reading.body)
         } catch (broken: JSONException) {
-            throw AssertionError("GET /health answered ${health.status} with a body that is not JSON: ${health.body}", broken)
+            throw AssertionError("$label answered ${reading.status} with a body that is not JSON: ${reading.body}", broken)
         }
 
     /** One collected lookup: every event it carried, in order, and its terminal
@@ -232,6 +278,9 @@ class BackendAcceptanceTest {
         private const val BACKEND_URL_ARGUMENT = "phraseMatchBackendUrl"
 
         private const val HEALTH_PATH = "health"
+
+        /** The durable job submit route the app's lookups run on (#360). */
+        private const val JOBS_PATH = "api/v1/lookup-jobs"
 
         /** The corpus the disposable backend seeds and the packaged fake provider can
          *  generate, with the leading variants the curated fixtures give them. */

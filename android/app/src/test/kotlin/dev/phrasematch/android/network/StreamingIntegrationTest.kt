@@ -30,12 +30,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-// GH-129: the streaming half of the JVM integration cases, driven end to end
-// through the *actual* production transport — [OkHttpPhraseMatchClient] built
-// the way [dev.phrasematch.android.PhraseMatchApplication] builds it, over a
-// controlled loopback [MockWebServer] — against the real fixture bytes.
+// GH-129; the durable-job switch (#360): the streaming half of the JVM
+// integration cases, driven end to end through the *actual* production
+// transport — [OkHttpPhraseMatchClient] built the way
+// [dev.phrasematch.android.PhraseMatchApplication] builds it, over a
+// controlled loopback [MockWebServer] — against the real job fixture bytes.
 //
-// The behaviours this file proves, each against the shared wire fixtures:
+// The behaviours this file proves, each against the shared mvp job fixtures:
 // - byte splits and split UTF-8: a body arriving one byte at a time still
 //   delivers every fixture event with its multibyte text intact;
 // - CRLF: a stream framed with CRLF line endings delivers the same events as
@@ -46,8 +47,8 @@ import org.junit.Test
 //   whole delivery from `accepted` to `complete`;
 // - interruption: a stream that ends before its terminal event is
 //   [ClientFailure.Interrupted] with the frames it did deliver;
-// - repeated submission: two collections are two POSTs, each carrying the
-//   submitted phrase verbatim;
+// - repeated submission: two collections are two job submits, each carrying
+//   the submitted phrase verbatim;
 // - cancellation: a collector going away cancels the underlying call and
 //   surfaces no failure.
 //
@@ -60,6 +61,10 @@ class StreamingIntegrationTest {
 
     private val phrase = "делать из мухи слона"
     private val submittedPhrase = "  Сделать Из Мухи Слона  "
+
+    /** The installation's device token the client presents, standing in for
+     *  the Keystore store the application injects. */
+    private val deviceToken = "b1af4d0c9e5a4f7081d6c3b5a7e9f012"
 
     @Before
     fun setUp() {
@@ -75,7 +80,8 @@ class StreamingIntegrationTest {
 
     // ---- harness -------------------------------------------------------------
 
-    /** The production client: the same construction the application makes, on
+    /** The production client: the same construction the application makes —
+     *  the endpoint configuration and the installation's device token — on
      *  the loopback endpoint. */
     private fun client(eventListener: EventListener? = null): OkHttpPhraseMatchClient {
         val configuration = ClientConfiguration(endpoint)
@@ -84,8 +90,15 @@ class StreamingIntegrationTest {
         } else {
             newHttpClient(configuration).newBuilder().eventListenerFactory { eventListener }.build()
         }
-        return OkHttpPhraseMatchClient(configuration, http)
+        return OkHttpPhraseMatchClient(configuration, http) { deviceToken }
     }
+
+    /** The 201 a new-key submit answers with: the mvp fixture's status
+     *  document, which every job exchange's submit is answered by. */
+    private fun jobSubmitCreated(): MockResponse = MockResponse()
+        .setResponseCode(201)
+        .setHeader("Content-Type", "application/json")
+        .setBody(FixtureLoader.text("mvp/job-submit.json"))
 
     /** What one collection produced: the events in order and the throwable its
      *  collection ended with, if any. */
@@ -159,17 +172,18 @@ class StreamingIntegrationTest {
      *  their Russian and German text unchanged. */
     @Test
     fun byteSplitsAndSplitUtf8DeliverTheFixtureEventsIntact() {
-        server.enqueue(trickling(streamBody("wire/generated.sse"), 1, 2.milliseconds))
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(trickling(streamBody("mvp/job-generated.sse"), 1, 2.milliseconds))
 
         val outcome = drain(client(), budget = 60.seconds)
 
         assertNull("the stream ended as ${outcome.failure}", outcome.failure)
-        assertEquals(fixtureEvents("wire/generated.sse"), outcome.events)
+        assertEquals(fixtureEvents("mvp/job-generated.sse"), outcome.events)
         val preview = (outcome.events[1] as LookupEvent.Preview).preview
         assertEquals("aus einer Mücke einen Elefanten machen", preview.variant.phrase)
         val complete = (outcome.events[2] as LookupEvent.Complete).result
         assertEquals("делать из мухи слона", complete.card.content.source.phrase)
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
     }
 
     // ---- CRLF ----------------------------------------------------------------
@@ -180,18 +194,20 @@ class StreamingIntegrationTest {
      *  delimiter that straddles a read boundary is reassembled too. */
     @Test
     fun crlfFramedStreamDeliversTheSameEventsAsTheLfFixture() {
-        val crlf = streamBody("wire/generated.sse").replace("\n", "\r\n")
+        val crlf = streamBody("mvp/job-generated.sse").replace("\n", "\r\n")
+        server.enqueue(jobSubmitCreated())
         server.enqueue(eventStream(crlf))
+        server.enqueue(jobSubmitCreated())
         server.enqueue(trickling(crlf, 1, 2.milliseconds))
         val subject = client()
 
         val inOneRead = drain(subject)
         val splitAcrossReads = drain(subject, budget = 60.seconds)
 
-        assertEquals(fixtureEvents("wire/generated.sse"), inOneRead.events)
+        assertEquals(fixtureEvents("mvp/job-generated.sse"), inOneRead.events)
         assertNull("the split run ended as ${splitAcrossReads.failure}", splitAcrossReads.failure)
         assertEquals(inOneRead.events, splitAcrossReads.events)
-        assertEquals(2, server.requestCount)
+        assertEquals(4, server.requestCount)
     }
 
     // ---- comments --------------------------------------------------------------
@@ -201,21 +217,22 @@ class StreamingIntegrationTest {
      *  order guard could object to. */
     @Test
     fun commentLinesBetweenFramesAreNotEventsAndBreakNothing() {
-        val frames = streamFrames("wire/generated.sse")
+        val frames = streamFrames("mvp/job-generated.sse")
         val commented = ": hold the line open\n" +
             frames[0] +
-            ": still here\n\n: really\n" +
+            ": still here\n" +
             frames[1] +
             ": after the blank line\n" +
-            frames[2] +
+            frames.drop(2).joinToString("") +
             keepAlive(2000)
+        server.enqueue(jobSubmitCreated())
         server.enqueue(eventStream(commented))
 
         val outcome = drain(client())
 
         assertNull("the stream ended as ${outcome.failure}", outcome.failure)
-        assertEquals(fixtureEvents("wire/generated.sse"), outcome.events)
-        assertEquals(1, server.requestCount)
+        assertEquals(fixtureEvents("mvp/job-generated.sse"), outcome.events)
+        assertEquals(2, server.requestCount)
     }
 
     // ---- omitted preview ---------------------------------------------------------
@@ -225,9 +242,10 @@ class StreamingIntegrationTest {
      *  no provisional event at all. */
     @Test
     fun aDeliveryWithoutAPreviewFrameIsAWholeDelivery() {
-        val withoutPreview = streamFrames("wire/generated.sse")
-            .filterNot { it.startsWith("event: preview") }
+        val withoutPreview = streamFrames("mvp/job-generated.sse")
+            .filterNot { it.contains("event: preview") }
             .joinToString("")
+        server.enqueue(jobSubmitCreated())
         server.enqueue(eventStream(withoutPreview))
 
         val outcome = drain(client())
@@ -236,7 +254,7 @@ class StreamingIntegrationTest {
         assertEquals(listOf("accepted", "complete"), outcome.events.map { it.eventName() })
         val complete = (outcome.events[1] as LookupEvent.Complete).result
         assertEquals("3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45", complete.card.id)
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
     }
 
     private fun LookupEvent.eventName(): String = when (this) {
@@ -250,29 +268,33 @@ class StreamingIntegrationTest {
 
     /** `accepted` and `preview`, then EOF where a terminal event belongs: the
      *  collector keeps what it got and the exchange ends as
-     *  [ClientFailure.Interrupted] — one POST, nothing re-sent. */
+     *  [ClientFailure.Interrupted] — one submit, nothing re-sent. */
     @Test
     fun aStreamThatEndsBeforeItsTerminalEventIsInterrupted() {
-        val frames = streamFrames("wire/generated.sse")
+        val frames = streamFrames("mvp/job-generated.sse")
+            .filterNot { it.contains("event: progress") }
+        server.enqueue(jobSubmitCreated())
         server.enqueue(eventStream(frames.take(2).joinToString("")))
 
         val outcome = drain(client())
 
         assertEquals(ClientFailure.Interrupted, outcome.typedFailure)
-        assertEquals(fixtureEvents("wire/generated.sse").take(2), outcome.events)
-        assertEquals(1, server.requestCount)
+        assertEquals(fixtureEvents("mvp/job-generated.sse").take(2), outcome.events)
+        assertEquals(2, server.requestCount)
         assertEquals("POST", takeRequest().method)
     }
 
     // ---- repeated submission ---------------------------------------------------------
 
-    /** Two collections of the lookup are two submissions: two POSTs, each
-     *  carrying the submitted phrase verbatim in its own one-shot body, and
-     *  each answered by its own stream. */
+    /** Two collections of the lookup are two submissions: two job submits,
+     *  each carrying the submitted phrase verbatim in its own one-shot body,
+     *  and each answered by its own events stream. */
     @Test
-    fun aRepeatedSubmissionSendsOnePostPerSubmission() {
-        server.enqueue(eventStream(streamBody("wire/stored.sse")))
-        server.enqueue(eventStream(streamBody("wire/stored.sse")))
+    fun aRepeatedSubmissionSubmitsOneJobPerSubmission() {
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-stored.sse")))
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-stored.sse")))
         val subject = client()
 
         val first = drain(subject, submittedPhrase)
@@ -280,16 +302,17 @@ class StreamingIntegrationTest {
 
         assertNull("the first stream ended as ${first.failure}", first.failure)
         assertNull("the second stream ended as ${second.failure}", second.failure)
-        assertEquals(fixtureEvents("wire/stored.sse"), first.events)
+        assertEquals(fixtureEvents("mvp/job-stored.sse"), first.events)
         assertEquals(first.events, second.events)
-        assertEquals(2, server.requestCount)
+        assertEquals(4, server.requestCount)
 
         val expectedBody = String(WireJson.encodeLookup(LookupRequest(submittedPhrase)))
         for (index in 0 until 2) {
-            val recorded = takeRequest()
-            assertEquals("POST", recorded.method)
-            assertEquals("/pm/api/v1/lookups", recorded.requestUrl?.encodedPath)
-            assertEquals("submission $index did not carry the phrase as submitted", expectedBody, recorded.body.readUtf8())
+            val submit = takeRequest()
+            assertEquals("POST", submit.method)
+            assertEquals("/pm/api/v1/lookup-jobs", submit.requestUrl?.encodedPath)
+            assertEquals("submission $index did not carry the phrase as submitted", expectedBody, submit.body.readUtf8())
+            assertEquals("GET", takeRequest().method)
         }
     }
 
@@ -303,8 +326,9 @@ class StreamingIntegrationTest {
         val callCancelled = CountDownLatch(1)
         // accepted lands inside the first 64 bytes; the 4 s of trailing comments
         // are what only Call.cancel can release.
+        server.enqueue(jobSubmitCreated())
         server.enqueue(
-            trickling(streamFrames("wire/generated.sse")[0] + keepAlive(4000), 64, 100.milliseconds),
+            trickling(streamFrames("mvp/job-generated.sse")[0] + keepAlive(4000), 64, 100.milliseconds),
         )
 
         val seen = ArrayList<LookupEvent>()
@@ -321,14 +345,14 @@ class StreamingIntegrationTest {
             job.join()
         }
 
-        val accepted = fixtureEvents("wire/generated.sse")[0]
+        val accepted = fixtureEvents("mvp/job-generated.sse")[0]
         assertEquals(listOf(accepted), seen)
         assertEquals("the abandoned lookup surfaced ${surfaced}", emptyList<Throwable>(), surfaced)
         assertTrue(
             "cancelling the collector never reached Call.cancel",
             callCancelled.await(5, TimeUnit.SECONDS),
         )
-        assertEquals(1, server.requestCount)
+        assertEquals(2, server.requestCount)
     }
 
     private fun recordingCancellation(callCancelled: CountDownLatch): EventListener =

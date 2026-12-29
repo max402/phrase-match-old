@@ -496,10 +496,20 @@ start_backend() {
   done
   java_env+=("PHRASEMATCH_PORT=$HTTP_PORT" "PHRASEMATCH_DB_URL=$DB_URL")
   log "backend launch $BACKEND_LAUNCHES: $HTTP_PORT -> $DB_URL (log $logf)"
+  # The job worker is enabled for this run only, on the command line where
+  # nothing else can move it: the durable lookup job routes admit a job and
+  # leave it to a claimed worker to produce its events, and the worker's
+  # shipped default is off. Without the claimer an accepted job never
+  # terminates, so the Android real-backend acceptance case — which now looks
+  # its phrases up through the job routes — would wait out its lookup
+  # deadline on an event stream no job ever writes to. The default two phases
+  # use the request-tied `POST /api/v1/lookups`, which the running worker
+  # never touches: it claims job rows, and that route writes none.
   env -i "${java_env[@]}" java -jar "$BOOT_JAR" \
     --spring.config.location=classpath:/application.yml \
     --server.port="$HTTP_PORT" \
     --spring.datasource.url="$DB_URL" \
+    --phrasematch.lookup-worker.enabled=true \
     >"$logf" 2>&1 &
   BACKEND_PID=$!
   poll_health

@@ -324,17 +324,17 @@ class TextLookupActivityTest {
     // ---- AC6, AC8: an explicit submission is the only thing that sends ---------
 
     @Test
-    fun anExplicitSubmissionSendsOneRequestAndRecordsOneHistoryRow() {
+    fun anExplicitSubmissionSendsOneJobAndRecordsOneHistoryRow() {
         val (backend, container) = startFixture()
-        backend.enqueueFixture("wire/stored.sse")
+        backend.enqueueFixture("mvp/job-stored.sse")
         launchShared(handOff(Intent.ACTION_PROCESS_TEXT, Intent.EXTRA_PROCESS_TEXT, PHRASE))
         assertEquals(0, backend.requestCount)
 
         submit()
-        composeRule.waitUntil(10_000) { backend.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { backend.requestCount >= 2 }
         backend.releaseTerminal()
         composeRule.waitUntil(10_000) { exists("lookup.complete") }
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
 
         // A completed shared lookup belongs to the shared store, so the main
         // activity's history shows it too.
@@ -347,13 +347,13 @@ class TextLookupActivityTest {
     @Test
     fun aCompletedSharedCardStaysReadableOffline() {
         val (backend, container) = startFixture()
-        backend.enqueueFixture("wire/stored.sse")
+        backend.enqueueFixture("mvp/job-stored.sse")
         // The cache keys on the card's own phrase, so this is the phrase whose
         // completed card the device can answer a second submission from.
         launchShared(handOff(Intent.ACTION_SEND, Intent.EXTRA_TEXT, PHRASE))
 
         submit()
-        composeRule.waitUntil(10_000) { backend.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { backend.requestCount >= 2 }
         backend.releaseTerminal()
         composeRule.waitUntil(10_000) { exists("lookup.complete") }
         // The completion's own write, landed: it is what the offline resubmit reads.
@@ -367,7 +367,7 @@ class TextLookupActivityTest {
 
         // The device's own copy is what is on screen, and nothing left the device.
         assertTrue("the first answer is still on screen", !exists("lookup.complete"))
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
     }
 
     // ---- AC11: rotation keeps the writer's edits and the running lookup --------
@@ -375,11 +375,11 @@ class TextLookupActivityTest {
     @Test
     fun rotationPreservesEditedTextAndTheActiveLookup() {
         val (backend, _) = startFixture()
-        backend.enqueueFixture("wire/generated.sse")
+        backend.enqueueFixture("mvp/job-generated.sse")
         val scenario = launchShared(handOff(Intent.ACTION_SEND, Intent.EXTRA_TEXT, SHARE_PHRASE))
 
         submit()
-        composeRule.waitUntil(10_000) { backend.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { backend.requestCount >= 2 }
         composeRule.waitUntil(10_000) { exists("lookup.progress") }
 
         // The writer edits the shared text while the lookup is still running.
@@ -392,7 +392,7 @@ class TextLookupActivityTest {
         // flight — sent once, not re-sent by the recreation.
         assertEquals(EDITED, editableText())
         assertTrue("the recreation dropped the running lookup", exists("lookup.progress"))
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
 
         backend.releasePreview()
         backend.releaseTerminal()
@@ -403,12 +403,12 @@ class TextLookupActivityTest {
     @Test
     fun aNewIntentRetiresThePreviousSharedLookup() {
         val (backend, _) = startFixture()
-        backend.enqueueFixture("wire/generated.sse")
+        backend.enqueueFixture("mvp/job-generated.sse")
         val intent = handOff(Intent.ACTION_SEND, Intent.EXTRA_TEXT, SHARE_PHRASE)
         val scenario = launchShared(intent)
 
         submit()
-        composeRule.waitUntil(10_000) { backend.requestCount >= 1 }
+        composeRule.waitUntil(10_000) { backend.requestCount >= 2 }
         composeRule.waitUntil(10_000) { exists("lookup.progress") }
 
         // A second share while this screen is up: same component, action and
@@ -422,7 +422,7 @@ class TextLookupActivityTest {
         composeRule.waitUntil(10_000) { editableText() == OTHER }
         // The retired hand-off has nothing left to show and nothing left to send.
         assertTrue("the retired lookup is still on screen", !exists("lookup.progress"))
-        assertEquals(1, backend.requestCount)
+        assertEquals(2, backend.requestCount)
     }
 
     // ---- AC13: leaving returns nothing the caller did not ask for --------------

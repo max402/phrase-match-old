@@ -48,7 +48,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
  *
  * [start] binds loopback and answers with the endpoint a test injects into its
  * [TestAppContainer]; [enqueueFixture] queues one contract fixture as the
- * answer to the next lookup; [releasePreview] and [releaseTerminal] let the
+ * answer to the next job's events request; [releasePreview] and [releaseTerminal] let the
  * two gated stages of a queued stream go out independently; [disconnect]
  * breaks every exchange in flight so a real client sees a real interruption;
  * [requestCount] reports how many requests arrived; and [close] shuts the
@@ -61,15 +61,22 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
  *
  * ## What is modelled, and what happens to anything else
  *
- * The only route is `POST` to the contract's lookups path — matched on the
- * tail of the path, so a deployment behind a prefix is the same route. A
- * request on any other route, with any other method, or a lookup with nothing
- * queued is answered `404 not_found` with the contract's error envelope, so
- * the client gets the typed verdict rather than a hang, and is *recorded* in
- * [unexpectedRoutes]. [close] refuses to finish quietly while such a route is
- * unclaimed: an unmodelled request is a test that asked the wrong question,
- * and it must fail, not pass silently. [takeUnexpectedRoutes] claims them when
- * the unexpected route *is* the thing under test.
+ * The modelled routes are the contract's two job routes, each matched on the
+ * tail of the path, so a deployment behind a prefix is the same route:
+ * `POST` to `api/v1/lookup-jobs`, which answers `201` with the
+ * `mvp/job-submit.json` fixture — the job the client will then follow — and
+ * `GET` to `api/v1/lookup-jobs/{jobId}/events`, which answers with the next
+ * queued fixture, streamed stage by stage exactly as the lookups route always
+ * did. The submit's `Authorization` and `Idempotency-Key` headers are not
+ * interpreted: this fixture is about what the backend sends back.
+ *
+ * A request on any other route, with any other method, or an events request
+ * with nothing queued is answered `404 not_found` with the contract's error
+ * envelope, so the client gets the typed verdict rather than a hang, and is
+ * *recorded* in [unexpectedRoutes]. [close] refuses to finish quietly while
+ * such a route is unclaimed: an unmodelled request is a test that asked the
+ * wrong question, and it must fail, not pass silently. [takeUnexpectedRoutes]
+ * claims them when the unexpected route *is* the thing under test.
  *
  * ## Teardown
  *
@@ -82,8 +89,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
  * test can use the same mode the previous one used.
  *
  * @param assets the instrumentation APK's assets, where the build wires
- *     `contract/fixtures` verbatim: `wire/generated.sse` and its siblings are
- *     read from here, by relative path, on every [enqueueFixture].
+ *     `contract/fixtures` verbatim: `mvp/job-generated.sse` and its siblings,
+ *     plus the submit fixture `mvp/job-submit.json`, are read from here, by
+ *     relative path, on every [enqueueFixture] and every submit.
  * @param port the loopback port to bind, defaulting to `0` — an ephemeral
  *     port. A fixed port proves the previous teardown really released it.
  */
@@ -184,8 +192,8 @@ class FixtureBackend(
     }
 
     /** Queue the asset at [relativePath] (relative to the wired fixture root,
-     *  e.g. `wire/generated.sse`) as the answer to the next lookup, and arm
-     *  both of the server's gates closed.
+     *  e.g. `mvp/job-generated.sse`) as the answer to the next job's events
+     *  request, and arm both of the server's gates closed.
      *
      *  The bytes are read here rather than when the request arrives: an
      *  unreadable fixture fails the test that queued it instead of leaving a
@@ -315,14 +323,17 @@ class FixtureBackend(
         }
     }
 
-    /** One exchange: read the request, take the queued fixture it asks for,
-     *  and stream it stage by stage.
+    /** One exchange: read the request, answer it on the route it names, and —
+     *  for an events request — take the queued fixture and stream it stage by
+     *  stage.
      *
-     *  The response carries no `Content-Length` and says `Connection: close`,
-     *  so the socket *is* the end of the body: writing every frame and then
-     *  closing answers "the stream ended", and being cut off first answers
-     *  "the stream stopped short", which is what the client reports as an
-     *  interrupted lookup. */
+     *  A job submit is answered `201` with the submit fixture and consumes
+     *  nothing from the queue: the queued fixture answers the events request
+     *  the client makes next. The stream response carries no `Content-Length`
+     *  and says `Connection: close`, so the socket *is* the end of the body:
+     *  writing every frame and then closing answers "the stream ended", and
+     *  being cut off first answers "the stream stopped short", which is what
+     *  the client reports as an interrupted lookup. */
     private fun serve(connection: Connection) {
         val socket = connection.socket
         try {
@@ -330,7 +341,15 @@ class FixtureBackend(
             val request = readRequest(input) ?: return
             requests.incrementAndGet()
 
-            val fixture = takeFixtureFor(request)
+            if (request.method == JOB_SUBMIT_METHOD && request.path.endsWith("/$LOOKUP_JOBS_PATH")) {
+                writeJobSubmit(socket)
+                return
+            }
+
+            val modelled = request.method == JOB_EVENTS_METHOD &&
+                request.path.endsWith("/events") &&
+                request.path.contains("/$LOOKUP_JOBS_PATH/")
+            val fixture = if (modelled) synchronized(lock) { queued.removeFirstOrNull() } else null
             if (fixture == null) {
                 synchronized(lock) { seenUnexpectedRoutes += request.toString() }
                 writeNotFound(socket)
@@ -354,14 +373,6 @@ class FixtureBackend(
             synchronized(lock) { liveConnections.remove(connection) }
             closeSocket(socket)
         }
-    }
-
-    /** The next queued fixture, when this request is the route one models. */
-    private fun takeFixtureFor(request: RequestLine): Fixture? {
-        val modelled = request.method == LOOKUPS_METHOD &&
-            request.path.endsWith("/$LOOKUPS_PATH")
-        if (!modelled) return null
-        return synchronized(lock) { queued.removeFirstOrNull() }
     }
 
     /** Wait for [gate], leaving early when the exchange or the server ends.
@@ -479,6 +490,25 @@ class FixtureBackend(
                     "\r\n"
                 ).toByteArray(Charsets.UTF_8),
         )
+        socket.getOutputStream().flush()
+    }
+
+    /** A job submit's answer: `201` with the `mvp/job-submit.json` fixture,
+     *  read here on every submit so the served bytes are the asset's own.
+     *  The client uses the document's `jobId` alone, and follows it to the
+     *  events route this server models. */
+    private fun writeJobSubmit(socket: Socket) {
+        val body = readAsset(JOB_SUBMIT_FIXTURE)
+        socket.getOutputStream().write(
+            (
+                "HTTP/1.1 201 Created\r\n" +
+                    "Content-Type: application/json\r\n" +
+                    "Content-Length: ${body.size}\r\n" +
+                    "Connection: close\r\n" +
+                    "\r\n"
+                ).toByteArray(Charsets.UTF_8)
+        )
+        socket.getOutputStream().write(body)
         socket.getOutputStream().flush()
     }
 
@@ -632,8 +662,16 @@ class FixtureBackend(
 
     private companion object {
         const val LOOPBACK_HOST = "127.0.0.1"
-        const val LOOKUPS_PATH = "api/v1/lookups"
-        const val LOOKUPS_METHOD = "POST"
+
+        /** The contract's durable job route: the submit lives here and the
+         *  events call at `<this>/{jobId}/events`. */
+        const val LOOKUP_JOBS_PATH = "api/v1/lookup-jobs"
+        const val JOB_SUBMIT_METHOD = "POST"
+        const val JOB_EVENTS_METHOD = "GET"
+
+        /** The submit fixture the `201` answers with, its own bytes. */
+        const val JOB_SUBMIT_FIXTURE = "mvp/job-submit.json"
+
         const val EVENT_STREAM = "text/event-stream"
 
         const val EVENT_PREVIEW = "preview"
