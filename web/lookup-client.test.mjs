@@ -75,6 +75,7 @@ import {
   TimeoutLookupError,
   ProtocolLookupError,
   LOOKUP_PATH,
+  JOBS_PATH,
   REQUEST_DEADLINE_MS,
 } from "./lookup-client.mjs";
 
@@ -2224,5 +2225,629 @@ describe("lookup known-event sequence", () => {
       assert.equal(ctl.locked, false, `${c.label}: the reader lock is released`);
       assert.equal(calls.length, 1, `${c.label}: still exactly one POST`);
     }
+  });
+});
+
+// --- durable job transport (#282) ----------------------------------------------------
+
+describe("durable job transport (#282)", () => {
+  // The installation's device token: 32 random bytes as 64 lowercase hex
+  // characters, exactly what web/device-token.mjs creates. The client only
+  // requires a non-empty string; this is the realistic value.
+  const DEVICE_TOKEN = "b1af4d9c0e7f4a2b8c3d5e6f70819293a4b5c6d7e8f90a1b2c3d4e5f60718293";
+  const UUID_V4_PATTERN =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  const JOB_SUBMIT = readJson("mvp/job-submit.json");
+  const JOB_ID = JOB_SUBMIT.jobId;
+
+  // The contract's 409 refusal of a submit while the same lookup runs
+  // (mvp-lookup-job-contract §8): retryable, and naming the active job.
+  const CONFLICT_BODY = {
+    code: "lookup_in_progress",
+    message: "A lookup for this phrase is already running.",
+    retryable: true,
+    jobId: JOB_ID,
+  };
+
+  const conflictResponse = () =>
+    Promise.resolve(Response.json(CONFLICT_BODY, { status: 409 }));
+  const submittedResponse = () =>
+    Promise.resolve(Response.json(JOB_SUBMIT, { status: 201 }));
+
+  /** A 200 text/event-stream Response carrying whole bytes. */
+  const sseBytesResponse = (bytes) =>
+    new Response(bytes, { status: 200, headers: { "content-type": "text/event-stream" } });
+
+  /** The options every jobs lookup in this suite runs with, minus fetchImpl. */
+  const jobsOptions = (overrides = {}) => ({
+    transport: "jobs",
+    deviceToken: DEVICE_TOKEN,
+    pending: { phrase: null, key: null },
+    ...overrides,
+  });
+
+  const keyOf = (call) => call.init.headers["Idempotency-Key"];
+  const postCalls = (calls) => calls.filter((call) => call.init.method === "POST");
+
+  it("submits a job and streams its events to completion", async () => {
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub((url, init) =>
+      init.method === "POST" ? submittedResponse() : Promise.resolve(sseResponse(stream))
+    );
+    const { events, onEvent } = recordedEvents();
+    const pending = { phrase: null, key: null };
+
+    const done = lookup(PHRASE, jobsOptions({ pending, fetchImpl, onEvent }));
+    push(readBytes("mvp/job-generated.sse"));
+    close();
+    const result = await done;
+
+    // AC1: exactly one submit POST with the device token and an idempotency
+    // key, then exactly one events GET with the same token.
+    assert.equal(calls.length, 2, "one submit and one events request");
+    const [submit, eventsCall] = calls;
+    assert.equal(submit.url, JOBS_PATH);
+    assert.equal(submit.url, "/api/v1/lookup-jobs", "the route is relative");
+    assert.equal(submit.init.method, "POST");
+    assert.equal(submit.init.headers["Content-Type"], "application/json");
+    assert.equal(submit.init.headers.Accept, "application/json");
+    assert.equal(submit.init.headers.Authorization, `Bearer ${DEVICE_TOKEN}`);
+    assert.match(keyOf(submit), UUID_V4_PATTERN, "a fresh key is a UUIDv4");
+    assert.equal(submit.init.redirect, "manual");
+    assert.deepEqual(JSON.parse(submit.init.body), {
+      phrase: PHRASE,
+      sourceLanguage: "ru",
+      targetLanguages: ["de", "en"],
+    });
+    assert.deepEqual(JSON.parse(submit.init.body), readJson("wire/lookup-request.json"));
+
+    assert.equal(eventsCall.url, `${JOBS_PATH}/${JOB_ID}/events`);
+    assert.equal(eventsCall.init.method, "GET");
+    assert.equal(eventsCall.init.headers.Accept, "text/event-stream");
+    assert.equal(eventsCall.init.headers.Authorization, `Bearer ${DEVICE_TOKEN}`);
+    assert.equal(eventsCall.init.redirect, "manual");
+
+    // The complete payload of job-generated.sse resolves the lookup, with
+    // every frame — progress included — delivered in order.
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["accepted", "progress", "preview", "progress", "progress", "progress", "complete"]
+    );
+    assert.deepEqual(
+      events.filter(([name]) => name === "progress").map(([, data]) => data.phase),
+      ["generating", "validating", "ranking", "persisting"]
+    );
+    assert.equal(events[0][1].jobId, JOB_ID, "the accepted frame carries the job's id");
+    assert.equal(result.servedFrom, "generated");
+    assert.deepEqual(result.card.content, readJson("fake/make-mountain.json"));
+    assert.deepEqual(result.card, events.at(-1)[1].card);
+
+    // The finished attempt released its key from the pending object.
+    assert.equal(pending.key, null, "a completed attempt leaves no pending key");
+    assert.equal(pending.phrase, null);
+  });
+
+  it("accepts a 200 idempotent replay of the submit", async () => {
+    // A key that already created a job answers 200 with the same status
+    // document (mvp-lookup-job-contract §2): the client re-attaches to the
+    // same job exactly as it does after a 201.
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub((url, init) =>
+      init.method === "POST"
+        ? Promise.resolve(Response.json(JOB_SUBMIT, { status: 200 }))
+        : Promise.resolve(sseResponse(stream))
+    );
+    const done = lookup(PHRASE, jobsOptions({ fetchImpl }));
+    push(readBytes("mvp/job-generated.sse"));
+    close();
+    const result = await done;
+    assert.equal(calls.length, 2);
+    assert.equal(result.servedFrom, "generated");
+  });
+
+  it("releases the submit body's reader before it reads the job's events", async () => {
+    // Review T2: the events reader replaces the submit reader in the shared
+    // cleanup slot. The handoff releases the submit reader first, so a
+    // successful lookup leaves no submit body locked until it is collected —
+    // observable here at the moment the events GET is issued.
+    const submitCtl = controlledStream();
+    const eventsCtl = controlledStream();
+    let submitLockedAtEventsFetch = null;
+    const { fetchImpl } = fetchStub((url, init) => {
+      if (init.method === "POST") {
+        submitCtl.push(utf8(JSON.stringify(JOB_SUBMIT)));
+        submitCtl.close();
+        return Promise.resolve(
+          new Response(submitCtl.stream, {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          })
+        );
+      }
+      submitLockedAtEventsFetch = submitCtl.locked;
+      return Promise.resolve(sseResponse(eventsCtl.stream));
+    });
+
+    const done = lookup(PHRASE, jobsOptions({ fetchImpl }));
+    eventsCtl.push(readBytes("mvp/job-generated.sse"));
+    eventsCtl.close();
+    const result = await done;
+
+    assert.equal(result.servedFrom, "generated");
+    assert.equal(
+      submitLockedAtEventsFetch,
+      false,
+      "the submit body is released before the events GET is issued"
+    );
+    assert.equal(submitCtl.locked, false, "the submit body stays released");
+    assert.equal(eventsCtl.locked, false, "the events body is released on completion");
+  });
+
+  it("rejects a lookup_in_progress submit without reading events", async () => {
+    // AC2: the 409 refusal is the typed HTTP error carrying the envelope,
+    // and no events request is ever made for a job that was not created.
+    const ctl = controlledStream();
+    let eventsRequests = 0;
+    const { fetchImpl, calls } = fetchStub((url, init) => {
+      if (init.method === "POST") return conflictResponse();
+      eventsRequests += 1;
+      return Promise.resolve(sseResponse(ctl.stream));
+    });
+    const pending = { phrase: null, key: null };
+
+    await assert.rejects(
+      lookup(PHRASE, jobsOptions({ pending, fetchImpl })),
+      (error) => {
+        assertTyped(error, "http", (e) => {
+          assert.ok(e instanceof HttpLookupError);
+          assert.equal(e.status, 409);
+          assert.equal(e.code, "lookup_in_progress");
+          assert.equal(e.retryable, true);
+          assert.equal(e.message, CONFLICT_BODY.message);
+        });
+        return true;
+      }
+    );
+    assert.equal(calls.length, 1, "the refused submit sent no events request");
+    assert.equal(eventsRequests, 0);
+    assert.equal(pending.key, null, "a refused attempt releases its key");
+  });
+
+  // One scenario of the retry rule: a first attempt of PHRASE whose submit
+  // answers `submit` and whose events GET answers `events`, waited for to
+  // settle, then the same phrase submitted again against the same stub —
+  // whose second POST answers the contract's 409 — so the retry's
+  // Idempotency-Key is readable from its recorded POST. Returns both
+  // attempts' outcomes and every recorded call.
+  async function firstAttemptThenConflict({ submit, events, deadlineMs, signal, onStarted }) {
+    const pending = { phrase: null, key: null };
+    const calls = [];
+    let posts = 0;
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, init });
+      if (init.method === "POST") {
+        posts += 1;
+        if (posts === 1) return submit(posts);
+        return conflictResponse();
+      }
+      return events(posts);
+    };
+    const done = lookup(
+      PHRASE,
+      jobsOptions({
+        pending,
+        fetchImpl,
+        ...(deadlineMs === undefined ? {} : { deadlineMs }),
+        ...(signal === undefined ? {} : { signal }),
+      })
+    );
+    onStarted?.();
+    const firstError = await done.then(
+      () => null,
+      (error) => error
+    );
+    const retryError = await lookup(PHRASE, jobsOptions({ pending, fetchImpl })).then(
+      () => null,
+      (error) => error
+    );
+    return { pending, calls, firstError, retryError };
+  }
+
+  it("reuses the Idempotency-Key only after an unfinished attempt", async () => {
+    const assertHttp409 = (error) => {
+      assertTyped(error, "http", (e) => {
+        assert.equal(e.status, 409);
+        assert.equal(e.code, "lookup_in_progress");
+      });
+    };
+
+    // A timeout: the events stream stalls until the deadline fires. The job
+    // keeps running server-side, so the retry re-attaches with the key.
+    {
+      const stalled = controlledStream();
+      const { calls, firstError, retryError } = await firstAttemptThenConflict({
+        submit: submittedResponse,
+        events: () => Promise.resolve(sseResponse(stalled.stream)),
+        deadlineMs: 30,
+      });
+      assertTyped(firstError, "timeout");
+      assertHttp409(retryError);
+      const keys = postCalls(calls).map(keyOf);
+      assert.equal(keys.length, 2);
+      assert.equal(keys[1], keys[0], "a retry after a timeout reuses the key");
+    }
+
+    // An abort of the caller's signal is an unfinished attempt too.
+    {
+      const never = controlledStream();
+      const ac = new AbortController();
+      const { calls, firstError, retryError } = await firstAttemptThenConflict({
+        submit: submittedResponse,
+        events: () => Promise.resolve(sseResponse(never.stream)),
+        signal: ac.signal,
+        onStarted: () => ac.abort(),
+      });
+      assertTyped(firstError, "abort");
+      assertHttp409(retryError);
+      const keys = postCalls(calls).map(keyOf);
+      assert.equal(keys.length, 2);
+      assert.equal(keys[1], keys[0], "a retry after an abort reuses the key");
+    }
+
+    // A transport failure: the submit never landed. Its key is still the
+    // retry's, so the retry re-attaches to whatever the server did with it.
+    {
+      const { calls, firstError, retryError } = await firstAttemptThenConflict({
+        submit: () => Promise.reject(new TypeError("network down")),
+        events: () => Promise.resolve(sseBytesResponse(new Uint8Array())),
+      });
+      assertTyped(firstError, "transport");
+      assertHttp409(retryError);
+      const keys = postCalls(calls).map(keyOf);
+      assert.equal(keys.length, 2, "the failed submit's retry stops at its 409");
+      assert.equal(keys[1], keys[0], "a retry after a transport failure reuses the key");
+    }
+
+    // A submit whose status body never finished arriving (review T1): the
+    // 201 headers landed and the job may already be admitted, so the failed
+    // body read is a transport failure — not a protocol error over partial
+    // JSON — and the retry re-attaches with the same key.
+    {
+      const { calls, firstError, retryError } = await firstAttemptThenConflict({
+        submit: () => {
+          const ctl = controlledStream();
+          setTimeout(() => ctl.push(utf8(`{"jobId":"${JOB_ID}`)), 5);
+          setTimeout(() => ctl.error(new TypeError("connection reset")), 10);
+          return Promise.resolve(
+            new Response(ctl.stream, {
+              status: 201,
+              headers: { "content-type": "application/json" },
+            })
+          );
+        },
+        events: () => Promise.resolve(sseBytesResponse(new Uint8Array())),
+      });
+      assertTyped(firstError, "transport");
+      assertHttp409(retryError);
+      const keys = postCalls(calls).map(keyOf);
+      assert.equal(keys.length, 2);
+      assert.equal(keys[1], keys[0], "a retry after a failed status-body read reuses the key");
+    }
+
+    // An EOF before a terminal event: the job may still be running, and the
+    // retry re-attaches with the key.
+    {
+      const { calls, firstError, retryError } = await firstAttemptThenConflict({
+        submit: submittedResponse,
+        events: () =>
+          Promise.resolve(
+            sseBytesResponse(utf8(`event: accepted\ndata: {"jobId":"${JOB_ID}"}\n\n`))
+          ),
+      });
+      assertTyped(firstError, "eof");
+      assertHttp409(retryError);
+      const keys = postCalls(calls).map(keyOf);
+      assert.equal(keys.length, 2);
+      assert.equal(keys[1], keys[0], "a retry after an EOF reuses the key");
+    }
+
+    // A terminal lookup_error: the job finished, so the next attempt is a
+    // new job with a new key (owner decision "Q1 A").
+    {
+      const { calls, firstError, retryError } = await firstAttemptThenConflict({
+        submit: submittedResponse,
+        events: () => Promise.resolve(sseBytesResponse(readBytes("mvp/job-error.sse"))),
+      });
+      assertTyped(firstError, "stream_error", (e) =>
+        assert.equal(e.code, "unsupported_phrase")
+      );
+      assertHttp409(retryError);
+      const keys = postCalls(calls).map(keyOf);
+      assert.equal(keys.length, 2);
+      assert.notEqual(keys[1], keys[0], "a lookup_error finishes the attempt: the retry gets a new key");
+    }
+
+    // A non-2xx answer: a refused attempt starts a new job next time.
+    {
+      const { calls, firstError, retryError } = await firstAttemptThenConflict({
+        submit: conflictResponse,
+        events: () => Promise.resolve(sseBytesResponse(new Uint8Array())),
+      });
+      assertHttp409(firstError);
+      assertHttp409(retryError);
+      const keys = postCalls(calls).map(keyOf);
+      assert.equal(keys.length, 2);
+      assert.notEqual(keys[1], keys[0], "an HTTP error starts the next attempt with a new key");
+    }
+
+    // A completed attempt is finished too: its key is released.
+    {
+      const { calls, firstError, retryError } = await firstAttemptThenConflict({
+        submit: submittedResponse,
+        events: () => Promise.resolve(sseBytesResponse(readBytes("mvp/job-generated.sse"))),
+      });
+      assert.equal(firstError, null, "the first attempt completed");
+      assertHttp409(retryError);
+      const keys = postCalls(calls).map(keyOf);
+      assert.equal(keys.length, 2);
+      assert.notEqual(keys[1], keys[0], "a completed attempt leaves the retry a new key");
+    }
+  });
+
+  it("starts a new key for a different phrase after an unfinished attempt", async () => {
+    // The pending attempt remembers one phrase; a lookup of another phrase
+    // never spends its key, however the previous attempt ended.
+    const pending = { phrase: null, key: null };
+    let phase = "first";
+    const { fetchImpl, calls } = fetchStub((url, init) => {
+      if (init.method !== "POST") return Promise.resolve(sseBytesResponse(new Uint8Array()));
+      return phase === "first"
+        ? Promise.reject(new TypeError("network down"))
+        : conflictResponse();
+    });
+
+    await assert.rejects(
+      lookup("первая фраза", jobsOptions({ pending, fetchImpl })),
+      (error) => {
+        assertTyped(error, "transport");
+        return true;
+      }
+    );
+    phase = "second";
+    await assert.rejects(
+      lookup("вторая фраза", jobsOptions({ pending, fetchImpl })),
+      (error) => {
+        assertTyped(error, "http", (e) => {
+          assert.equal(e.status, 409);
+          assert.equal(e.code, "lookup_in_progress");
+        });
+        return true;
+      }
+    );
+    const keys = postCalls(calls).map(keyOf);
+    assert.equal(keys.length, 2);
+    assert.notEqual(keys[0], keys[1], "a different phrase never reuses the pending key");
+    // The second attempt's 409 released its own key; the pending object is
+    // empty again, and the first phrase's abandoned key went with it.
+    assert.equal(pending.key, null);
+    assert.equal(pending.phrase, null);
+  });
+
+  it("keeps the pending attempt in a module-level default when none is injected", async () => {
+    // A phrase unique to this test: the module-level default is shared by
+    // every call in this process, and this is its only claim on it. With no
+    // `pending` option the retry rule still runs, in memory only.
+    const phrase = "модульная память по умолчанию";
+    let phase = "first";
+    const { fetchImpl, calls } = fetchStub((url, init) => {
+      if (init.method !== "POST") return Promise.resolve(sseBytesResponse(new Uint8Array()));
+      return phase === "first"
+        ? Promise.reject(new TypeError("network down"))
+        : conflictResponse();
+    });
+
+    await assert.rejects(
+      lookup(phrase, { transport: "jobs", deviceToken: DEVICE_TOKEN, fetchImpl }),
+      (error) => {
+        assertTyped(error, "transport");
+        return true;
+      }
+    );
+    phase = "second";
+    await assert.rejects(
+      lookup(phrase, { transport: "jobs", deviceToken: DEVICE_TOKEN, fetchImpl }),
+      (error) => {
+        assertTyped(error, "http", (e) => assert.equal(e.code, "lookup_in_progress"));
+        return true;
+      }
+    );
+    const keys = postCalls(calls).map(keyOf);
+    assert.equal(keys.length, 2);
+    assert.equal(keys[1], keys[0], "the module-level default carries the key across calls");
+  });
+
+  it("rejects a jobs lookup without a device token", async () => {
+    const { fetchImpl, calls } = fetchStub(() => submittedResponse());
+    // The token is required for the jobs transport: a missing one is a
+    // TypeError before any request, and so is one that is not a string.
+    await assert.rejects(
+      lookup(PHRASE, { transport: "jobs", fetchImpl }),
+      (error) => error instanceof TypeError
+    );
+    await assert.rejects(
+      lookup(PHRASE, { transport: "jobs", deviceToken: "", fetchImpl }),
+      (error) => error instanceof TypeError
+    );
+    await assert.rejects(
+      lookup(PHRASE, { transport: "jobs", deviceToken: 42, fetchImpl }),
+      (error) => error instanceof TypeError
+    );
+    assert.equal(calls.length, 0, "a rejected option performs no request");
+
+    // An unknown transport name is refused the same way.
+    await assert.rejects(
+      lookup(PHRASE, { transport: "job", deviceToken: DEVICE_TOKEN, fetchImpl }),
+      (error) => error instanceof TypeError
+    );
+  });
+
+  it("rejects a submit answer that is not a status document with a UUID jobId", async () => {
+    // The submit answers 201/200 with JSON holding a UUID jobId; anything
+    // else is a protocol error, and no events request follows it. Each case
+    // also releases the attempt's key.
+    const cases = [
+      () => new Response("not json", { status: 201, headers: { "content-type": "application/json" } }),
+      () => Response.json({ status: "queued" }, { status: 201 }), // no jobId at all
+      () => Response.json({ ...JOB_SUBMIT, jobId: "not-a-uuid" }, { status: 201 }),
+      () => new Response(null, { status: 204 }), // a 2xx the contract does not answer with
+    ];
+    for (const answer of cases) {
+      const pending = { phrase: null, key: null };
+      const { fetchImpl, calls } = fetchStub((url, init) =>
+        init.method === "POST"
+          ? Promise.resolve(answer())
+          : Promise.resolve(sseBytesResponse(new Uint8Array()))
+      );
+      await assert.rejects(
+        lookup(PHRASE, jobsOptions({ pending, fetchImpl })),
+        (error) => {
+          assertTyped(error, "protocol", (e) => assert.ok(e instanceof ProtocolLookupError));
+          return true;
+        }
+      );
+      assert.equal(calls.length, 1, "a broken submit answer reads no events");
+      assert.equal(pending.key, null, "a protocol error releases the key");
+    }
+  });
+
+  it("rejects a non-2xx events answer as a typed HTTP error and releases the key", async () => {
+    // The events GET is refused like the submit: 410 job_expired (a purged
+    // job, mvp-lookup-job-contract §6) is the typed HTTP error carrying the
+    // envelope, and the finished attempt leaves no pending key.
+    const pending = { phrase: null, key: null };
+    const { fetchImpl, calls } = fetchStub((url, init) =>
+      init.method === "POST"
+        ? submittedResponse()
+        : Promise.resolve(
+            Response.json(
+              {
+                code: "job_expired",
+                message: "This job's replay data has been removed. Look up the phrase again.",
+                retryable: false,
+              },
+              { status: 410 }
+            )
+          )
+    );
+    await assert.rejects(
+      lookup(PHRASE, jobsOptions({ pending, fetchImpl })),
+      (error) => {
+        assertTyped(error, "http", (e) => {
+          assert.equal(e.status, 410);
+          assert.equal(e.code, "job_expired");
+          assert.equal(e.retryable, false);
+        });
+        return true;
+      }
+    );
+    assert.equal(calls.length, 2);
+    assert.equal(pending.key, null);
+  });
+
+  it("rejects a provider_uncertain stream error", async () => {
+    // AC4: the terminal lookup_error of a job whose provider outcome is
+    // unknown rejects with a StreamLookupError of that code.
+    const ctl = controlledStream();
+    const { stream, push, close } = ctl;
+    const { fetchImpl, calls } = fetchStub((url, init) =>
+      init.method === "POST" ? submittedResponse() : Promise.resolve(sseResponse(stream))
+    );
+    const { events, onEvent } = recordedEvents();
+
+    const done = lookup(PHRASE, jobsOptions({ fetchImpl, onEvent }));
+    push(
+      utf8(
+        `event: accepted\ndata: {"jobId":"${JOB_ID}"}\n\n` +
+          `event: lookup_error\ndata: {"code":"provider_uncertain","message":"The provider's outcome is unknown; the job could not be confirmed.","retryable":true}\n\n`
+      )
+    );
+    close();
+    await assert.rejects(
+      done,
+      (error) => {
+        assertTyped(error, "stream_error", (e) => {
+          assert.ok(e instanceof StreamLookupError);
+          assert.equal(e.code, "provider_uncertain");
+          assert.equal(e.retryable, true);
+        });
+        return true;
+      }
+    );
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["accepted", "lookup_error"]
+    );
+    assert.equal(calls.length, 2, "the refused stream performed one submit and one GET");
+  });
+
+  it("accepts a stored complete after a preview on a recovered job stream", async () => {
+    // The stream transport's rule — a "stored" complete cannot follow a
+    // preview — is the stream's alone (#282): a job a client re-attaches to
+    // may replay a preview it already saw and then complete from storage.
+    const content = readJson("fake/make-mountain.json");
+    const frames =
+      `event: accepted\ndata: {"jobId":"${JOB_ID}"}\n\n` +
+      `event: preview\ndata: ${JSON.stringify({
+        meaning: content.meaning,
+        language: "de",
+        variant: content.targets[0].variants[0],
+      })}\n\n` +
+      `event: complete\ndata: ${JSON.stringify({
+        card: {
+          id: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45",
+          revision: 1,
+          updatedAt: "2026-12-11T10:05:00.412377Z",
+          provenance: {
+            origin: "generated",
+            provider: "fake",
+            model: "fake-deterministic",
+            promptVersion: "poc-1",
+          },
+          content,
+        },
+        servedFrom: "stored",
+      })}\n\n`;
+
+    // The jobs transport delivers it and resolves with the stored card.
+    const jobsCtl = controlledStream();
+    const { stream: jobsStream, push: jobsPush, close: jobsClose } = jobsCtl;
+    const { fetchImpl: jobsFetchImpl } = fetchStub((url, init) =>
+      init.method === "POST"
+        ? submittedResponse()
+        : Promise.resolve(sseResponse(jobsStream))
+    );
+    const done = lookup(PHRASE, jobsOptions({ fetchImpl: jobsFetchImpl }));
+    jobsPush(utf8(frames));
+    jobsClose();
+    const result = await done;
+    assert.equal(result.servedFrom, "stored");
+
+    // The very same order on the stream transport is still the protocol
+    // error the stream's rule states.
+    const streamCtl = controlledStream();
+    const streamFetch = fetchStub(() => sseResponse(streamCtl.stream));
+    const streamDone = lookup(PHRASE, { fetchImpl: streamFetch.fetchImpl });
+    streamCtl.push(utf8(frames));
+    streamCtl.close();
+    await assert.rejects(
+      streamDone,
+      (error) => {
+        assertTyped(error, "protocol");
+        return true;
+      }
+    );
   });
 });

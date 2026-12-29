@@ -609,6 +609,37 @@ describe("native form submission (AC2, AC6)", () => {
   });
 });
 
+describe("the page's transport is unchanged (#282)", () => {
+  it("the page still posts to /api/v1/lookups", async () => {
+    // AC8: the jobs transport sits beside the old one but the page does not
+    // use it yet — submitting a phrase still sends exactly one POST to the
+    // stream route, with the stream transport's headers and no device
+    // token or idempotency key.
+    const page = makePage();
+    const calls = [];
+    const fetchImpl = (url, init) => {
+      calls.push({ url, method: init?.method, headers: init?.headers ?? {} });
+      const stream = sseStream();
+      stream.push(frame("accepted", ACCEPTED));
+      stream.push(frame("complete", STORED_COMPLETE));
+      stream.close();
+      return Promise.resolve(stream.response);
+    };
+    bindLookupPage(page.doc, { fetchImpl });
+
+    submitOnPage(page, TIGHTEN_SCREWS);
+    await waitFor(() => page.status.textContent === "Lookup complete (stored card).");
+
+    assert.equal(calls.length, 1, "one submission is one request");
+    assert.equal(calls[0].url, "/api/v1/lookups", "the page still posts to the stream route");
+    assert.equal(calls[0].method, "POST");
+    assert.equal(calls[0].headers["Content-Type"], "application/json");
+    assert.equal(calls[0].headers.Accept, "text/event-stream");
+    assert.equal(calls[0].headers.Authorization, undefined, "no device token on the stream transport");
+    assert.equal(calls[0].headers["Idempotency-Key"], undefined, "no idempotency key on the stream transport");
+  });
+});
+
 describe("preview then completion of generated.sse (AC7)", () => {
   it("displays a Copy-free preview while the terminal frame is held, then the completed card", async () => {
     const page = makePage();

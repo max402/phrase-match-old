@@ -47,7 +47,13 @@ import {
   startProxy,
 } from "./server.mjs";
 import { createSession, startFromDocument } from "./app.mjs";
-import { AbortLookupError, HttpLookupError, StreamLookupError, lookup } from "./lookup-client.mjs";
+import {
+  AbortLookupError,
+  HttpLookupError,
+  StreamLookupError,
+  TransportLookupError,
+  lookup,
+} from "./lookup-client.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -128,6 +134,28 @@ const MOCK_ISSUED_SESSION = {
   nonce: "mock-sign-in-nonce",
 };
 
+// --- durable job fixtures (#282) --------------------------------------------------
+
+/** The job id the mvp job fixtures carry; the mock answers it verbatim. */
+const JOB_ID = "0f6c1c2b-9ad1-4a3e-8b42-6d1f0c2e7aa4";
+
+/** The status document the mock's job submit answers verbatim (#282). */
+const MOCK_JOB_STATUS = JSON.parse(
+  readFileSync(path.resolve(here, "..", "contract", "fixtures", "mvp", "job-submit.json"), "utf8")
+);
+
+/** The job events body the mock streams verbatim: the stored-hit fixture. */
+const JOB_EVENTS_SSE = readFileSync(
+  path.resolve(here, "..", "contract", "fixtures", "mvp", "job-stored.sse"),
+  "utf8"
+);
+
+/** The mock's match for a forwarded job events pathname (#282). */
+const MOCK_JOB_EVENTS_PATTERN = /^\/api\/v1\/lookup-jobs\/[0-9a-f-]{36}\/events$/;
+
+/** An installation's device token shape: 32 random bytes as 64 hex chars. */
+const DEVICE_TOKEN = "b1af4d9c0e7f4a2b8c3d5e6f70819293a4b5c6d7e8f90a1b2c3d4e5f60718293";
+
 const HOLD_ACCEPTED = { requestId: "00000000-0000-4000-8000-00000000000a" };
 const HOLD_PREVIEW = {
   meaning: "Held provisional meaning for the supersession checks.",
@@ -147,6 +175,9 @@ const HOLD_PREVIEW = {
  * - Any /api/v1/sessions/… path answers the issued-session-shaped body
  *   (201, or 200 for GET), so a forwarded session request (#314) is visible
  *   in `requests` with its headers and body.
+ * - POST /api/v1/lookup-jobs answers the fixture's status document and GET
+ *   /api/v1/lookup-jobs/<uuid>/events streams the stored-hit job fixture
+ *   (#282), so a forwarded job request is visible in `requests` too.
  * - POST /api/v1/lookups routes on the submitted phrase:
  *   - "hold…": accepted + preview, then held open until the client goes
  *     away; each held connection records `closed` and a promise that
@@ -206,6 +237,34 @@ function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
       // call and what the proxy test below asserts.
       if (pathname.startsWith("/api/v1/sessions/")) {
         json(req.method === "GET" ? 200 : 201, MOCK_ISSUED_SESSION);
+        return;
+      }
+      // The durable job routes (#282): the submit answers the fixture's
+      // status document and the events GET streams the stored-hit job
+      // fixture, so a forwarded job request is visible here with its
+      // headers, its path and its body, and the real lookup client can
+      // consume the job stream end to end through the proxy. A submit
+      // whose phrase starts with "reset" answers 201 and starts a partial
+      // status body, then the socket dies before the body finishes — the
+      // way a backend-to-proxy connection reset looks (review T1). The
+      // response carries no content-length, so it is chunked and the
+      // proxy's job of telling a clean end from a failed one is observable.
+      if (req.method === "POST" && pathname === "/api/v1/lookup-jobs") {
+        if (typeof phrase === "string" && phrase.startsWith("reset")) {
+          res.writeHead(201, { "content-type": "application/json; charset=utf-8" });
+          res.write(JSON.stringify(MOCK_JOB_STATUS).slice(0, 24));
+          setTimeout(() => res.destroy(), 10);
+          return;
+        }
+        json(201, MOCK_JOB_STATUS);
+        return;
+      }
+      if (req.method === "GET" && MOCK_JOB_EVENTS_PATTERN.test(pathname)) {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-store",
+        });
+        res.end(JOB_EVENTS_SSE);
         return;
       }
       if (!isLookupPost) {
@@ -436,6 +495,23 @@ function postWithoutHost(port, body) {
 function proxiedLookup(proxyPort) {
   const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init);
   return (phrase, options) => lookup(phrase, { ...options, fetchImpl });
+}
+
+/**
+ * The real lookup client on the jobs transport (#282), aimed at a running
+ * companion proxy: one device token and one fresh pending attempt per
+ * lookup, as the page will use them once it switches over.
+ */
+function proxiedJobsLookup(proxyPort) {
+  const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init);
+  return (phrase, options) =>
+    lookup(phrase, {
+      ...options,
+      transport: "jobs",
+      deviceToken: DEVICE_TOKEN,
+      pending: { phrase: null, key: null },
+      fetchImpl,
+    });
 }
 
 // --- test doubles for the session and page-wiring tests ------------------------
@@ -727,6 +803,21 @@ if (process.argv.includes("--serve-mock")) {
       });
     });
 
+    it("serves /device-token.mjs", async () => {
+      // AC7: the device-token module the page's jobs transport imports is
+      // an exact static route, served as this directory's file.
+      await withProxy(async ({ proxyPort }) => {
+        const res = await rawRequest(proxyPort, { pathname: "/device-token.mjs" });
+        assert.equal(res.status, 200, "/device-token.mjs should be served");
+        assert.equal(res.headers["content-type"], "text/javascript; charset=utf-8");
+        assert.equal(
+          res.body,
+          readFileSync(path.join(here, "device-token.mjs"), "utf8"),
+          "/device-token.mjs should serve device-token.mjs"
+        );
+      });
+    });
+
     it("serves a phrase input with no maxlength: the cap is in code points", async () => {
       // HTML maxlength counts UTF-16 code units while the contract caps the
       // phrase at 160 Unicode code points (web/contract-validate.mjs counts
@@ -867,6 +958,162 @@ if (process.argv.includes("--serve-mock")) {
         assert.equal(mock.requests.length, 1);
         assert.equal(mock.requests[0].headers.authorization, undefined);
         assert.equal(mock.requests[0].headers["x-device-token"], undefined);
+      });
+    });
+  });
+
+  describe("companion proxy: durable job routes (#282)", () => {
+    it("forwards the two lookup job routes with idempotency-key and authorization (AC5)", async () => {
+      await withProxy(async ({ mock, mockPort, proxyPort }) => {
+        // The submit: the proxy forwards the path, the device token, the
+        // idempotency key and the body, rebuilt like every upstream
+        // request, and pipes the 201 status document through.
+        const submitBody = lookupBody("делать из мухи слона");
+        const submit = await rawRequest(proxyPort, {
+          method: "POST",
+          pathname: "/api/v1/lookup-jobs",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+            authorization: `Bearer ${DEVICE_TOKEN}`,
+            "idempotency-key": "5c0e7c8c-1f19-4a02-9e0b-2b3c65d1e0f0",
+            cookie: "session=abc",
+          },
+          body: submitBody,
+        });
+        assert.equal(submit.status, 201);
+        assert.equal(JSON.parse(submit.body).jobId, JOB_ID);
+
+        assert.equal(mock.requests.length, 1);
+        const upstream = mock.requests[0];
+        assert.equal(upstream.method, "POST");
+        assert.equal(upstream.pathname, "/api/v1/lookup-jobs");
+        assert.equal(upstream.headers.host, `127.0.0.1:${mockPort}`);
+        assert.equal(upstream.headers.authorization, `Bearer ${DEVICE_TOKEN}`);
+        assert.equal(upstream.headers["idempotency-key"], "5c0e7c8c-1f19-4a02-9e0b-2b3c65d1e0f0");
+        assert.equal(upstream.headers["content-type"], "application/json");
+        assert.equal(upstream.headers.accept, "application/json");
+        assert.equal(upstream.headers.cookie, undefined);
+        assert.equal(upstream.headers.origin, undefined);
+        assert.equal(upstream.body, submitBody);
+
+        // The events route forwards its path and the Bearer credential,
+        // and streams the job's events through as they arrive.
+        const events = await rawRequest(proxyPort, {
+          method: "GET",
+          pathname: `/api/v1/lookup-jobs/${JOB_ID}/events`,
+          headers: { accept: "text/event-stream", authorization: `Bearer ${DEVICE_TOKEN}` },
+        });
+        assert.equal(events.status, 200);
+        assert.equal(events.headers["content-type"], "text/event-stream; charset=utf-8");
+        assert.ok(events.body.includes("event: complete"), "the job's events were piped through");
+        assert.equal(mock.requests.length, 2);
+        const eventsUpstream = mock.requests[1];
+        assert.equal(eventsUpstream.method, "GET");
+        assert.equal(eventsUpstream.pathname, `/api/v1/lookup-jobs/${JOB_ID}/events`);
+        assert.equal(eventsUpstream.headers.authorization, `Bearer ${DEVICE_TOKEN}`);
+
+        // The idempotency-key allowance stops at the job routes: a session
+        // request carrying it keeps the session allowlist.
+        const session = await rawRequest(proxyPort, {
+          method: "POST",
+          pathname: "/api/v1/sessions/anonymous",
+          headers: { "idempotency-key": "stays-at-the-proxy" },
+        });
+        assert.equal(session.status, 201);
+        assert.equal(mock.requests[2].headers["idempotency-key"], undefined);
+
+        // Methods: another method on either job route is a 405, answered
+        // here and never forwarded.
+        assert.equal((await rawRequest(proxyPort, { pathname: "/api/v1/lookup-jobs" })).status, 405);
+        assert.equal(
+          (await rawRequest(proxyPort, { method: "DELETE", pathname: "/api/v1/lookup-jobs" })).status,
+          405
+        );
+        assert.equal(
+          (
+            await rawRequest(proxyPort, {
+              method: "POST",
+              pathname: `/api/v1/lookup-jobs/${JOB_ID}/events`,
+              body: "",
+            })
+          ).status,
+          405
+        );
+
+        // Any other path under the job routes is a 404, also local — the
+        // status route /api/v1/lookup-jobs/<uuid> is not forwarded by this
+        // ticket, and a mistyped job id never reaches the upstream.
+        assert.equal(
+          (await rawRequest(proxyPort, { pathname: `/api/v1/lookup-jobs/${JOB_ID}` })).status,
+          404
+        );
+        assert.equal(
+          (await rawRequest(proxyPort, { pathname: "/api/v1/lookup-jobs/not-a-uuid/events" })).status,
+          404
+        );
+        assert.equal((await rawRequest(proxyPort, { pathname: "/api/v1/lookup-jobs/" })).status, 404);
+
+        await delay(50);
+        assert.equal(
+          mock.requests.length,
+          3,
+          "only the two job routes and the one session request reached the upstream"
+        );
+      });
+    });
+
+    it("propagates an upstream submit-body failure to the browser (review T1)", async () => {
+      // The backend admits the job, sends 201 and starts its status body,
+      // then the upstream socket dies before the body finishes. The proxy
+      // must destroy the browser side rather than end it cleanly, so the
+      // real client sees a rejected body read — a transport failure, which
+      // keeps its Idempotency-Key — instead of an apparently clean end it
+      // would parse as a protocol error and drop the key.
+      await withProxy(async ({ mock, proxyPort }) => {
+        const error = await proxiedJobsLookup(proxyPort)("reset-body").then(
+          () => null,
+          (cause) => cause
+        );
+        assert.ok(
+          error instanceof TransportLookupError,
+          `the failed status-body read is a transport failure, got ${error?.constructor?.name}: ${error?.message}`
+        );
+        // The submit reached the upstream and took its reset path; the
+        // events GET never happened because the status document never
+        // finished arriving.
+        const jobRequests = mock.requests.filter((request) =>
+          request.pathname.startsWith("/api/v1/lookup-jobs")
+        );
+        assert.equal(jobRequests.length, 1, "only the submit reached the upstream");
+        assert.equal(jobRequests[0].method, "POST");
+      });
+    });
+
+    it("the real lookup client consumes the proxied job stream end to end", async () => {
+      // The jobs transport through the real proxy: one submit and one
+      // events GET reach the upstream with the device token, and the
+      // stored-hit job fixture resolves the lookup as a stored card.
+      await withProxy(async ({ mock, proxyPort }) => {
+        const events = [];
+        const result = await proxiedJobsLookup(proxyPort)("делать из мухи слона", {
+          onEvent: (name) => events.push(name),
+        });
+        assert.deepEqual(events, ["accepted", "progress", "complete"]);
+        assert.equal(result.servedFrom, "stored");
+        assert.equal(
+          mock.requests
+            .filter((request) => request.pathname.startsWith("/api/v1/lookup-jobs"))
+            .map((request) => [request.method, request.pathname, request.headers.authorization])
+            .length,
+          2
+        );
+        for (const request of mock.requests) {
+          if (!request.pathname.startsWith("/api/v1/lookup-jobs")) continue;
+          assert.equal(request.headers.authorization, `Bearer ${DEVICE_TOKEN}`);
+        }
+        const submit = mock.requests.find((request) => request.method === "POST");
+        assert.match(submit.headers["idempotency-key"] ?? "", /^[0-9a-f-]{36}$/, "the client keyed its submit");
       });
     });
   });
