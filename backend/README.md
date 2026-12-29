@@ -3,6 +3,66 @@
 The local PoC backend: the loopback HTTP API of `docs/plan/poc-plan.md` (§4's
 contract, §5's lookup flow), one Spring Boot service over PostgreSQL.
 
+## Clean-checkout development run
+
+Reproducing migrations, the test suites and a fixture-backed lookup from a
+bare checkout (#173); the verification record with the commands CI checks
+lives in `docs/plan/mvp-backend-verification.md`.
+
+**Prerequisites.** A Temurin JDK 21 — the JVM Gradle runs on targets 21, and
+a newer, unsupported `java` on the `PATH` can fail the build before the project
+compiles — and a running Docker daemon: the integration suites start PostgreSQL
+through Testcontainers, `generateJooq` starts a disposable PostgreSQL, and the
+disposable smoke below starts its own Compose project. The smoke also needs
+`docker compose`, `curl`, `lsof`, `python3` and `unzip`.
+
+**Build and test.** From this directory, on a clean checkout:
+
+```sh
+./gradlew clean test bootJar
+```
+
+- `test` runs every suite, including Flyway's named migration tests
+  (#146): `CardStoreIntegrationTest`'s `cleanDatabaseInstallsVector`
+  (clean install) and
+  `vectorMigrationPreservesExistingCardsAndHistory` (upgrade), plus the
+  durable lookup job suites (`LookupJobStoreIntegrationTest`,
+  `LookupJobWorkerIntegrationTest`, `LookupJobReplayIntegrationTest`,
+  `JobResultCommitIntegrationTest`). Their JUnit XML lands under
+  `build/test-results/test`, which the CI / Backend job reads to confirm
+  the named migration tests executed.
+- `bootJar` packages the executable `build/libs/backend-0.1.0.jar`.
+- `./gradlew generateJooq` regenerates the jOOQ models from a disposable
+  Docker database (below); a separate invocation is not needed, because
+  every compile regenerates them first when they are out of date.
+
+**Disposable stack and cleanup.** From the repository root:
+
+```sh
+./scripts/poc-smoke.sh
+```
+
+The command owns its whole stack: it claims a unique Compose project name,
+starts a fresh PostgreSQL and the Boot JAR against it (HTTP 18081, DB 55433;
+`PHRASEMATCH_PORT` and `PHRASEMATCH_DB_PORT` override), runs the two-phase
+fixture smoke — including a backend restart against the same volume — and
+then stops the backend process and removes the Compose project with its
+volume, verifying each. Nothing survives a run: no container, network or
+volume remains, and no separate cleanup command exists. The run keeps its
+logs and one evidence line per phase in a printed run directory; the
+evidence format and the observed record are in `docs/plan/poc-acceptance.md`.
+
+**Development mode switches and fixture input.** There is no Spring profile
+to activate: every mode is an environment setting `application.yml` binds,
+and every demonstrated mode is served entirely from the repository's
+curated fixtures with no inference credential.
+
+| Mode | The actual switch | Fixture input |
+| --- | --- | --- |
+| Default PoC — what `bootRun`, the smoke and every client run | unset; `PHRASEMATCH_DEVELOPMENT_MODE=poc` and `PHRASEMATCH_LOOKUP_MODE=poc` are the defaults, and all five `PHRASEMATCH_LIVE_*` settings unset selects the deterministic fixture provider | the seed fixtures `contract/fixtures/seed/tighten-screws.json` (`Закручивание гаек`) and `contract/fixtures/seed/dirty-laundry.json` (`копаться в грязном белье`), loaded at startup by `SeedCards`, plus the fake-only cold fixture `contract/fixtures/fake/make-mountain.json` (`делать из мухи слона`). A demonstrated lookup is one `POST /api/v1/lookups` request such as `{"phrase":"Закручивание гаек","sourceLanguage":"ru","targetLanguages":["de","en"]}` |
+| Reviewed-only (the web slice, #34) | `PHRASEMATCH_LOOKUP_MODE=reviewed-only` | the same seed fixtures: a lookup is answered only from an authored reference card, anything else ends in the coverage error, and the provider is never invoked |
+| Shared development deployment (#163) | `PHRASEMATCH_DEVELOPMENT_MODE=shared`, plus a comma-separated `PHRASEMATCH_ADMIN_PRINCIPAL_IDS` list of account principal ids a sign-in returned (Google sign-in needs `PHRASEMATCH_GOOGLE_CLIENT_IDS` configured) | the same fixtures; the direct-correction and unscoped-history routes require an administrator |
+
 ## Running
 
 - `docker compose up --wait db` from the repository root starts the local
