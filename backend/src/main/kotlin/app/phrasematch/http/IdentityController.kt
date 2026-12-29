@@ -169,6 +169,12 @@ class IdentityController(
      * - 503 `storage_failure` — the exchange's transaction failed; nothing was
      *   committed.
      *
+     * #399: an optional `X-Device-Token` header names the signing-in
+     * installation's device token. A present value that is empty or over
+     * 200 characters is a `400` before anything is written; a valid one
+     * attaches that token's unattached history rows to the account in the
+     * exchange's transaction. Absent, nothing is attached.
+     *
      * [ApiErrorHandler] is scoped to the card and history controllers, so this
      * route answers its own failures, the way `currentSession` and
      * `PrincipalDataController` do.
@@ -177,8 +183,9 @@ class IdentityController(
     fun exchangeGoogleIdentity(
         @RequestHeader(name = "Authorization", required = false) authorization: String?,
         @RequestHeader(name = "Content-Type", required = false) contentType: String?,
+        @RequestHeader(name = DEVICE_TOKEN_HEADER, required = false) deviceToken: String?,
         @RequestBody(required = false) body: String?,
-    ): ResponseEntity<String> = googleExchange(authorization, contentType, body, restore = false)
+    ): ResponseEntity<String> = googleExchange(authorization, contentType, deviceToken, body, restore = false)
 
     /**
      * GH-290: the user's confirmation of a pending deletion — the same
@@ -195,8 +202,9 @@ class IdentityController(
     fun restoreGoogleAccount(
         @RequestHeader(name = "Authorization", required = false) authorization: String?,
         @RequestHeader(name = "Content-Type", required = false) contentType: String?,
+        @RequestHeader(name = DEVICE_TOKEN_HEADER, required = false) deviceToken: String?,
         @RequestBody(required = false) body: String?,
-    ): ResponseEntity<String> = googleExchange(authorization, contentType, body, restore = true)
+    ): ResponseEntity<String> = googleExchange(authorization, contentType, deviceToken, body, restore = true)
 
     /**
      * The one exchange handler behind both routes: everything the ticket's
@@ -207,6 +215,7 @@ class IdentityController(
     private fun googleExchange(
         authorization: String?,
         contentType: String?,
+        deviceToken: String?,
         body: String?,
         restore: Boolean,
     ): ResponseEntity<String> {
@@ -215,6 +224,20 @@ class IdentityController(
                 ApiErrorCode.UNAUTHORIZED,
                 "this route needs the signing-in installation's session credential in the Authorization: Bearer header",
             )
+        // #399: the optional X-Device-Token, validated before the content
+        // type and body so a bad one writes nothing — not even the nonce
+        // consumption the exchange would spend. Absent is fine; present but
+        // empty or over-long is a 400.
+        val deviceTokenValue = deviceToken?.trim()
+        if (deviceTokenValue != null &&
+            (deviceTokenValue.isEmpty() || deviceTokenValue.length > MAX_DEVICE_TOKEN_CHARACTERS)
+        ) {
+            return apiErrorEnvelope(
+                ApiErrorCode.INVALID_REQUEST,
+                "X-Device-Token must be 1-$MAX_DEVICE_TOKEN_CHARACTERS characters",
+            )
+        }
+        val deviceOwner = deviceTokenValue?.let { DeviceTokenOwner.of(it) }
         if (!isConcreteJson(contentType)) {
             return apiErrorEnvelope(
                 ApiErrorCode.UNSUPPORTED_MEDIA_TYPE,
@@ -241,7 +264,7 @@ class IdentityController(
         }
 
         val issued = try {
-            googleAccounts.exchangeGoogle(installation, idToken, restore)
+            googleAccounts.exchangeGoogle(installation, idToken, restore, deviceOwner)
         } catch (failure: AccountDeletionPendingException) {
             // GH-290: the restore offer — the account is awaiting deletion
             // inside its recovery window, and this route only offers it on
@@ -325,5 +348,11 @@ class IdentityController(
 
         /** The submitted ID token's length cap, in characters. */
         const val MAX_ID_TOKEN_CHARACTERS = 4096
+
+        /** #399's optional header naming the signing-in installation's device token. */
+        const val DEVICE_TOKEN_HEADER = "X-Device-Token"
+
+        /** The `X-Device-Token` length cap, in characters. */
+        const val MAX_DEVICE_TOKEN_CHARACTERS = 200
     }
 }

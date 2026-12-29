@@ -162,6 +162,10 @@ class ModuleDependenciesTest {
             ("lookup" to "storage") to listOf(
                 "app.phrasematch.storage.CardStore",
                 "app.phrasematch.storage.GeneratedCard",
+                // #399: the anonymous admission service reads the rate-limit
+                // ledger through its seam and the verdicts it answers with.
+                "app.phrasematch.storage.LookupRateLimit",
+                "app.phrasematch.storage.RateLimitDecision",
             ),
             // GH-166: the durable generation pipeline reaches the
             // knowledge-generation port and the request, result and failure
@@ -261,6 +265,13 @@ class ModuleDependenciesTest {
                 // worker maps the claimed row's admission record: readAdmittedWork returns
                 // the JobWork (owner plus submitted request) the processing pipeline takes.
                 "app.phrasematch.lookup.JobWork",
+                // #399: JooqLookupAttemptHistory implements the attempt-history
+                // seam and is typed with the owner it files rows under; the
+                // rate-limit ledger is typed with the bound limits. The nested
+                // AttemptOwner.Account / .Device types travel with the seam.
+                "app.phrasematch.lookup.LookupAttemptHistory",
+                "app.phrasematch.lookup.AttemptOwner",
+                "app.phrasematch.lookup.LookupRateLimitProperties",
             ),
             // GH-352: the embedding adapter is typed with the knowledge
             // tree's versioned vector value alone — the retrieval port and

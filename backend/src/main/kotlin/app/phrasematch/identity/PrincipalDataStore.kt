@@ -36,6 +36,17 @@ interface PrincipalDataStore {
     fun pageHistory(owner: LookupOwnerId, limit: Int, before: Long?): HistoryPage
 
     /**
+     * #399: one page of a device owner's *unattached* history — rows whose
+     * `principal_id` is still the device-owner id itself (`principal_id =
+     * device_owner_id`), so sign-in attachment has not moved them to an
+     * account yet. Same cursor, limit and card filter as [pageHistory], but
+     * scoped by the device owner alone: a row already attached to an account
+     * is the account's, not the device's. No route calls this yet; it is the
+     * read the attachment decision is made from.
+     */
+    fun pageAnonymousHistory(deviceOwner: LookupOwnerId, limit: Int, before: Long?): HistoryPage
+
+    /**
      * Records one completed lookup into the owner's history. This is the
      * history write interface the durable lookup jobs write through: the
      * row carries the owner from the first insert, so a job's history is

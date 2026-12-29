@@ -183,6 +183,18 @@ interface LookupJobStore {
     fun findJob(jobId: UUID): LookupJob?
 
     /**
+     * #399: the job bound to ([owner], [key]) for an equivalent [request], or
+     * `null` when the key is unbound for this owner or the stored request
+     * digest differs from [request]'s canonical digest. A read only — it
+     * writes nothing and takes no lock — so the submit route can answer a
+     * replay with the job's current document before spending a rate-limit
+     * slot on it. The route's later [submit] still decides every other case:
+     * a key bound to changed content is the `idempotency_conflict` there, not
+     * here.
+     */
+    fun findReplay(owner: LookupOwnerId, key: String, request: LookupRequest): LookupJob?
+
+    /**
      * §7's claim of the oldest job that is `queued` and still within its claim
      * budget, or `null` when there is none — an empty queue and a queue of only
      * budget-spent jobs answer alike, because §7's sweep, not the claim, decides

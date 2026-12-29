@@ -3,6 +3,7 @@ package app.phrasematch.identity
 import app.phrasematch.PhraseMatchApplication
 import app.phrasematch.domain.CanonicalUtc
 import app.phrasematch.domain.SourceLanguage
+import app.phrasematch.http.DeviceTokenOwner
 import app.phrasematch.http.IdentityController
 import app.phrasematch.storage.POSTGRES_TEST_IMAGE
 import com.fasterxml.jackson.databind.JsonNode
@@ -613,6 +614,174 @@ class GoogleAccountExchangeTest {
         )
     }
 
+    // ── GH-399: anonymous history attaches at sign-in, by device token ───────
+
+    @Test
+    fun signInWithDeviceTokenAttachesDigestHistory() {
+        val subject = newSubject()
+        val token = "gh399-ac36-token-" + UUID.randomUUID()
+        val app = startApp()
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+        val deviceToken = "gh399-ac36-device-token"
+        val digestOwner = DeviceTokenOwner.of(deviceToken)
+
+        // The anonymous installation's lookup, stored under the device-token
+        // digest in both owner columns, before any account exists.
+        store.recordLookup(digestOwner, cardId, "gh399-ac36-digest-lookup", SourceLanguage.RU, FIXED_NOW)
+        assertEquals(
+            listOf(listOf(digestOwner.value.toString(), digestOwner.value.toString())),
+            rows("SELECT principal_id::text, device_owner_id::text FROM lookup_history WHERE phrase = ?", "gh399-ac36-digest-lookup"),
+            "the row starts unattached: both columns name the device owner",
+        )
+
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
+        prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
+        val account = issuedOf(exchangeWithDeviceToken(app.port, installation.credential, token, deviceToken))
+        assertEquals(201, account.status, "the exchange with a device token signs in")
+
+        assertEquals(
+            listOf(listOf(account.principalId, digestOwner.value.toString())),
+            rows("SELECT principal_id::text, device_owner_id::text FROM lookup_history WHERE phrase = ?", "gh399-ac36-digest-lookup"),
+            "AC36: the row moved to the account, keeping its device owner",
+        )
+        assertTrue(
+            "gh399-ac36-digest-lookup" in historyPhrases(app.port, account.credential),
+            "the attached lookup is on the account's history page",
+        )
+    }
+
+    @Test
+    fun signInWithoutDeviceTokenLeavesDigestHistory() {
+        val subject = newSubject()
+        val token = "gh399-ac37-token-" + UUID.randomUUID()
+        val app = startApp()
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+        val deviceToken = "gh399-ac37-device-token"
+        val digestOwner = DeviceTokenOwner.of(deviceToken)
+
+        store.recordLookup(digestOwner, cardId, "gh399-ac37-digest-lookup", SourceLanguage.RU, FIXED_NOW)
+
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
+        prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
+        val account = issuedOf(exchange(app.port, installation.credential, token))
+        assertEquals(201, account.status, "the exchange without a device token signs in")
+
+        assertEquals(
+            listOf(listOf(digestOwner.value.toString(), digestOwner.value.toString())),
+            rows("SELECT principal_id::text, device_owner_id::text FROM lookup_history WHERE phrase = ?", "gh399-ac37-digest-lookup"),
+            "AC37: without the header nothing moves — the row stays unattached",
+        )
+        assertTrue(
+            "gh399-ac37-digest-lookup" !in historyPhrases(app.port, account.credential),
+            "the unattached lookup is not on the account's page",
+        )
+    }
+
+    @Test
+    fun accountSessionSignInMovesNoDigestHistory() {
+        val subject = newSubject()
+        val firstToken = "gh399-ac38-first-token-" + UUID.randomUUID()
+        val againToken = "gh399-ac38-again-token-" + UUID.randomUUID()
+        val app = startApp()
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+        val deviceToken = "gh399-ac38-device-token"
+        val digestOwner = DeviceTokenOwner.of(deviceToken)
+
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
+        prepareSignIn(app, installation.credential, firstToken, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
+        val account = issuedOf(exchange(app.port, installation.credential, firstToken))
+        assertEquals(201, account.status, "the first sign-in creates the account")
+
+        // The device owner's history appears only after the account exists,
+        // then the account signs in again carrying the device token.
+        store.recordLookup(digestOwner, cardId, "gh399-ac38-digest-lookup", SourceLanguage.RU, FIXED_NOW)
+        prepareSignIn(app, account.credential, againToken, VerifiedGoogleIdentity(subject, "rowan.w@example.com", "Rowan W. Writer"))
+        val second = issuedOf(exchangeWithDeviceToken(app.port, account.credential, againToken, deviceToken))
+        assertEquals(201, second.status, "the repeat sign-in with the account session succeeds")
+        assertEquals(account.principalId, second.principalId, "and lands on the same account")
+
+        assertEquals(
+            listOf(listOf(digestOwner.value.toString(), digestOwner.value.toString())),
+            rows("SELECT principal_id::text, device_owner_id::text FROM lookup_history WHERE phrase = ?", "gh399-ac38-digest-lookup"),
+            "AC38: an account caller attaches nothing, header or not",
+        )
+    }
+
+    @Test
+    fun emptyDeviceTokenHeaderWritesNothing() {
+        val subject = newSubject()
+        val token = "gh399-ac40-token-" + UUID.randomUUID()
+        val app = startApp()
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+        val deviceToken = "gh399-ac40-device-token"
+        val digestOwner = DeviceTokenOwner.of(deviceToken)
+
+        store.recordLookup(digestOwner, cardId, "gh399-ac40-digest-lookup", SourceLanguage.RU, FIXED_NOW)
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
+        prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
+        val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
+        val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
+        val noncesBefore = rowCount("SELECT count(*) FROM google_sign_in_nonces")
+
+        val refused = exchangeWithDeviceToken(app.port, installation.credential, token, "")
+        assertEquals(400, refused.status.value(), "AC40: an empty device-token header is refused before anything is verified")
+        assertEquals("invalid_request", refused.body.path("code").asText())
+
+        assertEquals(accountsBefore, rowCount("SELECT count(*) FROM google_accounts"), "no account row for an empty header")
+        assertEquals(sessionsBefore, rowCount("SELECT count(*) FROM anonymous_sessions"), "no session row for an empty header")
+        assertEquals(noncesBefore, rowCount("SELECT count(*) FROM google_sign_in_nonces"), "the nonce is unspent by the refusal")
+        assertEquals(
+            listOf(listOf(digestOwner.value.toString(), digestOwner.value.toString())),
+            rows("SELECT principal_id::text, device_owner_id::text FROM lookup_history WHERE phrase = ?", "gh399-ac40-digest-lookup"),
+            "no history moved by the refusal",
+        )
+        assertEquals(
+            200,
+            current(app.port, installation.credential).status.value(),
+            "the installation's own session is still current",
+        )
+    }
+
+    @Test
+    fun overlongDeviceTokenHeaderWritesNothing() {
+        val subject = newSubject()
+        val token = "gh399-ac41-token-" + UUID.randomUUID()
+        val app = startApp()
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+        val deviceToken = "gh399-ac41-device-token"
+        val digestOwner = DeviceTokenOwner.of(deviceToken)
+
+        store.recordLookup(digestOwner, cardId, "gh399-ac41-digest-lookup", SourceLanguage.RU, FIXED_NOW)
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
+        prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
+        val accountsBefore = rowCount("SELECT count(*) FROM google_accounts")
+        val sessionsBefore = rowCount("SELECT count(*) FROM anonymous_sessions")
+        val noncesBefore = rowCount("SELECT count(*) FROM google_sign_in_nonces")
+
+        val refused = exchangeWithDeviceToken(
+            app.port,
+            installation.credential,
+            token,
+            "gh399-overlong-" + "d".repeat(IdentityController.MAX_DEVICE_TOKEN_CHARACTERS),
+        )
+        assertEquals(400, refused.status.value(), "AC41: a device token over the cap is refused before anything is verified")
+        assertEquals("invalid_request", refused.body.path("code").asText())
+
+        assertEquals(accountsBefore, rowCount("SELECT count(*) FROM google_accounts"), "no account row for an over-long header")
+        assertEquals(sessionsBefore, rowCount("SELECT count(*) FROM anonymous_sessions"), "no session row for an over-long header")
+        assertEquals(noncesBefore, rowCount("SELECT count(*) FROM google_sign_in_nonces"), "the nonce is unspent by the refusal")
+        assertEquals(
+            listOf(listOf(digestOwner.value.toString(), digestOwner.value.toString())),
+            rows("SELECT principal_id::text, device_owner_id::text FROM lookup_history WHERE phrase = ?", "gh399-ac41-digest-lookup"),
+            "no history moved by the refusal",
+        )
+    }
+
     // ── the exchange's one transaction, failed halfway through ───────────────
 
     @Test
@@ -940,6 +1109,17 @@ class GoogleAccountExchangeTest {
 
     private fun exchangeWithHeader(port: Int, authorization: String?, idToken: String): HttpResult =
         exchangeBody(port, authorization, "application/json", """{"idToken":"$idToken"}""")
+
+    /** `POST /api/v1/sessions/google` carrying an `X-Device-Token` header, as #399's clients send it. */
+    private fun exchangeWithDeviceToken(port: Int, credential: String, idToken: String, deviceToken: String): HttpResult =
+        send(
+            HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/google"))
+                .header("Authorization", "Bearer $credential")
+                .header("X-Device-Token", deviceToken)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("""{"idToken":"$idToken"}"""))
+                .build(),
+        )
 
     /** The exchange route with a chosen Authorization header, Content-Type, and body. */
     private fun exchangeBody(port: Int, authorization: String?, contentType: String?, body: String?): HttpResult {

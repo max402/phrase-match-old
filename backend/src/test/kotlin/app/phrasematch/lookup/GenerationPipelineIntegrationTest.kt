@@ -908,6 +908,9 @@ class GenerationPipelineIntegrationTest {
 
         override fun findJob(jobId: UUID): LookupJob? = delegate.findJob(jobId)
 
+        override fun findReplay(owner: LookupOwnerId, key: String, request: LookupRequest): LookupJob? =
+            delegate.findReplay(owner, key, request)
+
         override fun readEvents(jobId: UUID, after: Long): List<LookupJobEvent> =
             delegate.readEvents(jobId, after)
     }

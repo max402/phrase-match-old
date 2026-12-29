@@ -226,6 +226,11 @@ class CardStoreIntegrationTest {
                 // #297: and the lookup-job account migration, which adds the
                 // nullable account principal a signed-in submit stores.
                 listOf("18", "lookup job account", true),
+                // #399: and the anonymous rate-limit ledger migration.
+                listOf("19", "lookup rate limit", true),
+                // #399: and the attempt-history migration, which drops
+                // source_language's NOT NULL and adds device_owner_id.
+                listOf("20", "lookup history attempts", true),
             ),
             history,
         ) { "a clean database must be migrated by every shipped migration, all successful" }

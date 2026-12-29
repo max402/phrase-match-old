@@ -4,6 +4,7 @@ import app.phrasematch.identity.AccountDeletionPendingException
 import app.phrasematch.identity.AccountDeletionStore
 import app.phrasematch.identity.GoogleAccountStore
 import app.phrasematch.identity.GoogleTokenRejectedException
+import app.phrasematch.identity.LookupOwnerId
 import app.phrasematch.identity.SessionStore
 import app.phrasematch.identity.StoredSession
 import app.phrasematch.identity.VerifiedGoogleIdentity
@@ -200,6 +201,7 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
         nonceVerifier: String,
         restore: Boolean,
         recoveryCutoff: Instant,
+        deviceOwner: LookupOwnerId?,
     ): UUID =
         translatingFailures("the sign-in exchange failed") {
             exchangeInOneTransaction(
@@ -212,6 +214,7 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
                 nonceVerifier,
                 restore,
                 recoveryCutoff,
+                deviceOwner,
             )
         }
 
@@ -292,6 +295,7 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
         nonceVerifier: String,
         restore: Boolean,
         recoveryCutoff: Instant,
+        deviceOwner: LookupOwnerId?,
     ): UUID =
         dsl.transactionResult { configuration ->
             val tx = DSL.using(configuration)
@@ -385,6 +389,20 @@ class JooqSessionStore(dataSource: DataSource) : SessionStore, GoogleAccountStor
                     .set(history.PRINCIPAL_ID, accountPrincipalId)
                     .where(history.PRINCIPAL_ID.eq(installationPrincipalId))
                     .execute()
+
+                // #399: the signing-in installation's device-token history,
+                // attached in the same transaction: only rows still unattached
+                // (`principal_id = device_owner_id`) move, and `device_owner_id`
+                // itself never changes, so a row that already belongs to an
+                // account stays there. A caller that is itself an account
+                // moves nothing, exactly like the session-principal transfer.
+                if (deviceOwner != null) {
+                    tx.update(history)
+                        .set(history.PRINCIPAL_ID, accountPrincipalId)
+                        .where(history.DEVICE_OWNER_ID.eq(deviceOwner.value))
+                        .and(history.PRINCIPAL_ID.eq(deviceOwner.value))
+                        .execute()
+                }
 
                 val accountHasPreferences = tx.selectOne()
                     .from(preferences)

@@ -104,6 +104,7 @@ data class HistoryItem(
     val phrase: String,
     val sourceLanguage: String,
     val lookedUpAt: String,
+    val outcome: String = "completed",
 )
 
 /** Decoded SSE events. Unknown event names map to no event at all:

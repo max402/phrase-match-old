@@ -275,6 +275,19 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
             readJob(dsl, jobs.ID.eq(jobId))?.job
         }
 
+    override fun findReplay(owner: LookupOwnerId, key: String, request: LookupRequest): LookupJob? =
+        translatingFailures("the lookup job replay was not read") {
+            // The key's binding under this owner, compared on the canonical
+            // digest exactly as [submit]'s known-key read does: a match is
+            // the replay, a mismatch is changed content, and no row is
+            // unbound. A read only, so a replay costs no rate-limit slot.
+            val bound = readJob(
+                dsl,
+                jobs.OWNER_ID.eq(owner.value).and(jobs.IDEMPOTENCY_KEY.eq(key)),
+            ) ?: return@translatingFailures null
+            bound.takeIf { it.requestDigest == LookupJobStore.requestDigest(request) }?.job
+        }
+
     override fun claimNext(now: Instant): JobClaim? {
         // Microseconds before either use: the expiry is written and returned from
         // this one value, so the lease a worker holds is the lease on the row.

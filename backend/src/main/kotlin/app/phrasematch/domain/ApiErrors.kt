@@ -157,6 +157,13 @@ enum class ApiErrorCode(val wireValue: String, val status: Int, val retryable: B
     @JsonProperty("sense_removed")
     SENSE_REMOVED("sense_removed", 409, false),
 
+    // #399: an anonymous submit over one of the rolling-hour submit limits
+    // or one of the UTC-day generation limits (§3's rate limiting). Refused
+    // before admission, retryable, no job and no bound key; signed-in writers
+    // skip every limit in this ticket.
+    @JsonProperty("rate_limited")
+    RATE_LIMITED("rate_limited", 429, true),
+
     @JsonProperty("stale_revision")
     STALE_REVISION("stale_revision", 412, false),
 

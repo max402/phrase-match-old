@@ -146,6 +146,7 @@ class JobResultCommitIntegrationTest {
                 lookedUpAt = rs.getObject("looked_up_at", OffsetDateTime::class.java).toInstant(),
                 outcome = rs.getString("outcome"),
                 principalId = rs.getObject("principal_id", UUID::class.java),
+                deviceOwnerId = rs.getObject("device_owner_id", UUID::class.java),
             )
         }
 
@@ -633,19 +634,19 @@ class JobResultCommitIntegrationTest {
         assertEquals(1, countRows("lookup_history")) { "and the job's one history row is the outcome it really reached" }
     }
 
-    // ------------------------------------------------- GH-343: the reader keeps working
+    // ------------------------------------------------- #399: the reader shows failures
 
     /**
-     * GH-343: one failed job no longer hides an owner's whole history page.
-     * Both jobs commit under one owner — the failed job is finished (admitted,
-     * claimed, committed) before the second is admitted, because `claimNext`
-     * takes the oldest queued job. The cardless history row the failed commit
-     * writes is a row [app.phrasematch.domain.HistoryItem] cannot represent yet,
-     * so [PrincipalDataStore.pageHistory] filters it out rather than throwing,
-     * and the completed lookup comes back on its own.
+     * #399: one failed job no longer hides an owner's whole history page —
+     * its cardless row is now representable. Both jobs commit under one owner
+     * — the failed job is finished (admitted, claimed, committed) before the
+     * second is admitted, because `claimNext` takes the oldest queued job —
+     * and [PrincipalDataStore.pageHistory] returns both: the completed lookup
+     * with its card and the failed one with a null `cardId` and its own
+     * outcome.
      */
     @Test
-    fun pageHistoryReturnsOnlyTheCompletedJob() {
+    fun pageHistoryReturnsTheCompletedAndFailedJobs() {
         val owner = LookupOwnerId(UUID.randomUUID())
         val content = contentOf(GENERATED_FIXTURE)
 
@@ -654,7 +655,7 @@ class JobResultCommitIntegrationTest {
             CommittedLookup.Failed::class.java,
             commit.commit(failedAttempt.claim, ValidatedLookupResult.Failed(TIMEOUT_ERROR)),
         ) { "the failed job commits first, writing a history row with a null card_id" }
-        assertNull(historyRows().single().cardId) { "the row the page must skip is the failed job's cardless one" }
+        assertNull(historyRows().single().cardId) { "the failed job's row is cardless" }
 
         val completedAttempt = admittedAndClaimed(submittedFormOf(content), owner)
         val completed = assertInstanceOf(
@@ -664,10 +665,57 @@ class JobResultCommitIntegrationTest {
 
         val page = principalDataStore.pageHistory(owner, 20, null)
 
-        assertEquals(1, page.items.size) {
-            "GH-343: the cardless row is skipped and only the completed lookup remains, got ${page.items.map { it.id }}"
+        assertEquals(2, page.items.size) {
+            "#399: the failed attempt's cardless row is on the page with the completed one, got ${page.items.map { it.id }}"
         }
-        assertEquals(completed.card.id.toString(), page.items.single().cardId)
+        val failed = page.items.single { it.outcome == LookupStreamErrorCode.PROVIDER_TIMEOUT.wireValue }
+        assertNull(failed.cardId) { "the failed attempt resolved no card" }
+        val completedItem = page.items.single { it.outcome == "completed" }
+        assertEquals(completed.card.id.toString(), completedItem.cardId)
+    }
+
+    /**
+     * GH-399 AC27: an anonymous commit stamps the device owner. The job was
+     * admitted with no account, so its one history row names the job's owner
+     * in both `principal_id` and V20's `device_owner_id` — the row stays
+     * unattached until a sign-in moves `principal_id`.
+     */
+    @Test
+    fun anonymousCommitStampsTheDeviceOwner() {
+        val deviceOwner = app.phrasematch.http.DeviceTokenOwner.of("gh399-ac27-device-token")
+        val content = contentOf(GENERATED_FIXTURE)
+
+        val attempt = admittedAndClaimed(submittedFormOf(content), deviceOwner)
+        assertInstanceOf(
+            CommittedLookup.Completed::class.java,
+            commit.commit(attempt.claim, ValidatedLookupResult.Completed(generatedSubmission(content))),
+        ) { "the anonymous job commits" }
+
+        val row = historyRows().single()
+        assertEquals(deviceOwner.value, row.principalId, "AC27: principal_id is the job's owner")
+        assertEquals(deviceOwner.value, row.deviceOwnerId, "AC27: device_owner_id is the job's owner")
+    }
+
+    /**
+     * GH-399 AC28: a signed-in commit leaves the device owner null. The job
+     * was admitted under the device token with an account principal, so its
+     * history row belongs to the account and carries no device owner.
+     */
+    @Test
+    fun signedInCommitLeavesTheDeviceOwnerNull() {
+        val deviceOwner = app.phrasematch.http.DeviceTokenOwner.of("gh399-ac28-device-token")
+        val accountId = UUID.randomUUID()
+        val content = contentOf(GENERATED_FIXTURE)
+
+        val attempt = admittedAndClaimed(submittedFormOf(content), deviceOwner, accountPrincipal = accountId)
+        assertInstanceOf(
+            CommittedLookup.Completed::class.java,
+            commit.commit(attempt.claim, ValidatedLookupResult.Completed(generatedSubmission(content))),
+        ) { "the signed-in job commits" }
+
+        val row = historyRows().single()
+        assertEquals(accountId, row.principalId, "AC28: principal_id is the account")
+        assertNull(row.deviceOwnerId, "AC28: an account commit stamps no device owner")
     }
 
     // ---------------------------------------------------------------------- helpers
@@ -678,11 +726,16 @@ class JobResultCommitIntegrationTest {
      * to issue, so the suite works on genuine claims. Returns the job with the forms of
      * its own lookup key the assertions need, read from its row.
      */
-    private fun admittedAndClaimed(submittedPhrase: String, owner: LookupOwnerId = LookupOwnerId(UUID.randomUUID())): Attempt {
+    private fun admittedAndClaimed(
+        submittedPhrase: String,
+        owner: LookupOwnerId = LookupOwnerId(UUID.randomUUID()),
+        accountPrincipal: UUID? = null,
+    ): Attempt {
         val created = jobStore.submit(
             owner,
             "gh158-" + UUID.randomUUID(),
             LookupRequest(submittedPhrase, SourceLanguage.RU, listOf(TargetLanguage.DE, TargetLanguage.EN)),
+            accountPrincipal,
         ) as SubmitJobResult.Created
         val claim = requireNotNull(jobStore.claimNext(Instant.now())) {
             "the job this test just admitted was not the one claimed"
@@ -756,7 +809,8 @@ class JobResultCommitIntegrationTest {
 
     private fun historyRows(): List<HistoryRow> =
         jdbc.query(
-            "SELECT id, card_id, phrase, source_language, looked_up_at, outcome, principal_id FROM lookup_history ORDER BY id",
+            "SELECT id, card_id, phrase, source_language, looked_up_at, outcome, principal_id, device_owner_id " +
+                "FROM lookup_history ORDER BY id",
             HISTORY_ROW_MAPPER,
         )
 
@@ -792,7 +846,7 @@ class JobResultCommitIntegrationTest {
         val normalizedPhrase: String,
     )
 
-    /** One stored attempt, as V1, V4 and V12's columns hold it. */
+    /** One stored attempt, as V1, V4, V12 and V20's columns hold it. */
     private data class HistoryRow(
         val id: Long,
         val cardId: UUID?,
@@ -801,6 +855,7 @@ class JobResultCommitIntegrationTest {
         val lookedUpAt: Instant,
         val outcome: String,
         val principalId: UUID?,
+        val deviceOwnerId: UUID?,
     )
 
     /** One stored card, as V1's columns hold it. */

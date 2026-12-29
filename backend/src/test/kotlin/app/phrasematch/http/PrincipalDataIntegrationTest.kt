@@ -2,9 +2,12 @@ package app.phrasematch.http
 
 import app.phrasematch.PhraseMatchApplication
 import app.phrasematch.domain.DomainJson
+import app.phrasematch.domain.HistoryItem
 import app.phrasematch.domain.SourceLanguage
 import app.phrasematch.identity.LookupOwnerId
 import app.phrasematch.identity.PrincipalDataStore
+import app.phrasematch.lookup.AttemptOwner
+import app.phrasematch.lookup.LookupAttemptHistory
 import app.phrasematch.storage.POSTGRES_TEST_IMAGE
 import com.fasterxml.jackson.databind.JsonNode
 import java.net.URI
@@ -19,6 +22,7 @@ import org.flywaydb.core.Flyway
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.springframework.boot.builder.SpringApplicationBuilder
@@ -581,6 +585,125 @@ class PrincipalDataIntegrationTest {
         assertEquals(200, getPreferences(app.port, anonymous.credential).status.value())
     }
 
+    // ── GH-399 AC30: a failed attempt surfaces with a null cardId ────────────
+
+    @Test
+    fun historyPageIncludesFailedAttemptWithNullCardId() {
+        val app = startApp()
+        val account = createAccountSession(app.port, "gh399-ac30")
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val attempts = app.context.getBean(LookupAttemptHistory::class.java)
+        val cardId = firstStoredCardId()
+
+        store.recordLookup(
+            LookupOwnerId(account.principalId), cardId, "gh399-ac30-done", SourceLanguage.RU, FIXED_LOOKUP_AT,
+        )
+        attempts.recordAttempt(
+            AttemptOwner.Account(account.principalId),
+            "gh399-ac30-refused",
+            "ru",
+            "invalid_request",
+            FIXED_LOOKUP_AT,
+        )
+
+        val page = getHistory(app.port, account.credential)
+        assertEquals(200, page.status.value())
+        val items = page.body.path("items")
+        assertEquals(2, items.size(), "the account's page holds the completed lookup and the refused attempt")
+        val failed = items.single { it.path("phrase").asText() == "gh399-ac30-refused" }
+        assertTrue(failed.path("cardId").isNull, "the failed attempt's cardId is null")
+        assertEquals("invalid_request", failed.path("outcome").asText(), "the failed attempt names its outcome")
+        assertEquals("ru", failed.path("sourceLanguage").asText(), "the failed attempt keeps its source language")
+        val done = items.single { it.path("phrase").asText() == "gh399-ac30-done" }
+        assertTrue(done.path("cardId").isTextual, "the completed lookup still carries its card")
+        assertEquals("completed", done.path("outcome").asText(), "the completed lookup's outcome is completed")
+    }
+
+    // ── GH-399 AC31: the domain still requires a card for a completed item ───
+
+    @Test
+    fun completedHistoryItemStillRequiresCardId() {
+        assertThrows(IllegalArgumentException::class.java, {
+            HistoryItem(
+                id = "1",
+                cardId = null,
+                phrase = "gh399-ac31",
+                sourceLanguage = "ru",
+                lookedUpAt = FIXED_LOOKUP_AT,
+                outcome = "completed",
+            )
+        }, "a completed history item without a cardId violates the invariant")
+    }
+
+    // ── GH-399 AC32: a completed row with no card is hidden ──────────────────
+
+    @Test
+    fun completedRowWithoutACardIsHidden() {
+        val app = startApp()
+        val account = createAccountSession(app.port, "gh399-ac32")
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+
+        store.recordLookup(
+            LookupOwnerId(account.principalId), cardId, "gh399-ac32-visible", SourceLanguage.RU, FIXED_LOOKUP_AT,
+        )
+        // A row no production writer writes — outcome completed with no card —
+        // planted raw, the way a legacy row is: the read filter must hide it.
+        insertHistoryRow(
+            principalId = account.principalId,
+            deviceOwnerId = null,
+            cardId = null,
+            phrase = "gh399-ac32-cardless-completed",
+            sourceLanguage = "ru",
+            outcome = "completed",
+        )
+
+        val page = getHistory(app.port, account.credential)
+        assertEquals(200, page.status.value())
+        assertEquals(
+            listOf("gh399-ac32-visible"),
+            page.body.path("items").map { it.path("phrase").asText() },
+            "a completed row whose card is null is hidden from the page",
+        )
+    }
+
+    // ── GH-399 AC42: anonymous history is the unattached rows only ───────────
+
+    @Test
+    fun anonymousHistoryReadRequiresNullPrincipal() {
+        val app = startApp()
+        val attempts = app.context.getBean(LookupAttemptHistory::class.java)
+        val device = "gh399-ac42-device-token"
+        val digestOwner = DeviceTokenOwner.of(device)
+        val accountId = UUID.randomUUID()
+
+        // Unattached: principal_id and device_owner_id both the device owner.
+        attempts.recordAttempt(
+            AttemptOwner.Device(digestOwner),
+            "gh399-ac42-unattached",
+            "ru",
+            "invalid_request",
+            FIXED_LOOKUP_AT,
+        )
+        // Attached to an account: principal_id moved, device_owner_id kept.
+        insertHistoryRow(
+            principalId = accountId,
+            deviceOwnerId = digestOwner.value,
+            cardId = firstStoredCardId(),
+            phrase = "gh399-ac42-attached",
+            sourceLanguage = "ru",
+            outcome = "completed",
+        )
+
+        val page = app.context.getBean(PrincipalDataStore::class.java)
+            .pageAnonymousHistory(digestOwner, limit = 50, before = null)
+        assertEquals(
+            listOf("gh399-ac42-unattached"),
+            page.items.map { it.phrase },
+            "anonymous history holds only the rows still owned by the device itself",
+        )
+    }
+
     // ── harness ──────────────────────────────────────────────────────────────
 
     /**
@@ -716,6 +839,37 @@ class PrincipalDataIntegrationTest {
             ).use { statement ->
                 statement.setObject(1, cardId)
                 statement.setString(2, phrase)
+                statement.execute()
+            }
+        }
+    }
+
+    /**
+     * One history row written raw, so a fixture can plant a shape no
+     * production writer produces — a completed row with no card, or an
+     * attached row with both owner columns set. The `::uuid`/`::text` casts
+     * keep a null parameter typed for PostgreSQL.
+     */
+    private fun insertHistoryRow(
+        principalId: UUID?,
+        deviceOwnerId: UUID?,
+        cardId: UUID?,
+        phrase: String,
+        sourceLanguage: String?,
+        outcome: String,
+    ) {
+        DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { connection ->
+            connection.prepareStatement(
+                "INSERT INTO lookup_history (principal_id, device_owner_id, card_id, phrase, source_language, " +
+                    "looked_up_at, outcome) VALUES (?::uuid, ?::uuid, ?::uuid, ?, ?::text, " +
+                    "'2026-01-01T00:00:00Z'::timestamptz, ?)",
+            ).use { statement ->
+                statement.setObject(1, principalId)
+                statement.setObject(2, deviceOwnerId)
+                statement.setObject(3, cardId)
+                statement.setString(4, phrase)
+                statement.setString(5, sourceLanguage)
+                statement.setString(6, outcome)
                 statement.execute()
             }
         }

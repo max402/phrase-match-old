@@ -45,6 +45,7 @@ private val ORIGINAL_WIRE_FILES = setOf(
     "error.json",
     "error.sse",
     "generated.sse",
+    "history-page-failed.json",
     "history-page.json",
     "lookup-request.json",
     "stored.sse",
