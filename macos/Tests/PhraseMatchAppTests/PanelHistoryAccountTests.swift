@@ -73,20 +73,25 @@ struct PanelHistoryAccountTests {
         let accountSession = MacAccountSession(client: FakeIdentity(),
                                                store: MemorySessionStore(),
                                                backendKey: "test-backend")
+        let gate = SuspendedIdTokenGate()
         let controller = PanelController(viewModel: LookupViewModel(client: nil),
                                          historyViewModel: historyModel,
                                          accountSession: accountSession,
                                          googleClientId: "test-client-id",
-                                         idTokenProvider: { _ in "fake-id-token" })
+                                         idTokenProvider: { _ in await gate.token() })
         controller.visibleFrameOverride = PanelOpenSubmitTests.fixedVisibleFrame
         let panel = controller.ensurePanel()
         let rootView = try #require(panel.contentView as? RootView)
+
+        // The sign-in button is hidden on the History page, so start the
+        // attempt first and let it land once that page is on screen.
+        let signIn = try #require(Self.find(rootView, "account.signIn") as? NSButton)
+        signIn.sendAction(signIn.action, to: signIn.target)
         rootView.historyButton.performClick(nil)
         await historyModel.runningListTask?.value
         #expect(client.historyCallCount == 1)
 
-        let signIn = try #require(Self.find(rootView, "account.signIn") as? NSButton)
-        signIn.sendAction(signIn.action, to: signIn.target)
+        gate.release()
         try await Self.waitFor("the visible history page to reload on sign-in") {
             client.historyCallCount == 2
         }

@@ -371,7 +371,7 @@ private final class FakeAccountIdentityClient: MacIdentityClient, @unchecked Sen
 /// sign-in attempt stays in flight across a page navigation (GH-350).
 /// The continuation is registered under the same lock as the release, so
 /// a release that races the suspension parks neither waiter nor token.
-private final class SuspendedIdTokenGate: @unchecked Sendable {
+final class SuspendedIdTokenGate: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<String, Never>?
     private var released = false
