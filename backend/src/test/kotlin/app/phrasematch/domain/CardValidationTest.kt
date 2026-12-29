@@ -1248,6 +1248,7 @@ class CardValidationTest {
             CodeCase(ApiErrorCode.PAYLOAD_TOO_LARGE, "payload_too_large", 413, false),
             CodeCase(ApiErrorCode.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", 415, false),
             CodeCase(ApiErrorCode.PRECONDITION_REQUIRED, "precondition_required", 428, false),
+            CodeCase(ApiErrorCode.RATE_LIMITED, "rate_limited", 429, true),
             CodeCase(ApiErrorCode.BUSY, "busy", 503, true),
             CodeCase(ApiErrorCode.STORAGE_FAILURE, "storage_failure", 503, true),
         )

@@ -613,6 +613,12 @@ class LookupJobReplayIntegrationTest {
                     tail,
                     application.getBean(app.phrasematch.identity.SessionService::class.java),
                     application.getBean(app.phrasematch.identity.AccountDeletion::class.java),
+                    // #309's seams, on this one event-stream case: the route's
+                    // read routes reach neither, so the real beans answer for
+                    // them and nothing here is stubbed.
+                    application.getBean(app.phrasematch.storage.LookupRateLimit::class.java),
+                    application.getBean(app.phrasematch.storage.CardStore::class.java),
+                    application.getBean(java.time.Clock::class.java),
                 ),
             ).build()
             val result = mvc.perform(

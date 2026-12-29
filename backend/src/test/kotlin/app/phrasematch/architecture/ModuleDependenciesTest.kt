@@ -154,10 +154,18 @@ class ModuleDependenciesTest {
          * pairs; an edge absent from this map is allowed in full.
          */
         private val RESTRICTED_EDGES: Map<Pair<String, String>, List<String>> = mapOf(
+            // #309 extends this edge by exactly what the job submit's anonymous
+            // rate limits need and nothing else: the rate-limit ledger seam and
+            // the verdict it answers with, and the card-store port the route
+            // reads a stored hit through. No concrete store implementation may
+            // enter http through this edge, and no other port joins it.
             ("http" to "storage") to listOf(
                 "app.phrasematch.storage.CardLibrary",
                 "app.phrasematch.storage.CardEdit",
                 "app.phrasematch.storage.CardEditOutcome",
+                "app.phrasematch.storage.CardStore",
+                "app.phrasematch.storage.LookupRateLimit",
+                "app.phrasematch.storage.RateLimitDecision",
             ),
             ("lookup" to "storage") to listOf(
                 "app.phrasematch.storage.CardStore",
@@ -261,6 +269,11 @@ class ModuleDependenciesTest {
                 // worker maps the claimed row's admission record: readAdmittedWork returns
                 // the JobWork (owner plus submitted request) the processing pipeline takes.
                 "app.phrasematch.lookup.JobWork",
+                // #309: the anonymous rate-limit store reads the four limits its
+                // ledger charges against off the settings the lookup tree binds.
+                // The seam and its verdicts stay on the storage side of this
+                // edge, and no controller or route type enters storage with them.
+                "app.phrasematch.lookup.LookupRateLimitProperties",
             ),
             // GH-352: the embedding adapter is typed with the knowledge
             // tree's versioned vector value alone — the retrieval port and
@@ -482,10 +495,32 @@ class ModuleDependenciesTest {
                 allowed = false,
             ),
             Example(
-                "HealthController may not depend on CardStore: http-to-storage stays " +
-                    "restricted to CardLibrary, CardEdit and CardEditOutcome",
+                "HealthController may not depend on the JdbcCardStore implementation: #309 added " +
+                    "the CardStore port to http-to-storage, not a concrete store",
                 "app.phrasematch.http.HealthController",
-                "app.phrasematch.storage.CardStore",
+                "app.phrasematch.storage.JdbcCardStore",
+                allowed = false,
+            ),
+            Example(
+                "LookupJobController may depend on the rate-limit ledger seam and the verdict " +
+                    "it answers with, which #309 added to the http-to-storage edge",
+                "app.phrasematch.http.LookupJobController",
+                "app.phrasematch.storage.RateLimitDecision",
+                allowed = true,
+            ),
+            Example(
+                "JooqLookupRateLimit may depend on the settings its ledger charges against: " +
+                    "storage-to-lookup is restricted to the named seam and value types",
+                "app.phrasematch.storage.JooqLookupRateLimit",
+                "app.phrasematch.lookup.LookupRateLimitProperties",
+                allowed = true,
+            ),
+            Example(
+                "JooqLookupRateLimit may not depend on the lookup service it does not implement: " +
+                    "storage-to-lookup stays restricted to the named seam and value types, and " +
+                    "#309's ledger is typed with the rate-limit settings alone",
+                "app.phrasematch.storage.JooqLookupRateLimit",
+                "app.phrasematch.lookup.LookupService",
                 allowed = false,
             ),
             Example(

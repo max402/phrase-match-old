@@ -10,6 +10,21 @@ server:
 phrasematch:
   lookup:
     mode: ${PHRASEMATCH_LOOKUP_MODE:poc}
+    # The anonymous lookup limits (#309): submits per rolling hour and
+    # generations per UTC day, for the caller's device token and for the client
+    # address the container reports as remoteAddr — X-Forwarded-For is not
+    # trusted. Device tokens are free to mint, so the address scope is what caps
+    # a caller that keeps minting them. The numbers are the owner's 2026-12-25
+    # answer on #309 (Q1 A), and a signed-in account submit skips all four,
+    # keeping only #154's generation quota (Q2 B). Bound through
+    # `phrasematch.lookup.rate-limit.*`; the environment settings are
+    # `PHRASEMATCH_LOOKUP_ANONYMOUS_*`, and they are read once at context
+    # startup — a change takes effect at the next restart, never per request.
+    rate-limit:
+      anonymous-submits-per-token-per-hour: ${PHRASEMATCH_LOOKUP_ANONYMOUS_SUBMITS_PER_TOKEN_PER_HOUR:30}
+      anonymous-submits-per-address-per-hour: ${PHRASEMATCH_LOOKUP_ANONYMOUS_SUBMITS_PER_ADDRESS_PER_HOUR:60}
+      anonymous-generations-per-token-per-day: ${PHRASEMATCH_LOOKUP_ANONYMOUS_GENERATIONS_PER_TOKEN_PER_DAY:10}
+      anonymous-generations-per-address-per-day: ${PHRASEMATCH_LOOKUP_ANONYMOUS_GENERATIONS_PER_ADDRESS_PER_DAY:20}
   # The development mode (#163): `poc` is the single-owner local installation,
   # where the v1 direct correction and the unscoped history read keep the
   # same-origin loopback trust they were designed for; `shared` is a development

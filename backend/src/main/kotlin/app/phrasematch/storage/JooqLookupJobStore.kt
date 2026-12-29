@@ -66,6 +66,9 @@ import org.springframework.stereotype.Repository
  *   owner and key read already uses — no lock and no ownership verdict, because
  *   §4's ordered check belongs to the routes and an absent row is that check's
  *   input rather than its answer.
+ * - [findBoundJob] is the same read by the (owner, key) binding #309's route
+ *   asks about before it charges a submit to the rate limiter: no lock, no
+ *   digest comparison, and an unspent key answers `null`.
  * - [claimNext] picks the oldest budgeted `queued` row `FOR UPDATE SKIP LOCKED`
  *   and updates that locked row in the same transaction, so two workers racing
  *   for one pending job cannot both claim it: one locks it, the other skips it
@@ -265,6 +268,16 @@ class JooqLookupJobStore(dataSource: DataSource) : LookupJobStore {
         // caller cannot read.
         return SubmitJobResult.LookupInProgress(active.job.id.takeIf { active.job.owner == admission.owner })
     }
+
+    override fun findBoundJob(owner: LookupOwnerId, key: String): LookupJob? =
+        translatingFailures("the lookup job bound to the idempotency key was not read") {
+            // #309: one read of the (owner, key) binding, through the same row
+            // shape every owner and key read uses — the same condition
+            // [resolvedAgainst] reads a bound key under, and no lock, because
+            // the route uses only whether a row is there. A key this owner has
+            // never spent answers `null`, which is the fresh-submit answer.
+            readJob(dsl, jobs.OWNER_ID.eq(owner.value).and(jobs.IDEMPOTENCY_KEY.eq(key)))?.job
+        }
 
     override fun findJob(jobId: UUID): LookupJob? =
         translatingFailures("the lookup job was not read") {

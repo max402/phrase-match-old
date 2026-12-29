@@ -16,7 +16,7 @@ import java.util.UUID
  * length and claim budget, and §3's key length.
  *
  * The ledger owns claims and event sequencing; network activity belongs to the
- * worker (issue #153's Context), so this seam has six operations and no
+ * worker (issue #153's Context), so this seam has seven operations and no
  * provider call anywhere in them:
  *
  * - [submit] is §3's admission: find-or-create under the owner's own
@@ -28,6 +28,9 @@ import java.util.UUID
  *   reports and the row both job routes decide ownership from. It decides
  *   nothing about the caller, which is why an unknown id and another owner's
  *   job arrive alike.
+ * - [findBoundJob] is the same kind of read by (owner, key), and #309's: it
+ *   tells the submit route that a key is already spent, so a replay is not
+ *   charged a second unit of the caller's rate-limit allowance.
  * - [claimNext] is §7's claim: `queued → running`, `attempt + 1`, and a fresh
  *   lease token and expiry, atomically, for one caller only.
  * - [readAdmittedWork] reads one claimed job's own admission record — the owner
@@ -167,6 +170,22 @@ interface LookupJobStore {
      * refused before admission, which is why it creates no job.
      */
     fun submit(owner: LookupOwnerId, key: String, request: LookupRequest, accountPrincipal: UUID? = null): SubmitJobResult
+
+    /**
+     * #309: the job [owner]'s [key] is already bound to, or `null` when this
+     * owner has never spent that key on this route.
+     *
+     * This is the read that lets the route tell a replay from a fresh submit
+     * *before* it asks the rate limiter. An idempotent replay costs nothing —
+     * no second provider call, no second job — so it must not spend a second
+     * unit of the caller's submit allowance either, and the ledger is the only
+     * place that knows whether a key is bound. The row comes back rather than a
+     * verdict because the route uses only its existence: which of the two
+     * known-key answers a bound key produces (`200` replay or `409`
+     * `idempotency_conflict`) is [submit]'s digest comparison, made later, and
+     * this read takes no lock and decides nothing.
+     */
+    fun findBoundJob(owner: LookupOwnerId, key: String): LookupJob?
 
     /**
      * The job row [jobId] names, as stored, or `null` when no row carries it —
