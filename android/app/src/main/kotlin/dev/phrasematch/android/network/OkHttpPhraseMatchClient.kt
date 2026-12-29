@@ -6,6 +6,7 @@ import dev.phrasematch.android.contract.HistoryPage
 import dev.phrasematch.android.contract.LookupEvent
 import dev.phrasematch.android.contract.LookupRequest
 import dev.phrasematch.android.contract.WireJson
+import dev.phrasematch.android.contract.WireValidation
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -281,8 +282,18 @@ class OkHttpPhraseMatchClient(
                 }
                 // A refusal is the JSON error the contract says it is; for a
                 // 409 lookup_in_progress the envelope's optional jobId member
-                // decodes through WireJson and is dropped with it.
-                throw ClientFailure.Http(response.code, decodeError(response))
+                // decodes through WireJson and is dropped with it. The job
+                // submit's refusals can carry history-outcome codes the
+                // shared envelope set lacks (`rate_limited`, `unauthorized`,
+                // `idempotency_conflict`), so decode against the union here
+                // only, keeping the server's code for the history record.
+                throw ClientFailure.Http(
+                    response.code,
+                    decodeError(
+                        response,
+                        WireValidation.ENVELOPE_ERROR_CODES + WireValidation.HISTORY_OUTCOMES,
+                    ),
+                )
             }
             try {
                 WireJson.decodeJobSubmit(response.body.string())
@@ -470,8 +481,11 @@ class OkHttpPhraseMatchClient(
         if (!isEventStream) throw ClientFailure.InvalidResponse
     }
 
-    private fun decodeError(response: Response): ApiError? = try {
-        WireJson.decodeError(response.body.string())
+    private fun decodeError(
+        response: Response,
+        allowedCodes: Set<String> = WireValidation.ENVELOPE_ERROR_CODES,
+    ): ApiError? = try {
+        WireJson.decodeError(response.body.string(), allowedCodes)
     } catch (failure: Exception) {
         // A redirect, an empty body, or a body that is not this envelope carries
         // no decodable API error; the status alone is the verdict.

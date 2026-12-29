@@ -53,27 +53,37 @@ export function localOutcome(code) {
  *   list: () => Array<{phrase: string, lookedUpAt: string, outcome: string}>}}
  */
 export function createHistory(storage) {
-  let memory = [];
-  if (storage != null) {
+  // The stored list, when storage is readable and holds a usable snapshot.
+  // Null means no snapshot to adopt — storage unreadable, nothing stored,
+  // or a value that is not a well-formed history array — so callers keep
+  // their in-memory list (the fallback when `setItem` throws).
+  function readStored() {
+    if (storage == null) return null;
     try {
       const raw = storage.getItem(HISTORY_KEY);
-      if (typeof raw === "string" && raw !== "") {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          memory = parsed.filter(
-            (entry) =>
-              entry !== null &&
-              typeof entry === "object" &&
-              typeof entry.phrase === "string" &&
-              typeof entry.lookedUpAt === "string" &&
-              typeof entry.outcome === "string"
-          );
-        }
-      }
+      if (typeof raw !== "string" || raw === "") return null;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return null;
+      return parsed.filter(
+        (entry) =>
+          entry !== null &&
+          typeof entry === "object" &&
+          typeof entry.phrase === "string" &&
+          typeof entry.lookedUpAt === "string" &&
+          typeof entry.outcome === "string"
+      );
     } catch {
-      // Invalid JSON or an unreadable storage reads as an empty list.
-      memory = [];
+      return null;
     }
+  }
+
+  // Re-read at the start of every operation, so a second tab's writes are
+  // never overwritten from a stale in-memory copy.
+  let memory = readStored() ?? [];
+
+  function refreshFromStorage() {
+    const stored = readStored();
+    if (stored !== null) memory = stored;
   }
 
   function persist() {
@@ -89,11 +99,13 @@ export function createHistory(storage) {
     add(phrase, lookedUpAt, outcome) {
       if (typeof phrase !== "string" || phrase.trim() === "") return;
       if ([...phrase].length > MAX_PHRASE_CODE_POINTS) return;
+      refreshFromStorage();
       memory.unshift({ phrase, lookedUpAt, outcome });
       if (memory.length > MAX_ENTRIES) memory.length = MAX_ENTRIES;
       persist();
     },
     list() {
+      refreshFromStorage();
       return memory.map((entry) => ({ ...entry }));
     },
   };

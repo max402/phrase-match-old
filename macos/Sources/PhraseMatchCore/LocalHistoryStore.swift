@@ -133,8 +133,11 @@ public actor LocalHistoryStore {
 ///
 /// The first page picks the source: remote when signed in, local otherwise.
 /// A remote 401 on the first page returns the local first page and switches
-/// the source to local. Later pages use the source of the last first page,
-/// and remote errors on later pages propagate.
+/// the source to local. Later pages use the source of the last first page;
+/// a later-page 401, or a signed-out state, likewise switches the source
+/// to local and returns the local first page (the list restarts from the
+/// device's newest row, not appended to the server page), while other
+/// remote errors on later pages propagate.
 public actor LocalHistoryClient: HistoryClient {
     private enum Source {
         case local
@@ -175,12 +178,29 @@ public actor LocalHistoryClient: HistoryClient {
             source = .local
             return await store.page(limit: limit, before: before)
         }
-        guard let source else {
+        guard let currentSource = source else {
             return await store.page(limit: limit, before: before)
         }
-        switch source {
+        switch currentSource {
         case .remote:
-            return try await remote.fetchHistory(limit: limit, before: before)
+            // The session may have been revoked or expired between pages:
+            // stay signed out of the server, and restart the list from the
+            // local first page rather than paging the server with no
+            // credential or appending local rows to the server page.
+            guard await isSignedIn() else {
+                source = .local
+                return await store.page(limit: limit, before: nil)
+            }
+            do {
+                return try await remote.fetchHistory(limit: limit, before: before)
+            } catch {
+                if case .http(let status, _) = error as? PhraseMatchClientError,
+                   status == 401 {
+                    source = .local
+                    return await store.page(limit: limit, before: nil)
+                }
+                throw error
+            }
         case .local:
             return await store.page(limit: limit, before: before)
         }

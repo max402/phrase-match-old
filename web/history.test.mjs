@@ -82,6 +82,22 @@ describe("createHistory", () => {
     createHistory(storage).add("делать из мухи слона", "2026-12-28T10:00:00.000Z", "completed");
     assert.equal(createHistory(storage).list().length, 1);
   });
+
+  it("does not overwrite rows written through a second instance over one storage", () => {
+    const storage = memoryStorage();
+    const first = createHistory(storage);
+    const second = createHistory(storage);
+    first.add("делать из мухи слона", "2026-12-28T10:00:00.000Z", "completed");
+    second.add("небывалая фраза", "2026-12-28T10:01:00.000Z", "unsupported_phrase");
+    assert.deepEqual(first.list(), [
+      { phrase: "небывалая фраза", lookedUpAt: "2026-12-28T10:01:00.000Z", outcome: "unsupported_phrase" },
+      { phrase: "делать из мухи слона", lookedUpAt: "2026-12-28T10:00:00.000Z", outcome: "completed" },
+    ]);
+    assert.deepEqual(second.list(), first.list());
+    first.add("Закручивание гаек", "2026-12-28T10:02:00.000Z", "completed");
+    assert.equal(second.list().length, 3);
+    assert.equal(second.list()[0].phrase, "Закручивание гаек");
+  });
 });
 
 describe("fetchHistoryPage", () => {

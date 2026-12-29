@@ -10,6 +10,7 @@ import dev.phrasematch.android.contract.Provenance
 import dev.phrasematch.android.contract.WireJson
 import dev.phrasematch.android.lookup.FailureMapper
 import dev.phrasematch.android.lookup.MobileFailure
+import dev.phrasematch.android.lookup.localOutcome
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -541,6 +542,57 @@ class PhraseMatchClientTest {
         assertEquals(1, server.requestCount)
         assertEquals("acct-1", takeRequest().getHeader("X-Session-Credential"))
         assertEquals(listOf("acct-1"), rejected)
+    }
+
+    @Test
+    fun rateLimitedSubmitKeepsItsOutcome() {
+        // A 429 submit's `rate_limited` code is a history outcome the shared
+        // envelope set lacks: the job-submit decode must keep it, so the
+        // failure maps to a retryable history outcome instead of
+        // InvalidResponse / no_response.
+        server.enqueue(
+            errorResponse(
+                429,
+                """{"code":"rate_limited","message":"Too many lookups. Try again later.","retryable":true}""",
+            ),
+        )
+
+        val outcome = drain(jobClient())
+
+        val expected = ClientFailure.Http(
+            429,
+            ApiError("rate_limited", "Too many lookups. Try again later.", true),
+        )
+        assertEquals(expected, outcome.typedFailure)
+        assertEquals(1, server.requestCount)
+        val mapped = FailureMapper.from(expected)
+        assertEquals(MobileFailure.Http("rate_limited", true), mapped)
+        assertEquals("rate_limited", localOutcome(mapped))
+    }
+
+    @Test
+    fun unauthorizedSubmitWithoutAccountCredentialKeepsItsOutcome() {
+        // A 401 submit's `unauthorized` code likewise sits outside the
+        // shared envelope set: the decode keeps it, so the device history
+        // records `unauthorized` rather than `no_response`.
+        server.enqueue(
+            errorResponse(
+                401,
+                """{"code":"unauthorized","message":"The session credential is unknown or expired.","retryable":false}""",
+            ),
+        )
+
+        val outcome = drain(jobClient())
+
+        val expected = ClientFailure.Http(
+            401,
+            ApiError("unauthorized", "The session credential is unknown or expired.", false),
+        )
+        assertEquals(expected, outcome.typedFailure)
+        assertEquals(1, server.requestCount)
+        val mapped = FailureMapper.from(expected)
+        assertEquals(MobileFailure.Http("unauthorized", false), mapped)
+        assertEquals("unauthorized", localOutcome(mapped))
     }
 
     @Test

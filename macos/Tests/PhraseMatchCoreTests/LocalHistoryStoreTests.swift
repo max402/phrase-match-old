@@ -267,6 +267,93 @@ struct LocalHistoryStoreTests {
         #expect(page.items.map(\.phrase) == ["local"])
         #expect(remote.historyCallCount == 1)
     }
+
+    @Test func rejectedLaterPageFallsBackToLocalFirstPage() async throws {
+        let store = LocalHistoryStore(fileURL: temporaryFileURL())
+        try await store.record(cardID: cardIDA, phrase: "Один", sourceLanguage: "ru",
+                               lookedUpAt: Date(timeIntervalSince1970: 100))
+        try await store.record(cardID: cardIDB, phrase: "Два", sourceLanguage: "ru",
+                               lookedUpAt: Date(timeIntervalSince1970: 200))
+        let remote = FirstPageThenRejectingHistoryClient()
+        let client = LocalHistoryClient(store: store, remote: remote,
+                                        isSignedIn: { true })
+
+        let firstPage = try await client.fetchHistory(limit: 1, before: nil)
+        #expect(firstPage.items.map(\.phrase) == ["remote page"])
+        #expect(firstPage.nextBefore == "999")
+        #expect(remote.historyCallCount == 1)
+
+        // Page two is answered 401: the list restarts from the local
+        // first page, not the server page plus local rows.
+        let secondPage = try await client.fetchHistory(limit: 1, before: "999")
+        #expect(secondPage.items.map(\.phrase) == ["Два"])
+        #expect(secondPage.nextBefore == "2")
+        #expect(remote.historyCallCount == 2)
+
+        // The source stays local: the next page comes from the store
+        // without another remote call.
+        let thirdPage = try await client.fetchHistory(limit: 1, before: "2")
+        #expect(thirdPage.items.map(\.phrase) == ["Один"])
+        #expect(remote.historyCallCount == 2)
+    }
+
+    @Test func signedOutLaterPageFallsBackToLocalFirstPage() async throws {
+        let store = LocalHistoryStore(fileURL: temporaryFileURL())
+        try await store.record(cardID: cardIDA, phrase: "local", sourceLanguage: "ru",
+                               lookedUpAt: Date(timeIntervalSince1970: 100))
+        let remote = RecordingHistoryClient()
+        let signedIn = SignInFlag(true)
+        let client = LocalHistoryClient(store: store, remote: remote,
+                                        isSignedIn: { signedIn.get() })
+
+        let firstPage = try await client.fetchHistory(limit: nil, before: nil)
+        #expect(firstPage.items.map(\.phrase) == ["remote page"])
+
+        signedIn.set(false)
+        let secondPage = try await client.fetchHistory(limit: nil, before: "999")
+        #expect(secondPage.items.map(\.phrase) == ["local"])
+        #expect(remote.historyCallCount == 1)
+    }
+}
+
+/// A mutable signed-in flag for `isSignedIn` closures.
+private final class SignInFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+    init(_ value: Bool) { self.value = value }
+    func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func set(_ newValue: Bool) { lock.lock(); value = newValue; lock.unlock() }
+}
+
+/// A remote history client answering the first page, then 401 on every
+/// later page.
+private final class FirstPageThenRejectingHistoryClient: HistoryClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    var historyCallCount: Int { lock.lock(); defer { lock.unlock() }; return calls }
+    func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage {
+        guard nextCallNumber() == 1 else {
+            throw PhraseMatchClientError.http(status: 401, error: nil)
+        }
+        return HistoryPage(
+            items: [HistoryItem(id: "999",
+                                cardId: cardIDB,
+                                phrase: "remote page",
+                                sourceLanguage: "en",
+                                lookedUpAt: Date())],
+            nextBefore: "999"
+        )
+    }
+    func fetchCard(id: UUID) async throws -> FetchedCard {
+        throw PhraseMatchClientError.http(status: 401, error: nil)
+    }
+
+    private func nextCallNumber() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        calls += 1
+        return calls
+    }
 }
 
 /// A remote history client whose every page is a 401.
