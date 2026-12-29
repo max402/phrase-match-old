@@ -1431,7 +1431,7 @@ describe("signed-in lookups (#398)", () => {
     });
   }
 
-  it("a stored live account session submits with its credential, on the submit only (AC30)", async () => {
+  it("submits the page lookup with the account credential", async () => {
     const page = makePage();
     const storage = memoryStorage();
     storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
@@ -1458,7 +1458,7 @@ describe("signed-in lookups (#398)", () => {
     );
   });
 
-  it("a stored anonymous session submits without an account credential (AC31)", async () => {
+  it("submits an anonymous page lookup without an account credential", async () => {
     const page = makePage();
     const storage = memoryStorage();
     storage.setItem("phrasematch.session", JSON.stringify(ANONYMOUS_SESSION));
@@ -1472,7 +1472,7 @@ describe("signed-in lookups (#398)", () => {
     assert.equal(recorder.eventCalls[0].headers["X-Session-Credential"], undefined);
   });
 
-  it("a 401 job submit clears the stored account session and reports the failure (AC32)", async () => {
+  it("clears the rejected account session", async () => {
     const page = addAccountControls(makePage(), { clientId: SIGN_IN_CLIENT_ID });
     const storage = memoryStorage();
     storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
@@ -1491,7 +1491,7 @@ describe("signed-in lookups (#398)", () => {
     assert.equal(page.accountStatus.textContent, "", "the account status no longer announces the cleared session");
   });
 
-  it("the Google exchange carries the device token, and no other session route does (AC33)", async () => {
+  it("sends X-Device-Token on the Google exchange", async () => {
     const page = addAccountControls(makePage(), { clientId: SIGN_IN_CLIENT_ID });
     const storage = memoryStorage();
     const { calls, fetchImpl } = signInFetch();

@@ -564,6 +564,13 @@ final class RootView: NSView {
         onResize?()
     }
 
+    /// Refresh the history page's first page if it is on screen; a hidden
+    /// page is refreshed when it is next opened.
+    func reloadVisibleHistory() {
+        guard !historyView.isHidden else { return }
+        historyViewModel.refresh()
+    }
+
     /// Swap the history page back for the lookup controls — the return
     /// path from `HistoryView`'s Back control and the reset applied on
     /// every panel invocation — clear the history selection (review round

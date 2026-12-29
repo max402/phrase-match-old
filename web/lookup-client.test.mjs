@@ -2280,7 +2280,7 @@ function jobsFetch({ eventsFixture = "mvp/job-generated.sse", submitResponse } =
 }
 
 describe("jobs transport (#398)", () => {
-  it("submits a job then consumes its events, resolving the complete payload (AC23)", async () => {
+  it("submits a lookup job and streams its events", async () => {
     const { fetchImpl, calls } = jobsFetch();
     const { events, onEvent } = recordedEvents();
 
@@ -2313,7 +2313,7 @@ describe("jobs transport (#398)", () => {
     assert.equal(result.servedFrom, "generated");
   });
 
-  it("sends the account credential on the submit only (AC24)", async () => {
+  it("sends X-Session-Credential only on the job submit", async () => {
     const { fetchImpl, calls } = jobsFetch();
 
     await lookup(PHRASE, {
@@ -2327,7 +2327,7 @@ describe("jobs transport (#398)", () => {
     assert.equal(calls[1].init.headers["X-Session-Credential"], undefined);
   });
 
-  it("omits the account credential when no live credential value is supplied", async () => {
+  it("omits X-Session-Credential when there is no account credential", async () => {
     // The option is a value, not a reader: only a non-empty string is sent,
     // so null, undefined, an empty string and even a function are anonymous.
     for (const accountCredential of [null, undefined, "", () => "acct-1", 42]) {
@@ -2338,7 +2338,7 @@ describe("jobs transport (#398)", () => {
     }
   });
 
-  it("a 401 submit reports the rejected credential once and makes exactly one request (AC26)", async () => {
+  it("reports a rejected account credential once and does not resubmit", async () => {
     const { fetchImpl, calls } = jobsFetch({
       submitResponse: Response.json({ code: "unauthorized", message: "The session is no longer valid.", retryable: false }, { status: 401 }),
     });
@@ -2387,7 +2387,7 @@ describe("jobs transport (#398)", () => {
     assert.deepEqual(rejected, [], "only a sent credential can be rejected");
   });
 
-  it("reuses the idempotency key only for an unfinished attempt (AC27)", async () => {
+  it("reuses the Idempotency-Key only for an unfinished attempt", async () => {
     const pending = new Map();
     const jobOpts = { transport: "jobs", deviceToken: DEVICE_TOKEN, pending };
 

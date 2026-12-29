@@ -2,16 +2,14 @@ import SwiftUI
 import PhraseMatchCore
 
 /// The history list screen (GH-121, GH-294): the rows the device has, and the
-/// list half of the surface's state. The screen shows the device's own
-/// submissions only — the iOS app has no sign-in, so the server's history
-/// belongs to no one here.
+/// list half of the surface's state. A signed-in writer sees the server scope,
+/// a signed-out one the device's own submissions.
 ///
 /// The screen renders `HistoryCoordinator` and decides nothing: opening the
-/// history is `refresh(scope: .device)` — the only scope this screen ever
-/// asks for, while the coordinator keeps its server scope for a later
-/// sign-in — a row tap is `select(cardID:)`, and Retry and Load more are
-/// `retry()` and `loadMore()`, each of which the coordinator itself refuses
-/// when the operation behind it does not permit it.
+/// history is `open(signedIn:)`, which picks the scope, a row tap is
+/// `select(cardID:)`, and Retry and Load more are `retry()` and `loadMore()`,
+/// each of which the coordinator itself refuses when the operation behind it
+/// does not permit it.
 ///
 /// Rows carry the original phrase as the writer typed or the backend recorded
 /// it, and the lookup time in the device's locale (AC2); the row's identity is
@@ -24,9 +22,8 @@ import PhraseMatchCore
 /// message, rows and Retry — exactly where it was (AC4).
 ///
 /// The cached caption says the rows on screen are this device's own saved
-/// copy — which is all the device scope ever holds. The coordinator keeps a
-/// server scope for a later sign-in, and its caption rule for that scope
-/// (the cache's copy beside a failed fetch) stays with it.
+/// copy: always in the device scope, and in the server scope when a fetch
+/// reported the device offline and the cache's rows are shown.
 struct HistoryView: View {
     let coordinator: HistoryCoordinator
     let targets: TargetVisibility

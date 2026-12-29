@@ -67,6 +67,31 @@ struct PanelHistoryAccountTests {
         }
     }
 
+    @Test func accountChangeReloadsTheVisibleHistoryPage() async throws {
+        let client = CountingHistoryClient(page: HistoryPage(items: [], nextBefore: nil))
+        let historyModel = HistoryViewModel(client: client)
+        let accountSession = MacAccountSession(client: FakeIdentity(),
+                                               store: MemorySessionStore(),
+                                               backendKey: "test-backend")
+        let controller = PanelController(viewModel: LookupViewModel(client: nil),
+                                         historyViewModel: historyModel,
+                                         accountSession: accountSession,
+                                         googleClientId: "test-client-id",
+                                         idTokenProvider: { _ in "fake-id-token" })
+        controller.visibleFrameOverride = PanelOpenSubmitTests.fixedVisibleFrame
+        let panel = controller.ensurePanel()
+        let rootView = try #require(panel.contentView as? RootView)
+        rootView.historyButton.performClick(nil)
+        await historyModel.runningListTask?.value
+        #expect(client.historyCallCount == 1)
+
+        let signIn = try #require(Self.find(rootView, "account.signIn") as? NSButton)
+        signIn.sendAction(signIn.action, to: signIn.target)
+        try await Self.waitFor("the visible history page to reload on sign-in") {
+            client.historyCallCount == 2
+        }
+    }
+
     private static func find(_ root: NSView, _ tag: String) -> NSView? {
         if root.identifier?.rawValue == tag { return root }
         for subview in root.subviews {
@@ -96,9 +121,19 @@ private final class CountingHistoryClient: HistoryClient, @unchecked Sendable {
     private var cardCalls = 0
     var cardCallCount: Int { lock.lock(); defer { lock.unlock() }; return cardCalls }
 
+    private var historyCalls = 0
+    var historyCallCount: Int { lock.lock(); defer { lock.unlock() }; return historyCalls }
+
     init(page: HistoryPage) { self.page = page }
 
-    func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage { page }
+    func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage {
+        recordHistoryCall()
+        return page
+    }
+
+    private func recordHistoryCall() {
+        lock.lock(); historyCalls += 1; lock.unlock()
+    }
 
     func fetchCard(id: UUID) async throws -> FetchedCard {
         recordCardCall()

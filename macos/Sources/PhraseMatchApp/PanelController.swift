@@ -331,10 +331,12 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     /// Publish a new signed-in value, resetting the history list when the
     /// value actually changes so the next load comes from the other source.
+    /// A history page already on screen loads from that source at once.
     private func updateAccountSignedIn(_ value: Bool) {
         if value != accountSignedIn {
             accountSignedIn = value
             historyViewModel?.reset()
+            rootView?.reloadVisibleHistory()
         }
         renderAccountPanel()
     }

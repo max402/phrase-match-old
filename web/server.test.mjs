@@ -913,7 +913,7 @@ if (process.argv.includes("--serve-mock")) {
   });
 
   describe("companion proxy: lookup-job routes (#398)", () => {
-    it("forwards a jobs lookup end to end, the account header on the submit only (AC28)", async () => {
+    it("forwards the two lookup job routes with their headers", async () => {
       await withProxy(async ({ mock, proxyPort }) => {
         const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init);
         const result = await lookup("делать из мухи слона", {
@@ -938,7 +938,7 @@ if (process.argv.includes("--serve-mock")) {
       });
     });
 
-    it("refuses wrong methods and non-UUID or status job paths here, never upstream (AC29)", async () => {
+    it("refuses wrong methods and non-UUID or status job paths here, never upstream", async () => {
       await withProxy(async ({ mock, proxyPort }) => {
         assert.equal((await rawRequest(proxyPort, { pathname: LOOKUP_JOBS_ROUTE })).status, 405, "GET the submit route");
         assert.equal(
@@ -961,14 +961,17 @@ if (process.argv.includes("--serve-mock")) {
           404,
           "a deeper path is not an events route"
         );
-        // The device-token module is served statically, for the page's
-        // jobs transport.
-        const deviceToken = await rawRequest(proxyPort, { pathname: "/device-token.mjs" });
-        assert.equal(deviceToken.status, 200);
-        assert.equal(deviceToken.headers["content-type"], "text/javascript; charset=utf-8");
-        assert.ok(deviceToken.body.includes("getDeviceToken"));
         // None of the above reached the upstream.
         assert.deepEqual(mock.requests, []);
+      });
+    });
+
+    it("serves /device-token.mjs", async () => {
+      await withProxy(async ({ proxyPort }) => {
+        const res = await rawRequest(proxyPort, { pathname: "/device-token.mjs" });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers["content-type"], "text/javascript; charset=utf-8");
+        assert.ok(res.body.includes("getDeviceToken"));
       });
     });
   });
