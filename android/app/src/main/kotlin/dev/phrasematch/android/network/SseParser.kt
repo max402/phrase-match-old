@@ -8,14 +8,18 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CharsetDecoder
 import java.nio.charset.CodingErrorAction
 
-/** One completed SSE frame: an event name and its (joined) data lines.
+/** One completed SSE frame: an event name, its (joined) data lines, and the
+ *  id its `id:` line carried — null when it carried none.
  *
- *  The contract frames every event as one `event:` line plus one `data:` line
- *  (a single UTF-8 JSON object on one line) followed by a blank line; the
- *  parser also tolerates the general SSE rule of multiple `data:` lines per
- *  frame, joined with newlines, and defaults a frame without an `event:`
- *  line to the SSE default event name `message`. */
-data class SseFrame(val event: String, val data: String) {
+ *  The contract frames every event as one `id:` line, one `event:` line and
+ *  one `data:` line (a single UTF-8 JSON object on one line) followed by a
+ *  blank line; the parser also tolerates the general SSE rule of multiple
+ *  `data:` lines per frame, joined with newlines, and defaults a frame without
+ *  an `event:` line to the SSE default event name `message`. The id travels
+ *  exactly as the server wrote it, and belongs to its own frame alone:
+ *  [SseParser] clears it for every frame, so a frame without an `id:` line
+ *  reports null rather than inheriting an earlier frame's number. */
+data class SseFrame(val event: String, val data: String, val id: String? = null) {
 
     /** Decodes this frame's payload under its event name through
      *  [WireJson.decodeEvent]. Unknown event names answer null — the
@@ -45,8 +49,10 @@ data class SseFrame(val event: String, val data: String) {
  *    LF arrives.
  *  - `:` comment lines are ignored anywhere.
  *  - A field value keeps everything after the first colon minus exactly one
- *    leading space; a field without a colon has an empty value; `id`,
- *    `retry` and unknown fields are skipped (forward compatibility).
+ *    leading space; a field without a colon has an empty value. `id:` becomes
+ *    the completed frame's [SseFrame.id] verbatim and per frame — a frame with
+ *    no `id:` line has none, whatever an earlier frame carried — while `retry`
+ *    and unknown fields are skipped (forward compatibility).
  *  - A frame is dispatched only on the blank line that terminates it.
  *    [finish] (EOF) discards a pending frame whose blank line never
  *    arrived; it does not flush one. The caller treats a stream that ends
@@ -81,6 +87,11 @@ class SseParser {
     private var scanFrom = 0
 
     private var eventName: String? = null
+
+    /** The pending frame's own id line, verbatim, or null when it carried
+     *  none. Cleared for every frame — including by [finish] and by a frame
+     *  that dispatches without an `id:` line — so an id never carries over. */
+    private var frameId: String? = null
     private val dataLines = ArrayList<String>()
     private var frameOpen = false
 
@@ -133,6 +144,7 @@ class SseParser {
         lineStart = 0
         scanFrom = 0
         eventName = null
+        frameId = null
         dataLines.clear()
         frameOpen = false
     }
@@ -201,8 +213,10 @@ class SseParser {
         when (name) {
             "event" -> eventName = value
             "data" -> dataLines.add(value)
-            // `id`, `retry`, and unknown fields are not part of the contract;
-            // ignoring them keeps the parser forward compatible.
+            // The frame's cursor, carried to [SseFrame.id] verbatim. `retry`
+            // and unknown fields are not part of the contract; ignoring them
+            // keeps the parser forward compatible.
+            "id" -> frameId = value
         }
         return null
     }
@@ -211,8 +225,10 @@ class SseParser {
         val frame = SseFrame(
             event = eventName ?: "message",
             data = dataLines.joinToString("\n"),
+            id = frameId,
         )
         eventName = null
+        frameId = null
         dataLines.clear()
         frameOpen = false
         return frame
