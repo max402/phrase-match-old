@@ -620,15 +620,15 @@ class RoomCardStoreTest {
         database.close()
 
         // Mark the file as belonging to a later schema — the state after a
-        // future app build added a migration past the current version 2
-        // (DatabaseMigrations registers 1→2 and nothing across 2→3, and no
-        // destructive fallback exists).
+        // future app build added a migration past the current version 3
+        // (DatabaseMigrations registers 1→2 and 2→3 and nothing across 3→4,
+        // and no destructive fallback exists).
         val file = targetContext.getDatabasePath(name)
         SQLiteDatabase.openDatabase(
             file.path,
             null,
             SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
-        ).use { raw -> raw.setVersion(3) }
+        ).use { raw -> raw.setVersion(4) }
 
         var reopened: PhraseMatchDatabase? = null
         var failure: Throwable? = null
@@ -644,18 +644,18 @@ class RoomCardStoreTest {
         }
         reopened?.close()
         assertNotNull(
-            "Room must refuse a version-3 file with no registered migration",
+            "Room must refuse a version-4 file with no registered migration",
             failure,
         )
 
         // Refusing must not destroy: the refused file still carries version
-        // 3 and the card row written by this build.
+        // 4 and the card row written by this build.
         SQLiteDatabase.openDatabase(
             file.path,
             null,
             SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
         ).use { raw ->
-            assertEquals(3, raw.version)
+            assertEquals(4, raw.version)
             raw.rawQuery("SELECT count(*) FROM cards", null).use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(1, cursor.getInt(0))

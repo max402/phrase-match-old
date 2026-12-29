@@ -1668,6 +1668,42 @@ describe("history (feature 3)", () => {
     page.historyMore.dispatch("click");
     await waitFor(() => historyRows(page).length === 3 && page.historyMore.hidden === true);
   });
+
+  it("Load more ignores a second click while a page is in flight", async () => {
+    const page = addHistoryControls(makePage());
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
+    const pageOne = readJson("wire/history-page.json");
+    const pageTwo = { items: [pageOne.items[0]], nextBefore: "42" };
+    const pageThree = { items: [pageOne.items[1]], nextBefore: null };
+    const beforeCalls = [];
+    const pendingResolves = [];
+    const fetchImpl = (url) => {
+      if (!url.includes("before=")) return Promise.resolve(Response.json(pageOne));
+      beforeCalls.push(url);
+      return new Promise((resolve) => pendingResolves.push(resolve));
+    };
+    bindLookupPage(page.doc, { fetchImpl, storage });
+    await waitFor(() => historyRows(page).length === 2 && page.historyMore.hidden === false);
+
+    // Two quick clicks both read the same cursor; only the first may fetch,
+    // so the page is appended once instead of twice.
+    page.historyMore.dispatch("click");
+    page.historyMore.dispatch("click");
+    assert.equal(beforeCalls.length, 1, "two quick clicks fetch the cursor only once");
+    assert.equal(beforeCalls[0], "/api/v1/history?limit=20&before=9007199254740993");
+
+    pendingResolves.shift()(Response.json(pageTwo));
+    await waitFor(() => historyRows(page).length === 3 && page.historyMore.hidden === false);
+
+    // The guard resets once the page lands: the next click pages on from the
+    // new cursor.
+    page.historyMore.dispatch("click");
+    assert.equal(beforeCalls.length, 2, "a click after the page lands fetches again");
+    assert.equal(beforeCalls[1], "/api/v1/history?limit=20&before=42");
+    pendingResolves.shift()(Response.json(pageThree));
+    await waitFor(() => historyRows(page).length === 4 && page.historyMore.hidden === true);
+  });
 });
 
 describe("renderCard copy contract (card.mjs)", () => {

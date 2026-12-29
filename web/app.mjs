@@ -562,6 +562,7 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
   const historyFetchImpl = fetchImpl ?? ((url, init) => fetch(url, init));
   let historyGeneration = 0;
   let historyNextBefore = null;
+  let historyLoadingMore = false;
 
   function clearHistoryList() {
     if (historyListEl === null) return;
@@ -657,7 +658,7 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
   }
 
   async function loadMoreHistory() {
-    if (!historyHasElements || historyNextBefore === null) return;
+    if (!historyHasElements || historyNextBefore === null || historyLoadingMore) return;
     const generation = historyGeneration;
     const credential = historyCredential();
     if (credential === null) {
@@ -665,6 +666,10 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
       return;
     }
     const before = historyNextBefore;
+    // In-flight guard: two quick clicks both read the same cursor, so a
+    // page still being fetched is never fetched (and appended) twice. The
+    // flag clears when the fetch settles, so a later click pages on.
+    historyLoadingMore = true;
     let page;
     try {
       page = await fetchHistoryPage({ fetchImpl: historyFetchImpl, credential, before });
@@ -677,6 +682,8 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
       historyMoreEl.hidden = true;
       historyStatusEl.textContent = "History could not be loaded.";
       return;
+    } finally {
+      historyLoadingMore = false;
     }
     if (generation !== historyGeneration) return;
     for (const entry of page.items) appendHistoryRow(entry);

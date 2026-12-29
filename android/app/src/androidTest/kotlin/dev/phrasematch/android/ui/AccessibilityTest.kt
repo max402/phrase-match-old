@@ -500,6 +500,8 @@ class AccessibilityTest {
     @Test
     fun everyHistoryListControlExposesALocalizedAccessibleName() {
         // The list: the source caption, the row and the Load more control.
+        // The caption is account-decided, not a switchable control (feature
+        // 3), so it exposes a localized name but no action.
         setContentLocalized("en") {
             HistoryScreen(
                 state = HistoryScreenState(
@@ -521,7 +523,6 @@ class AccessibilityTest {
             )
         }
 
-        assertOperable("history.source.server")
         assertNamed("history.source.server", "On the server")
         assertOperable("history.loadMore")
         assertNamed("history.loadMore", "Load more")

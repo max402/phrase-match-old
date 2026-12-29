@@ -30,12 +30,13 @@ import org.junit.runner.RunWith
  * GH-58-room-server-history (issue #132): the server-history half of the
  * Room store, on a real database file. Every acceptance criterion maps to a
  * test here:
- * - AC1, "version 1 migrates to version 2 without dropping existing data":
- *   `versionOneFileMigratesToVersionTwoKeepingExistingData` builds a real
- *   version-1 file from the committed 1.json DDL — cards and device_history
- *   rows included — and hands it to `PhraseMatchDatabase.open`, which must
- *   run the registered `MIGRATION_1_2`, have Room validate the migrated
- *   schema against the exported version-2 schema, and keep every v1 row;
+ * - AC1, "version 1 migrates without dropping existing data":
+ *   `versionOneFileMigratesThroughToCurrentVersionKeepingExistingData` builds
+ *   a real version-1 file from the committed 1.json DDL — cards and
+ *   device_history rows included — and hands it to `PhraseMatchDatabase.open`,
+ *   which must run the registered `MIGRATION_1_2` and `MIGRATION_2_3`, have
+ *   Room validate the migrated schema against the exported version-3 schema,
+ *   and keep every v1 row;
  * - AC2, "repeated pages produce one row per backend and history ID":
  *   `repeatedPageMergeWritesOneRowPerBackendAndId`;
  * - AC3, "rows sharing a card ID preserve different spellings":
@@ -151,10 +152,10 @@ class RoomServerHistoryTest {
     private fun page(vararg items: HistoryItem, nextBefore: String? = null): HistoryPage =
         HistoryPage(items = items.toList(), nextBefore = nextBefore)
 
-    // ---- AC1: the explicit 1 → 2 migration ----------------------------------
+    // ---- AC1: the explicit 1 → 2 → 3 migration chain -------------------------
 
     @Test
-    fun versionOneFileMigratesToVersionTwoKeepingExistingData() = runTest {
+    fun versionOneFileMigratesThroughToCurrentVersionKeepingExistingData() = runTest {
         // Build a real version-1 file by hand: the exact DDL of the committed
         // 1.json schema, one cached card and one device-history row, and the
         // version-1 identity hash in room_master_table. This is the state a
@@ -222,9 +223,10 @@ class RoomServerHistoryTest {
         }
 
         // Opening through the app's only builder runs the registered
-        // MIGRATION_1_2; Room validates the migrated file against the
-        // exported version-2 schema here, so a divergent migration throws
-        // instead of passing silently. The first connection happens lazily,
+        // MIGRATION_1_2 and then MIGRATION_2_3; Room validates the migrated
+        // file against the exported version-3 schema here, so a divergent
+        // migration throws instead of passing silently. The first connection
+        // happens lazily,
         // on the first statement — the same trap the future-version test's
         // suspend probe exists for — so the store reads come first and force
         // the migration before the raw file is inspected.
@@ -239,13 +241,14 @@ class RoomServerHistoryTest {
         assertEquals(submitted, history.single().phrase)
         assertEquals(completedAt, history.single().completedAt)
 
-        // The file is now version 2 and the v1 rows survived untouched.
+        // The file is now version 3 — the 1→2 and 2→3 chain both ran — and
+        // the v1 rows survived untouched.
         SQLiteDatabase.openDatabase(
             targetContext.getDatabasePath(name).path,
             null,
             SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
         ).use { raw ->
-            assertEquals(2, raw.version)
+            assertEquals(3, raw.version)
             raw.rawQuery("SELECT count(*) FROM cards", null).use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(1, cursor.getInt(0))
