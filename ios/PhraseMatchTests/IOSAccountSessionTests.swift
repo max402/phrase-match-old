@@ -80,6 +80,24 @@ struct IOSAccountSessionTests {
     /// answers with. The provider is handed the server's nonce, every request
     /// rides the session's credential, and the stored session is the signed-in
     /// state.
+    @Test func successfulSignInReportsOnce() async throws {
+        IdentityStubProtocol.reset(answers: [
+            "/api/v1/sessions/anonymous": (201, Self.sessionJSON(
+                principalId: "principal-anon", credential: "anon-credential")),
+            "/api/v1/sessions/google/nonce": (201, Self.json([
+                "nonce": "nonce-1", "expiresAt": Self.futureExpiry])),
+            "/api/v1/sessions/google": (201, Self.sessionJSON(
+                principalId: "principal-account", credential: "account-credential")),
+        ])
+        let store = InMemoryAccountSessionStore()
+        let account = try makeAccountSession(store: store)
+        var reports = 0
+        account.onSignedIn = { reports += 1 }
+        await account.signIn(idTokenProvider: FakeIdTokenProvider())
+        #expect(reports == 1)
+        #expect(account.isSignedIn)
+    }
+
     @Test("AC1 the fake exchange completes and stores the account session")
     func signInStoresTheAccountCredential() async throws {
         IdentityStubProtocol.reset(answers: [
@@ -161,6 +179,57 @@ struct IOSAccountSessionTests {
             expiresAt: Date(timeIntervalSinceNow: -60),
             isAccount: true))
         let account = try makeAccountSession(store: store)
+        #expect(!account.isSignedIn)
+    }
+
+    /// AC9 (#398): `accountCredential()` returns the credential only for
+    /// a live account session — nil for a stored anonymous one and for an
+    /// expired account one — and makes no request.
+    @Test("accountCredential names only a live account session")
+    func accountCredentialNamesOnlyALiveAccount() throws {
+        IdentityStubProtocol.reset(answers: [:])
+        let store = InMemoryAccountSessionStore()
+        try store.write(backendKey: Self.backendKey, session: seededAnonymousSession())
+        let account = try makeAccountSession(store: store)
+        #expect(account.accountCredential() == nil)
+
+        try store.write(backendKey: Self.backendKey, session: IOSStoredSession(
+            principalId: "principal-account",
+            credential: "expired-account",
+            expiresAt: Date(timeIntervalSinceNow: -60),
+            isAccount: true))
+        #expect(account.accountCredential() == nil)
+
+        try store.write(backendKey: Self.backendKey, session: IOSStoredSession(
+            principalId: "principal-account",
+            credential: "account-credential",
+            expiresAt: WireDate.parse(Self.futureExpiry)!,
+            isAccount: true))
+        #expect(account.accountCredential() == "account-credential")
+        #expect(IdentityStubProtocol.requests.isEmpty,
+                "accountCredential made a request")
+    }
+
+    /// AC10 (#398): `invalidate(credential:)` clears the stored session
+    /// only when the credential matches.
+    @Test("invalidate clears only the matching credential")
+    func invalidateClearsOnlyTheMatchingCredential() throws {
+        let store = InMemoryAccountSessionStore()
+        let stored = IOSStoredSession(
+            principalId: "principal-account",
+            credential: "acct-1",
+            expiresAt: WireDate.parse(Self.futureExpiry)!,
+            isAccount: true)
+        try store.write(backendKey: Self.backendKey, session: stored)
+        let account = try makeAccountSession(store: store)
+
+        account.invalidate(credential: "acct-2")
+        #expect(try store.read(backendKey: Self.backendKey) == stored)
+        #expect(account.storedSession == stored)
+
+        account.invalidate(credential: "acct-1")
+        #expect(try store.read(backendKey: Self.backendKey) == nil)
+        #expect(account.storedSession == nil)
         #expect(!account.isSignedIn)
     }
 

@@ -487,7 +487,8 @@ export const WIRE_SCHEMAS = {
             "cardId",
             "phrase",
             "sourceLanguage",
-            "lookedUpAt"
+            "lookedUpAt",
+            "outcome"
           ],
           "properties": {
             "id": {
@@ -495,7 +496,10 @@ export const WIRE_SCHEMAS = {
               "pattern": "^[0-9]+$"
             },
             "cardId": {
-              "type": "string",
+              "type": [
+                "string",
+                "null"
+              ],
               "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
             },
             "phrase": {
@@ -504,13 +508,35 @@ export const WIRE_SCHEMAS = {
               "maxLength": 160
             },
             "sourceLanguage": {
-              "type": "string",
-              "const": "ru"
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "lookedUpAt": {
               "type": "string",
               "format": "date-time",
               "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z$"
+            },
+            "outcome": {
+              "type": "string",
+              "enum": [
+                "completed",
+                "invalid_request",
+                "missing_idempotency_key",
+                "unauthorized",
+                "job_unauthorized",
+                "lookup_in_progress",
+                "idempotency_conflict",
+                "rate_limited",
+                "busy",
+                "storage_failure",
+                "unsupported_phrase",
+                "invalid_provider_output",
+                "provider_timeout",
+                "provider_unavailable",
+                "provider_uncertain"
+              ]
             }
           }
         }

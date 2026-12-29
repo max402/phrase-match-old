@@ -376,6 +376,58 @@ struct MacAccountSessionTests {
                 "refresh made a request: \(trace.all)")
     }
 
+    /// AC6 (#398): `accountCredential()` names only a live account
+    /// session — nil for a stored anonymous one and for an expired
+    /// account one — and makes no identity request in any case.
+    @Test func accountCredentialNamesOnlyALiveAccount() async throws {
+        let trace = CallTrace()
+        let client = FakeIdentityClient(trace: trace)
+        let store = InMemoryCredentialStore(trace: trace)
+        let session = makeSession(client: client, store: store)
+
+        store.seed(storedSession(credential: "anon-credential",
+                                 isAccount: false,
+                                 expiresAt: Date(timeIntervalSinceNow: 86_400)))
+        #expect(await session.accountCredential() == nil)
+        #expect(await session.state == .anonymous)
+
+        store.seed(storedSession(credential: "stale-account",
+                                 isAccount: true,
+                                 expiresAt: Date(timeIntervalSinceNow: -86_400)))
+        #expect(await session.accountCredential() == nil)
+        #expect(await session.state == .anonymous)
+
+        store.seed(storedSession(credential: "account-credential",
+                                 isAccount: true,
+                                 expiresAt: Date(timeIntervalSinceNow: 86_400)))
+        #expect(await session.accountCredential() == "account-credential")
+        #expect(await session.state == .signedIn)
+
+        #expect(trace.all.allSatisfy { $0.hasPrefix("read(") },
+                "accountCredential made a request: \(trace.all)")
+    }
+
+    /// AC7 (#398): `invalidate(credential:)` with a different credential
+    /// keeps the stored session; with the stored one it clears it and
+    /// `state` is `.anonymous`.
+    @Test func invalidateClearsOnlyTheMatchingCredential() async throws {
+        let trace = CallTrace()
+        let client = FakeIdentityClient(trace: trace)
+        let store = InMemoryCredentialStore(trace: trace)
+        let stored = storedSession(credential: "acct-1",
+                                   isAccount: true,
+                                   expiresAt: Date(timeIntervalSinceNow: 86_400))
+        store.seed(stored)
+        let session = makeSession(client: client, store: store)
+
+        await session.invalidate(credential: "acct-2")
+        #expect(try store.read(backendKey: backendKey) == stored)
+
+        await session.invalidate(credential: "acct-1")
+        #expect(try store.read(backendKey: backendKey) == nil)
+        #expect(await session.state == .anonymous)
+    }
+
     /// A thrown store read is not a missing session: `session()` rethrows
     /// it and does not create an anonymous credential over a still-live
     /// stored one. `refresh` likewise leaves the last published state.

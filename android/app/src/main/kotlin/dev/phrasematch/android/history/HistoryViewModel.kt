@@ -175,41 +175,117 @@ class HistoryViewModel(
         }
     }
 
+    /** Open the history surface, account-decided (feature 3): a live account
+     *  credential selects the server list; no credential clears the cached
+     *  server rows and selects the device list. */
+    fun open() {
+        workScope.launch {
+            val credential = readAccountCredential()
+            if (credential == null) {
+                clearServerHistoryGuarded()
+                refresh(HistoryScope.DEVICE)
+            } else {
+                refresh(HistoryScope.SERVER)
+            }
+        }
+    }
+
+    /** Read the account credential, or null when there is no live account
+     *  session. A store failure reads as signed out. */
+    private suspend fun readAccountCredential(): String? =
+        try {
+            session.account?.accountCredential()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            emitLog("history credential read refused -> storage")
+            null
+        }
+
+    /** Delete the cached server history, guarded like the other store calls. */
+    private suspend fun clearServerHistoryGuarded() {
+        try {
+            session.store.clearServerHistory()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            emitLog("history cache clear refused -> storage")
+        }
+    }
+
+    private fun publishDeviceScope() {
+        publish { current ->
+            current.copy(
+                scope = HistoryScope.DEVICE,
+                loading = false,
+                loadingMore = false,
+                listFailure = null,
+                hasMore = false,
+            )
+        }
+        emitLog("history scope -> device")
+    }
+
     /** Open [scope]: retire any list work still running, reset the selection if
      *  the scope changed, and — for [HistoryScope.SERVER] on a connected device
-     *  only — start a 20-item first page.
+     *  with a live account credential only — start a 20-item first page.
      *
-     *  Opening [HistoryScope.DEVICE] sends nothing (AC1): its rows already come
-     *  from the store's own flow. Opening [HistoryScope.SERVER] online merges a
-     *  fresh first page into the cache on success and, offline, leaves the
-     *  cached rows alone. A refresh of the same scope reloads its first page and
+     *  Opening [HistoryScope.DEVICE] sends nothing: its rows already come
+     *  from the store's own flow. Opening [HistoryScope.SERVER] without a
+     *  live credential clears the cached server rows and falls back to the
+     *  device list. A refresh of the same scope reloads its first page and
      *  keeps the current selection; a scope change retires the selection,
      *  because the card being shown belonged to the list the user left. */
     fun refresh(scope: HistoryScope) {
         val scopeChanged = scope != _state.value.scope
         retireListWork()
         if (scopeChanged) retireSelection()
-        val offline = _state.value.offline
-        val willRequest = scope == HistoryScope.SERVER && !offline
+        if (scope == HistoryScope.DEVICE) {
+            publishDeviceScope()
+            return
+        }
         // (Re)opening the server list abandons the cursor a previous visit left,
         // so a stale retry can never page from a position this visit abandoned.
-        if (scope == HistoryScope.SERVER) nextCursor = null
-
+        nextCursor = null
+        if (_state.value.offline) {
+            publish { current ->
+                current.copy(
+                    scope = HistoryScope.SERVER,
+                    loading = false,
+                    loadingMore = false,
+                    listFailure = null,
+                    hasMore = false,
+                )
+            }
+            emitLog("history scope -> server")
+            return
+        }
+        val generation = listGeneration
         publish { current ->
             current.copy(
-                scope = scope,
-                loading = willRequest,
+                scope = HistoryScope.SERVER,
+                loading = true,
                 loadingMore = false,
                 listFailure = null,
                 hasMore = false,
             )
         }
-        emitLog("history scope -> ${if (scope == HistoryScope.DEVICE) "device" else "server"}")
+        emitLog("history scope -> server")
+        listJob = workScope.launch { loadFirstPage(generation) }
+    }
 
-        if (willRequest) {
-            val generation = listGeneration
-            listJob = workScope.launch { runServerPage(generation, before = null) }
+    /** Decide the server list's first page from a fresh credential read: no
+     *  credential clears the cached server rows and selects the device list.
+     *  The loading state was published synchronously by [refresh]. */
+    private suspend fun loadFirstPage(generation: Int) {
+        val credential = readAccountCredential()
+        if (credential == null) {
+            clearServerHistoryGuarded()
+            if (listLive(generation)) publishDeviceScope()
+            return
         }
+        if (!listLive(generation)) return
+        runServerPage(generation, before = null)
     }
 
     /** Request the page after the current one with the exact `nextBefore`
@@ -370,10 +446,37 @@ class HistoryViewModel(
      *  Cancellation is rethrown, never typed: a caller that went away is not a
      *  failure a user should be told about. */
     private suspend fun runServerPage(generation: Int, before: String?) {
+        // Each server page reads the credential again; a missing one behaves
+        // like signed out: clear the cache and select the device list.
+        val credential = readAccountCredential()
+        if (credential == null) {
+            clearServerHistoryGuarded()
+            if (listLive(generation)) publishDeviceScope()
+            return
+        }
         val page: HistoryPage = try {
-            session.client.history(limit = HISTORY_PAGE_LIMIT, before = before)
+            session.client.history(credential, limit = HISTORY_PAGE_LIMIT, before = before)
         } catch (cancellation: CancellationException) {
             throw cancellation
+        } catch (failure: ClientFailure.Http) {
+            if (failure.status == 401 && listLive(generation)) {
+                // The credential that was sent is no longer known: invalidate
+                // it through the session owner and fall back to the device list.
+                try {
+                    session.account?.invalidate(credential)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (ignored: Exception) {
+                    emitLog("history credential invalidate refused")
+                }
+                clearServerHistoryGuarded()
+                if (listLive(generation)) publishDeviceScope()
+            } else if (listLive(generation)) {
+                val mapped = FailureMapper.from(failure)
+                publish { current -> current.copy(loading = false, loadingMore = false, listFailure = mapped) }
+                emitLog("server page -> failed retryable=${mapped.retryable}")
+            }
+            return
         } catch (failure: ClientFailure) {
             if (listLive(generation)) {
                 val mapped = FailureMapper.from(failure)

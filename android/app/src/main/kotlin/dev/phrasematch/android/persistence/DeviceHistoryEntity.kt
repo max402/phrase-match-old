@@ -34,7 +34,8 @@ data class DeviceHistoryEntity(
     val insertionOrder: Long = 0,
     @ColumnInfo(name = "backend") val backend: String,
     val id: String,
-    @ColumnInfo(name = "card_id") val cardId: String,
+    @ColumnInfo(name = "card_id") val cardId: String?,
     val phrase: String,
     @ColumnInfo(name = "completed_at") val completedAt: String,
+    val outcome: String,
 )

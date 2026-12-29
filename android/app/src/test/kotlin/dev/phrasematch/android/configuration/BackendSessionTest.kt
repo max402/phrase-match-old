@@ -499,7 +499,7 @@ class BackendSessionTest {
             return emptyFlow()
         }
 
-        override suspend fun history(limit: Int, before: String?): HistoryPage {
+        override suspend fun history(credential: String, limit: Int, before: String?): HistoryPage {
             jsonCalls += 1
             throw UnsupportedOperationException("unused")
         }

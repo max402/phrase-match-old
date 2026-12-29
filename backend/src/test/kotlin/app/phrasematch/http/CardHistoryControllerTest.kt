@@ -647,7 +647,7 @@ class CardHistoryControllerTest {
         assertTrue(page.get("nextBefore").isNull) { "a single page ends with an explicit nextBefore: null (§4)" }
         assertEquals(2, page.get("items").size())
         assertEquals(
-            setOf("id", "cardId", "phrase", "sourceLanguage", "lookedUpAt"),
+            setOf("id", "cardId", "phrase", "sourceLanguage", "lookedUpAt", "outcome"),
             page.get("items").get(0).fieldNames().asSequence().toSet(),
         )
         // Newest first, ids as decimal strings (§4's bigint rule).

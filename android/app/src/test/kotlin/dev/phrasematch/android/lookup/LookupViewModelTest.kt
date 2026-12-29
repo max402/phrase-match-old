@@ -250,7 +250,7 @@ internal class FakeClient : PhraseMatchClient {
         }
     }
 
-    override suspend fun history(limit: Int, before: String?): HistoryPage =
+    override suspend fun history(credential: String, limit: Int, before: String?): HistoryPage =
         throw UnsupportedOperationException("the lookup surface sends no JSON requests")
 
     override suspend fun fetchCard(id: UUID): FetchedCard =
@@ -334,6 +334,15 @@ internal class FakeStore : CardStore {
     var historyWrites = 0
         private set
     val completions = mutableListOf<Completion>()
+
+    /** Failed lookups recorded through recordFailure: counted separately from
+     *  [historyWrites], which counts recordCompletion calls only. */
+    val failureRecords = mutableListOf<FailureRecord>()
+    data class FailureRecord(val phrase: String, val outcome: String, val at: Instant)
+
+    override suspend fun recordFailure(phrase: String, outcome: String, at: Instant) {
+        failureRecords += FailureRecord(phrase, outcome, at)
+    }
     val upserted = mutableListOf<CardEnvelope>()
 
     var readGate: Gate? = null
@@ -790,6 +799,53 @@ class LookupViewModelTest {
         assertFalse(harness.state.isRefreshing)
         assertEquals(0, harness.store.historyWrites)
         assertEquals(0, harness.store.cacheWrites)
+    }
+
+    /** AC14 (feature 3): a lookup failing with provider_timeout records one
+     *  device-history failure with that outcome. */
+    @Test
+    fun failedLookupRecordsItsOutcomeOnce() = lookupTest { harness ->
+        harness.viewModel.submit(submittedPhrase)
+        harness.client.streams.single().yield(
+            LookupEvent.LookupError(ApiError("provider_timeout", "Provider timed out.", true)),
+        )
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(FakeStore.FailureRecord(submittedPhrase, "provider_timeout", harness.clock.fixedAt)),
+            harness.store.failureRecords,
+        )
+        assertEquals(0, harness.store.historyWrites)
+    }
+
+    /** AC15 (feature 3): a superseded lookup records no failure. */
+    @Test
+    fun supersededLookupRecordsNoFailure() = lookupTest { harness ->
+        harness.viewModel.submit(submittedPhrase)
+        harness.deliverAll(framesBeforeTerminal(wireEvents("generated.sse")))
+        advanceUntilIdle()
+        harness.viewModel.submit(replacementPhrase)
+        advanceUntilIdle()
+
+        // The retired stream's late failure lands nowhere and records nothing.
+        harness.client.streams.first().yield(
+            LookupEvent.LookupError(ApiError("provider_timeout", "Provider timed out.", true)),
+        )
+        advanceUntilIdle()
+
+        assertTrue("a superseded lookup recorded a failure", harness.store.failureRecords.isEmpty())
+    }
+
+    /** An offline submit records one failure with the local-only outcome. */
+    @Test
+    fun offlineSubmitRecordsNoResponseFailure() = lookupTest(connected = false) { harness ->
+        harness.viewModel.submit(submittedPhrase)
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(FakeStore.FailureRecord(submittedPhrase, "no_response", harness.clock.fixedAt)),
+            harness.store.failureRecords,
+        )
     }
 
     /** A stream that reaches its end without a terminal event is an interrupted,

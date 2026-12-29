@@ -48,10 +48,12 @@ internal class JsonCardTransport(
 
     /** One page of lookup history: `GET <prefix>/api/v1/history?limit=<n>`
      *  with the exclusive decimal cursor [before] appended verbatim when
-     *  present. The limit must sit in 1…100 (AC2); [before] travels exactly
-     *  as given — the cursor is a decimal string end to end and never passes
-     *  through a binary integer on the way out. */
-    suspend fun history(limit: Int, before: String?): HistoryPage {
+     *  present, carrying the account [credential] as
+     *  `Authorization: Bearer` (feature 3). The limit must sit in 1…100
+     *  (AC2); [before] travels exactly as given — the cursor is a decimal
+     *  string end to end and never passes through a binary integer on the
+     *  way out. */
+    suspend fun history(credential: String, limit: Int, before: String?): HistoryPage {
         require(limit in MIN_HISTORY_LIMIT..MAX_HISTORY_LIMIT) {
             "history limit must be within $MIN_HISTORY_LIMIT..$MAX_HISTORY_LIMIT, was: $limit"
         }
@@ -61,6 +63,7 @@ internal class JsonCardTransport(
         val request = Request.Builder()
             .url(builder.build())
             .header("Accept", "application/json")
+            .header("Authorization", "Bearer $credential")
             .get()
             .build()
         return exchange.send(request) { response ->

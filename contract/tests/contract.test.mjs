@@ -467,6 +467,7 @@ const ERROR = streams["fixtures/wire/error.sse"];
 
 const request = readJson("fixtures/wire/lookup-request.json");
 const historyPage = readJson("fixtures/wire/history-page.json");
+const historyPageFailed = readJson("fixtures/wire/history-page-failed.json");
 const envelopeError = readJson("fixtures/wire/error.json");
 
 const fixtures = {
@@ -935,6 +936,19 @@ describe("wire fixtures: one-shot payloads", () => {
       generatedComplete.card.updatedAt,
       "the cold lookup that generated the card is the oldest row here, and the card's updatedAt is that transaction's instant",
     );
+  });
+
+  it("history-page-failed.json is a valid GET /history page with a null cardId", () => {
+    expectValid(validateWire.historyPage, historyPageFailed, "history-page-failed.json");
+    assert.deepEqual(historyCursorViolations(historyPageFailed), [], "history-page-failed.json cursor rules");
+
+    assert.equal(historyPageFailed.items.length, 1, "one refused attempt");
+    const [item] = historyPageFailed.items;
+    assert.equal(item.cardId, null, "a refused attempt resolved no card");
+    assert.equal(item.sourceLanguage, null, "an invalid body carried no usable source language");
+    assert.equal(item.outcome, "invalid_request", "the refusal's error code is the outcome");
+    assert.match(item.lookedUpAt, UTC_DATE_TIME_RE);
+    assert.equal(historyPageFailed.nextBefore, null, "the page ends");
   });
 
   it("a cursor that is not the last returned id is shape-valid but skips or repeats records", () => {

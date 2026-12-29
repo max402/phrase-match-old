@@ -9,6 +9,10 @@ contract, §5's lookup flow), one Spring Boot service over PostgreSQL.
   PostgreSQL (loopback `127.0.0.1:55432`, credentials matching
   `src/main/resources/application.yml`).
 - `./gradlew bootRun` starts the API on `127.0.0.1:8080`.
+- The web, Android, iPhone and Mac clients look up through lookup jobs. To serve
+  them locally, run
+  `./gradlew bootRun --args='--phrasematch.lookup-worker.enabled=true'` and leave
+  every `phrasematch.provider.live.*` setting blank.
 - `./gradlew test` runs the suites; the integration suites start their own
   PostgreSQL through Testcontainers.
 

@@ -129,4 +129,23 @@ protocol CardStore: Sendable {
     /// an id beyond a float's exact range still orders correctly. Device
     /// history is untouched by these reads and writes.
     func serverHistory() async throws -> [HistoryItem]
+
+    /// Record one failed lookup in this scope's device history: a row with
+    /// no card and the failure outcome, in the same submission order as
+    /// completions. Nothing is written to the card cache or phrase keys.
+    func recordFailure(phrase: String, outcome: String, at: Date) async throws
+
+    /// Delete this scope's cached server history. Device history and the
+    /// card cache are untouched.
+    func clearServerHistory() async throws
+}
+
+extension CardStore {
+    /// No-op default so stores that do not yet record failures keep
+    /// conforming.
+    func recordFailure(phrase: String, outcome: String, at: Date) async throws {}
+
+    /// No-op default so stores that do not yet clear cached server history
+    /// keep conforming.
+    func clearServerHistory() async throws {}
 }

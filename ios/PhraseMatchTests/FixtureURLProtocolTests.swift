@@ -1236,8 +1236,12 @@ struct FixtureURLProtocolTests {
         #expect(await waitUntil("the whole stream") { events.isStopped })
         #expect(events.all.count == 3)
         #expect(events.lastFailure == nil)
-        let streamFixture = try FixtureLoader.data("wire/generated.sse")
-        #expect(FixtureURLProtocol.servedBytes == streamFixture)
+        // The app session runs on lookup jobs (ticket #398), so the
+        // fixture serves the job's submit document and then the job's
+        // event stream, byte for byte.
+        let submitFixture = try FixtureLoader.data("mvp/job-submit.json")
+        let jobFixture = try FixtureLoader.data("mvp/job-generated.sse")
+        #expect(FixtureURLProtocol.servedBytes == submitFixture + jobFixture)
 
         await stop(consumer)
     }

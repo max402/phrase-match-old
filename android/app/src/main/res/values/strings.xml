@@ -110,6 +110,7 @@
          the server\'s history cached on this device. -->
     <string name="history_device">On this device</string>
     <string name="history_server">On the server</string>
+    <string name="history_outcome_failed">Failed: %1$s</string>
     <string name="history_offline">Offline — showing the history saved on this device.</string>
     <string name="history_empty_device">Nothing has been looked up on this device yet.</string>
     <string name="history_empty_server">No server history is saved on this device yet.</string>

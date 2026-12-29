@@ -417,6 +417,14 @@ private final class InstrumentedCardStore: CardStore, @unchecked Sendable {
                                  completedAt: completedAt)
     }
 
+    func recordFailure(phrase: String, outcome: String, at: Date) async throws {
+        try await underlying.recordFailure(phrase: phrase, outcome: outcome, at: at)
+    }
+
+    func clearServerHistory() async throws {
+        try await underlying.clearServerHistory()
+    }
+
     /// The cache lookup a history read never makes, present only because the protocol asks
     /// for it. Passed straight through, uncounted.
     func card(phrase: String) async throws -> CardEnvelope? {
@@ -781,6 +789,55 @@ struct HistoryCoordinatorTests {
     /// The history opens on the writer's own submissions, and the device's own list is
     /// answered entirely by the store: no history GET, no card GET, and the rows newest
     /// first with each submission's own spelling.
+    @Test func signedOutOpenReadsDeviceHistoryOnly() async throws {
+        try await withHarness { harness in
+            try await harness.store.seed(wirePage([
+                wireItem(id: "42", cardID: cardIDA, phrase: phraseA),
+            ], nextBefore: nil))
+            #expect(try await harness.store.peekServerHistory().count == 1)
+            harness.coordinator.open(signedIn: false)
+            await settle()
+            try await waitUntil("the clear to land") {
+                try await harness.store.peekServerHistory().isEmpty
+            }
+            #expect(harness.coordinator.scope == .device)
+            #expect(harness.coordinator.serverRows.isEmpty)
+            #expect(harness.client.historyCallCount == 0)
+        }
+    }
+
+    @Test func signedInOpenRequestsServerHistory() async throws {
+        try await withHarness { harness in
+            harness.coordinator.open(signedIn: true)
+            try await waitUntil("one server request") {
+                harness.client.historyCallCount == 1
+            }
+            #expect(harness.coordinator.scope == .server)
+            harness.client.completeHistory(wirePage([
+                wireItem(id: "42", cardID: cardIDA, phrase: phraseA),
+            ], nextBefore: nil))
+            try await waitUntilPageLands(harness.coordinator, rows: 1)
+        }
+    }
+
+    @Test func rejectedCredentialFallsBackToDeviceHistory() async throws {
+        try await withHarness { harness in
+            harness.coordinator.open(signedIn: true)
+            try await waitUntil("one server request") {
+                harness.client.historyCallCount == 1
+            }
+            harness.client.failHistory(PhraseMatchClientError.http(
+                status: 401,
+                error: ErrorEnvelope(code: "unauthorized", message: "no", retryable: false)))
+            try await waitUntil("the fallback to device scope") {
+                harness.coordinator.scope == .device
+                    && !harness.coordinator.listState.isLoading
+            }
+            #expect(harness.coordinator.serverRows.isEmpty)
+            #expect(harness.client.historyCallCount == 1)
+        }
+    }
+
     @Test("AC1 Device scope is the default and answers the device's own rows with no request")
     func deviceScopeIsDefaultAndSendsNoRequests() async throws {
         try await withHarness { harness in
@@ -1373,7 +1430,7 @@ struct HistoryCoordinatorTests {
             try await waitUntilDeviceRowsLand(harness.coordinator, rows: 1)
             let row = try #require(harness.coordinator.deviceRows.first)
 
-            harness.coordinator.select(cardID: row.cardID)
+            harness.coordinator.select(cardID: try #require(row.cardID))
             try await waitUntil("the cached card to open") {
                 harness.coordinator.selectedCard == saved
             }

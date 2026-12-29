@@ -133,27 +133,38 @@ public struct IdentityClient: Sendable {
     /// carries it.
     private let requestDeadline: TimeInterval
 
+    /// The installation's device token provider (ticket #398): when it
+    /// yields a value, the Google exchange and restore carry it as
+    /// `X-Device-Token`; a thrown read sends the request without it.
+    private let deviceToken: DeviceTokenProvider?
+
     /// Create a client from a validated endpoint and its operation deadlines,
     /// the path a mobile build takes; the identity routes run on the
     /// configuration's `requestDeadline`.
-    public init(configuration: ClientConfiguration, session: URLSession? = nil) throws {
+    public init(configuration: ClientConfiguration,
+                session: URLSession? = nil,
+                deviceToken: DeviceTokenProvider? = nil) throws {
         self.init(baseURL: configuration.baseURL,
                   session: session,
                   requestDeadline: configuration.requestDeadline,
-                  rejectsRedirects: true)
+                  rejectsRedirects: true,
+                  deviceToken: deviceToken)
     }
 
     /// Create a client on the validated `PHRASEMATCH_BASE_URL` override when
     /// one is set and on the loopback default otherwise, with the shared
     /// resource deadline for every request — the macOS default paths.
-    public init(baseURLString: String? = nil, session: URLSession? = nil) throws {
+    public init(baseURLString: String? = nil,
+                session: URLSession? = nil,
+                deviceToken: DeviceTokenProvider? = nil) throws {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[PhraseMatchClient.baseURLEnvironmentKey]
             ?? PhraseMatchClient.defaultBaseURLString
         self.init(baseURL: try Self.validatedBaseURL(raw),
                   session: session,
                   requestDeadline: PhraseMatchClient.resourceDeadline,
-                  rejectsRedirects: true)
+                  rejectsRedirects: true,
+                  deviceToken: deviceToken)
     }
 
     /// Test-facing initializer: the request deadline and the redirect policy
@@ -161,14 +172,16 @@ public struct IdentityClient: Sendable {
     init(baseURLString: String? = nil,
          session: URLSession? = nil,
          requestDeadline: TimeInterval = PhraseMatchClient.resourceDeadline,
-         rejectsRedirects: Bool = true) throws {
+         rejectsRedirects: Bool = true,
+         deviceToken: DeviceTokenProvider? = nil) throws {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[PhraseMatchClient.baseURLEnvironmentKey]
             ?? PhraseMatchClient.defaultBaseURLString
         self.init(baseURL: try Self.validatedBaseURL(raw),
                   session: session,
                   requestDeadline: requestDeadline,
-                  rejectsRedirects: rejectsRedirects)
+                  rejectsRedirects: rejectsRedirects,
+                  deviceToken: deviceToken)
     }
 
     /// Reuse `PhraseMatchClient`'s loopback check, but surface a refusal as
@@ -187,9 +200,11 @@ public struct IdentityClient: Sendable {
     private init(baseURL: URL,
                  session: URLSession?,
                  requestDeadline: TimeInterval,
-                 rejectsRedirects: Bool) {
+                 rejectsRedirects: Bool,
+                 deviceToken: DeviceTokenProvider? = nil) {
         self.baseURL = baseURL
         self.requestDeadline = requestDeadline
+        self.deviceToken = deviceToken
         self.redirectRejector = RedirectRejectingDelegate(rejectsRedirects: rejectsRedirects)
         if let session {
             self.session = session
@@ -295,6 +310,12 @@ public struct IdentityClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(bearer(credential), forHTTPHeaderField: "Authorization")
+        // The device token rides the session routes only (ticket #398):
+        // a provider that throws leaves the exchange without it, never
+        // fails the sign-in over a token read.
+        if let deviceToken = try? deviceToken?() {
+            request.setValue(deviceToken, forHTTPHeaderField: "X-Device-Token")
+        }
         request.httpBody = body
         let (data, http) = try await send(request)
         try checkStatus(http.statusCode, expectedStatus: 201, body: data)

@@ -100,10 +100,11 @@ data class HistoryPage(val items: List<HistoryItem>, val nextBefore: String?)
 @Serializable
 data class HistoryItem(
     val id: String,
-    val cardId: String,
+    val cardId: String?,
     val phrase: String,
-    val sourceLanguage: String,
+    val sourceLanguage: String?,
     val lookedUpAt: String,
+    val outcome: String = "completed",
 )
 
 /** Decoded SSE events. Unknown event names map to no event at all:

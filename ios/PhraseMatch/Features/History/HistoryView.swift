@@ -2,16 +2,14 @@ import SwiftUI
 import PhraseMatchCore
 
 /// The history list screen (GH-121, GH-294): the rows the device has, and the
-/// list half of the surface's state. The screen shows the device's own
-/// submissions only — the iOS app has no sign-in, so the server's history
-/// belongs to no one here.
+/// list half of the surface's state. A signed-in writer sees the server scope,
+/// a signed-out one the device's own submissions.
 ///
 /// The screen renders `HistoryCoordinator` and decides nothing: opening the
-/// history is `refresh(scope: .device)` — the only scope this screen ever
-/// asks for, while the coordinator keeps its server scope for a later
-/// sign-in — a row tap is `select(cardID:)`, and Retry and Load more are
-/// `retry()` and `loadMore()`, each of which the coordinator itself refuses
-/// when the operation behind it does not permit it.
+/// history is `open(signedIn:)`, which picks the scope, a row tap is
+/// `select(cardID:)`, and Retry and Load more are `retry()` and `loadMore()`,
+/// each of which the coordinator itself refuses when the operation behind it
+/// does not permit it.
 ///
 /// Rows carry the original phrase as the writer typed or the backend recorded
 /// it, and the lookup time in the device's locale (AC2); the row's identity is
@@ -24,12 +22,14 @@ import PhraseMatchCore
 /// message, rows and Retry — exactly where it was (AC4).
 ///
 /// The cached caption says the rows on screen are this device's own saved
-/// copy — which is all the device scope ever holds. The coordinator keeps a
-/// server scope for a later sign-in, and its caption rule for that scope
-/// (the cache's copy beside a failed fetch) stays with it.
+/// copy: always in the device scope, and in the server scope when a fetch
+/// reported the device offline and the cache's rows are shown.
 struct HistoryView: View {
     let coordinator: HistoryCoordinator
     let targets: TargetVisibility
+
+    /// Whether the writer is signed in, read when the history first opens.
+    let isSignedIn: @MainActor () -> Bool
 
     /// Where a completed card's editor action goes, carried for the route's
     /// edit action: the list itself never edits, and `HistoryCardView` — the
@@ -44,10 +44,12 @@ struct HistoryView: View {
 
     init(coordinator: HistoryCoordinator,
          targets: TargetVisibility,
-         onEdit: @escaping (UUID) -> Void) {
+         onEdit: @escaping (UUID) -> Void,
+         isSignedIn: @escaping @MainActor () -> Bool = { false }) {
         self.coordinator = coordinator
         self.targets = targets
         self.onEdit = onEdit
+        self.isSignedIn = isSignedIn
     }
 
     var body: some View {
@@ -68,11 +70,7 @@ struct HistoryView: View {
         .onAppear {
             guard !hasOpened else { return }
             hasOpened = true
-            // The device's own scope is the only scope this screen asks for
-            // (GH-294): the server's history is unreachable without a sign-in
-            // the app does not have, and the coordinator keeps its server
-            // scope for one later.
-            coordinator.refresh(scope: .device)
+            coordinator.open(signedIn: isSignedIn())
         }
     }
 
@@ -165,21 +163,59 @@ struct HistoryView: View {
     private var rows: some View {
         if coordinator.scope == .device {
             ForEach(coordinator.deviceRows) { entry in
-                historyRow(id: entry.id.uuidString,
-                           phrase: entry.phrase,
-                           lookedUpAt: entry.completedAt) {
-                    coordinator.select(cardID: entry.cardID)
+                if let cardID = entry.cardID, entry.outcome == "completed" {
+                    historyRow(id: entry.id.uuidString,
+                               phrase: entry.phrase,
+                               lookedUpAt: entry.completedAt) {
+                        coordinator.select(cardID: cardID)
+                    }
+                } else {
+                    failedHistoryRow(id: entry.id.uuidString,
+                                     phrase: entry.phrase,
+                                     lookedUpAt: entry.completedAt,
+                                     outcome: entry.outcome)
                 }
             }
         } else {
             ForEach(coordinator.listState.items, id: \.id) { item in
-                historyRow(id: item.id,
-                           phrase: item.phrase,
-                           lookedUpAt: item.lookedUpAt) {
-                    coordinator.select(cardID: item.cardId)
+                if let cardID = item.cardId {
+                    historyRow(id: item.id,
+                               phrase: item.phrase,
+                               lookedUpAt: item.lookedUpAt) {
+                        coordinator.select(cardID: cardID)
+                    }
+                } else {
+                    failedHistoryRow(id: item.id,
+                                     phrase: item.phrase,
+                                     lookedUpAt: item.lookedUpAt,
+                                     outcome: item.outcome)
                 }
             }
         }
+    }
+
+    /// A failed row: the phrase, the lookup time, and the localized
+    /// failure line. It is not tappable — there is no card to open.
+    private func failedHistoryRow(id: String, phrase: String, lookedUpAt: Date,
+                                 outcome: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(phrase)
+                .font(.body)
+                .accessibilityIdentifier("history.row.phrase.\(id)")
+            Text(lookedUpAt.formatted(date: .abbreviated, time: .shortened))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("history.row.time.\(id)")
+            Text(String(format: LocalizedStringResource("history.failed").resolved,
+                        outcome))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("history.row.failed.\(id)")
+        }
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("history.row.\(id)")
     }
 
     /// One history row: the original phrase and the lookup time, and the tap

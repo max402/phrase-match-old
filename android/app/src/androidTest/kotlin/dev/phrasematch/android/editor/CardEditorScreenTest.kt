@@ -238,7 +238,7 @@ class CardEditorScreenTest {
         override fun lookup(phrase: String): Flow<LookupEvent> =
             throw UnsupportedOperationException("the editor sends no lookup request")
 
-        override suspend fun history(limit: Int, before: String?): HistoryPage =
+        override suspend fun history(credential: String, limit: Int, before: String?): HistoryPage =
             throw UnsupportedOperationException("the editor sends no history request")
 
         override suspend fun fetchCard(id: UUID): FetchedCard {
@@ -889,7 +889,7 @@ class CardEditorScreenTest {
         override fun lookup(phrase: String): Flow<LookupEvent> =
             kotlinx.coroutines.flow.flow { lookupEvents.forEach { emit(it) } }
 
-        override suspend fun history(limit: Int, before: String?): HistoryPage =
+        override suspend fun history(credential: String, limit: Int, before: String?): HistoryPage =
             throw UnsupportedOperationException("unused")
 
         override suspend fun fetchCard(id: UUID): FetchedCard =

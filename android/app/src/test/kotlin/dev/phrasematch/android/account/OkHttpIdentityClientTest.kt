@@ -53,9 +53,9 @@ class OkHttpIdentityClientTest {
 
     // ---- harness --------------------------------------------------------------
 
-    private fun client(): OkHttpIdentityClient {
+    private fun client(deviceToken: (suspend () -> String)? = null): OkHttpIdentityClient {
         val configuration = ClientConfiguration(endpoint)
-        return OkHttpIdentityClient(configuration, newHttpClient(configuration))
+        return OkHttpIdentityClient(configuration, newHttpClient(configuration), deviceToken)
     }
 
     private fun jsonResponse(code: Int, body: String): MockResponse = MockResponse()
@@ -176,6 +176,34 @@ class OkHttpIdentityClientTest {
         val request = takeRequest()
         assertEquals("""{"idToken":"t"}""", request.body.readUtf8())
         assertEquals("application/json", request.getHeader("Content-Type"))
+    }
+
+    @Test
+    fun exchangeSendsDeviceToken() = runBlocking {
+        // AC18 (#398): the exchange request to /api/v1/sessions/google
+        // carries X-Device-Token equal to the supplied token.
+        server.enqueue(jsonResponse(201, issuedSessionJson(principalId, "acct")))
+
+        client(deviceToken = { "dt" }).exchangeGoogle("cred-1", "t")
+
+        val request = takeRequest()
+        assertEquals("/pm/api/v1/sessions/google", request.url.encodedPath)
+        assertEquals("dt", request.getHeader("X-Device-Token"))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun restoreSendsDeviceToken() = runBlocking {
+        // AC19 (#398): the restore request carries X-Device-Token equal
+        // to the supplied token.
+        server.enqueue(jsonResponse(201, issuedSessionJson(credential = "acct-restored")))
+
+        client(deviceToken = { "dt" }).restoreGoogle("cred-1", "t")
+
+        val request = takeRequest()
+        assertEquals("/pm/api/v1/sessions/google/restore", request.url.encodedPath)
+        assertEquals("dt", request.getHeader("X-Device-Token"))
+        assertEquals(1, server.requestCount)
     }
 
     // ---- GH-299 AC1: the restore route replays the exchange ---------------------

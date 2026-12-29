@@ -44,6 +44,7 @@ actor SQLiteCardStore: CardStore {
     private let selectDeviceHistory: SQLiteStatement
     private let mergeServerRow: SQLiteStatement
     private let selectServerHistory: SQLiteStatement
+    private let deleteServerHistory: SQLiteStatement
 
     /// Opens (creating the file when it is not there yet) the database at
     /// `databaseURL` and looks every row up under `backendKey`.
@@ -128,17 +129,22 @@ actor SQLiteCardStore: CardStore {
                 ON CONFLICT (backend_key, normalized_phrase) DO UPDATE SET
                     card_id = excluded.card_id;
             """)
+        // `card_id` is nullable and this layer has no NULL bind: an empty
+        // string stands for nil on the way in (`NULLIF`) and `COALESCE`
+        // stands it back on the way out.
         self.appendDeviceRow = try database.prepare(
             """
             INSERT INTO device_history
                 (backend_key, id, card_id, phrase, completed_at_reference_seconds,
-                 sequence)
-                SELECT ?1, ?2, ?3, ?4, ?5, COALESCE(MAX(sequence), 0) + 1
+                 outcome, sequence)
+                SELECT ?1, ?2, NULLIF(?3, ''), ?4, ?5, ?6,
+                       COALESCE(MAX(sequence), 0) + 1
                     FROM device_history WHERE backend_key = ?1;
             """)
         self.selectDeviceHistory = try database.prepare(
             """
-            SELECT id, card_id, phrase, completed_at_reference_seconds
+            SELECT id, COALESCE(card_id, ''), phrase,
+                   completed_at_reference_seconds, outcome
                 FROM device_history WHERE backend_key = ?1 ORDER BY sequence ASC;
             """)
         // The merge is the idempotent half of the server-history contract:
@@ -151,21 +157,28 @@ actor SQLiteCardStore: CardStore {
         self.mergeServerRow = try database.prepare(
             """
             INSERT INTO server_history
-                (backend_key, history_id, card_id, phrase, source_language, looked_up_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                (backend_key, history_id, card_id, phrase, source_language,
+                 looked_up_at, outcome)
+                VALUES (?1, ?2, NULLIF(?3, ''), ?4, NULLIF(?5, ''), ?6, ?7)
                 ON CONFLICT (backend_key, history_id) DO UPDATE SET
                     card_id = excluded.card_id,
                     phrase = excluded.phrase,
                     source_language = excluded.source_language,
-                    looked_up_at = excluded.looked_up_at;
+                    looked_up_at = excluded.looked_up_at,
+                    outcome = excluded.outcome;
             """)
         // Read in any order: the numeric order of the ids is decided here in
         // Swift from the stored decimal strings, never by casting the column
         // to a number SQLite or a float could round.
         self.selectServerHistory = try database.prepare(
             """
-            SELECT history_id, card_id, phrase, source_language, looked_up_at
+            SELECT history_id, COALESCE(card_id, ''), phrase,
+                   COALESCE(source_language, ''), looked_up_at, outcome
                 FROM server_history WHERE backend_key = ?1;
+            """)
+        self.deleteServerHistory = try database.prepare(
+            """
+            DELETE FROM server_history WHERE backend_key = ?1;
             """)
     }
 
@@ -203,13 +216,15 @@ actor SQLiteCardStore: CardStore {
         while try selectDeviceHistory.step() {
             let entryID = try Self.decodedUUID(selectDeviceHistory.text(at: 0),
                                                table: "device_history", column: "id")
-            let cardID = try Self.decodedUUID(selectDeviceHistory.text(at: 1),
-                                              table: "device_history", column: "card_id")
+            let cardID = try Self.decodedOptionalUUID(selectDeviceHistory.text(at: 1),
+                                                      table: "device_history", column: "card_id")
             let phrase = try selectDeviceHistory.text(at: 2)
             let completedAt =
                 Date(timeIntervalSinceReferenceDate: try selectDeviceHistory.double(at: 3))
+            let outcome = try selectDeviceHistory.text(at: 4)
             entries.append(DeviceHistoryEntry(id: entryID, cardID: cardID,
-                                              phrase: phrase, completedAt: completedAt))
+                                              phrase: phrase, completedAt: completedAt,
+                                              outcome: outcome))
         }
         return entries
     }
@@ -233,13 +248,15 @@ actor SQLiteCardStore: CardStore {
             // the server's own text, and the instant is the same REAL round
             // trip a device-history completion takes.
             let id = try selectServerHistory.text(at: 0)
-            let cardID = try Self.decodedUUID(selectServerHistory.text(at: 1),
-                                              table: "server_history", column: "card_id")
+            let cardID = try Self.decodedOptionalUUID(selectServerHistory.text(at: 1),
+                                                      table: "server_history", column: "card_id")
             let phrase = try selectServerHistory.text(at: 2)
-            let sourceLanguage = try selectServerHistory.text(at: 3)
+            let sourceText = try selectServerHistory.text(at: 3)
             let lookedUpAt = Date(timeIntervalSinceReferenceDate: try selectServerHistory.double(at: 4))
+            let outcome = try selectServerHistory.text(at: 5)
             items.append(HistoryItem(id: id, cardId: cardID, phrase: phrase,
-                                     sourceLanguage: sourceLanguage, lookedUpAt: lookedUpAt))
+                                     sourceLanguage: sourceText.isEmpty ? nil : sourceText,
+                                     lookedUpAt: lookedUpAt, outcome: outcome))
         }
         return items.sorted { Self.decimalGreater($0.id, than: $1.id) }
     }
@@ -296,6 +313,24 @@ actor SQLiteCardStore: CardStore {
             for item in page.items {
                 try self.writeServerHistoryRow(item)
             }
+        }
+    }
+
+    /// Appends one failed lookup to this scope's device history: no card,
+    /// no phrase key, and no snapshot — just the submission row in order.
+    func recordFailure(phrase: String, outcome: String, at: Date) throws {
+        try inTransaction {
+            try self.appendFailure(phrase: phrase, outcome: outcome, at: at)
+        }
+    }
+
+    /// Deletes this scope's cached server history only.
+    func clearServerHistory() throws {
+        try inTransaction {
+            try deleteServerHistory.reset()
+            defer { try? deleteServerHistory.reset() }
+            try deleteServerHistory.bind(backendKey, at: 1)
+            try deleteServerHistory.execute()
         }
     }
 
@@ -397,6 +432,20 @@ actor SQLiteCardStore: CardStore {
         // lookup finished is stored and read back unchanged — device-history
         // entries are stamped mid-second, not on a millisecond boundary.
         try appendDeviceRow.bind(completedAt.timeIntervalSinceReferenceDate, at: 5)
+        try appendDeviceRow.bind("completed", at: 6)
+        try appendDeviceRow.execute()
+    }
+
+    private func appendFailure(phrase: String, outcome: String, at: Date) throws {
+        try appendDeviceRow.reset()
+        defer { try? appendDeviceRow.reset() }
+        try appendDeviceRow.bind(backendKey, at: 1)
+        try appendDeviceRow.bind(UUID().uuidString, at: 2)
+        // Empty stands for a nil card id through the statement's NULLIF.
+        try appendDeviceRow.bind("", at: 3)
+        try appendDeviceRow.bind(phrase, at: 4)
+        try appendDeviceRow.bind(at.timeIntervalSinceReferenceDate, at: 5)
+        try appendDeviceRow.bind(outcome, at: 6)
         try appendDeviceRow.execute()
     }
 
@@ -409,10 +458,12 @@ actor SQLiteCardStore: CardStore {
         defer { try? mergeServerRow.reset() }
         try mergeServerRow.bind(backendKey, at: 1)
         try mergeServerRow.bind(item.id, at: 2)
-        try mergeServerRow.bind(item.cardId.uuidString, at: 3)
+        // Empty stands for a nil card id / source language through NULLIF.
+        try mergeServerRow.bind(item.cardId?.uuidString ?? "", at: 3)
         try mergeServerRow.bind(item.phrase, at: 4)
-        try mergeServerRow.bind(item.sourceLanguage, at: 5)
+        try mergeServerRow.bind(item.sourceLanguage ?? "", at: 5)
         try mergeServerRow.bind(item.lookedUpAt.timeIntervalSinceReferenceDate, at: 6)
+        try mergeServerRow.bind(item.outcome, at: 7)
         try mergeServerRow.execute()
     }
 
@@ -491,6 +542,13 @@ actor SQLiteCardStore: CardStore {
                 message: "\(text) is not a UUID")
         }
         return uuid
+    }
+
+    /// The nullable twin of `decodedUUID`: an empty string (the `COALESCE`
+    /// stand-in for SQL NULL) reads as nil.
+    private static func decodedOptionalUUID(_ text: String, table: String, column: String) throws -> UUID? {
+        guard !text.isEmpty else { return nil }
+        return try decodedUUID(text, table: table, column: column)
     }
 }
 

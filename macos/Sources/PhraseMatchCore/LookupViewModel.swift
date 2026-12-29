@@ -84,6 +84,11 @@ public final class LookupViewModel {
     /// failed, superseded, or cancelled lookup, or from `applyCorrection`.
     private let onCompleted: (@MainActor @Sendable (String, CardEnvelope) -> Void)?
 
+    /// Reports the submitted phrase and the mapped outcome, once, when the
+    /// active lookup lands a failure from `runLookup`. Never called for
+    /// blank input, `not_configured`, or a superseded or cancelled lookup.
+    private let onFailed: (@MainActor @Sendable (String, String) -> Void)?
+
     private var activeTask: Task<Void, Never>?
     private var lastSupersededTask: Task<Void, Never>?
     /// The identity of the lookup whose events may still repaint state.
@@ -126,12 +131,14 @@ public final class LookupViewModel {
             Logger(subsystem: AppDefaults.bundleIdentifier, category: "lookup")
                 .debug("\(line, privacy: .public)")
         },
-        onCompleted: (@MainActor @Sendable (String, CardEnvelope) -> Void)? = nil
+        onCompleted: (@MainActor @Sendable (String, CardEnvelope) -> Void)? = nil,
+        onFailed: (@MainActor @Sendable (String, String) -> Void)? = nil
     ) {
         self.client = client
         self.clockNanos = clockNanos
         self.emitLog = emitLog
         self.onCompleted = onCompleted
+        self.onFailed = onFailed
     }
 
     /// Submit a phrase: retires any in-flight lookup, resets the timing,
@@ -241,6 +248,7 @@ public final class LookupViewModel {
                         message: envelope.message,
                         retryable: envelope.retryable
                     )))
+                    onFailed?(phrase, HistoryOutcome.local(envelope.code))
                 case .unknown:
                     // Forward compatibility: unknown names never reach the
                     // view layer (the client already filters them).
@@ -261,6 +269,7 @@ public final class LookupViewModel {
                     message: "The lookup stream ended before its result. Try again.",
                     retryable: true
                 )))
+                onFailed?(phrase, HistoryOutcome.local("interrupted"))
             case .idle, .complete, .failed:
                 break
             }
@@ -269,7 +278,9 @@ public final class LookupViewModel {
             // superseded lookup's failure must not paint over the newer
             // request's state (architect note, T-011 review).
             guard activeLookupID == id else { return }
-            apply(id, .failed(Self.failure(from: error)))
+            let failure = Self.failure(from: error)
+            apply(id, .failed(failure))
+            onFailed?(phrase, HistoryOutcome.local(failure.code))
         }
     }
 

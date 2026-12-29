@@ -53,7 +53,7 @@
 // companion proxy's session routes: an anonymous session when the tab holds
 // none, one sign-in nonce for it, the Google ID token for that nonce, and
 // the exchange that answers the account credential, which web/session.mjs
-// keeps in sessionStorage under phrasematch.session. Only the exchange's 201
+// keeps in the page's storage under phrasematch.session. Only the exchange's 201
 // body is stored with the `account: true` marker, and that marker is what
 // makes a reload announce "Signed in." — an anonymous credential left by a
 // cancelled or failed exchange does not. A 409 from the exchange is the
@@ -76,7 +76,9 @@ import {
   lookup,
 } from "./lookup-client.mjs";
 import { renderCard, renderPreview } from "./card.mjs";
-import { createSessionStore, isExpired } from "./session.mjs";
+import { accountCredential, createSessionStore, isExpired } from "./session.mjs";
+import { getDeviceToken } from "./device-token.mjs";
+import { createHistory, fetchHistoryPage, localOutcome } from "./history.mjs";
 
 /** The session routes the sign-in flow calls, all proxied (#314). */
 export const SESSION_ANONYMOUS_ROUTE = "/api/v1/sessions/anonymous";
@@ -96,6 +98,10 @@ export const SESSION_GOOGLE_RESTORE_ROUTE = "/api/v1/sessions/google/restore";
  * @param {typeof lookup} [lookupImpl=lookup] Injected lookup (tests).
  * @param {typeof fetch} [fetchImpl] Injected fetch, forwarded to the
  *   lookup implementation when supplied.
+ * @param {() => object} [lookupContext] Extra lookup options merged into
+ *   every submission at submit time (#398: the jobs transport, device
+ *   token and live account credential). Called fresh per submission, so a
+ *   credential read here is always current.
  * @returns {{submit: (phrase: string) => Promise<void>}}
  */
 export function createSession({
@@ -106,6 +112,8 @@ export function createSession({
   showCard = () => {},
   clearResult = () => {},
   setRetry = () => {},
+  lookupContext = () => ({}),
+  onSettled = () => {},
 } = {}) {
   let activeId = 0;
   let activeController = null;
@@ -164,12 +172,16 @@ export function createSession({
         },
       };
       if (fetchImpl !== undefined) lookupOptions.fetchImpl = fetchImpl;
+      // Per-submission context (#398): the transport, device token and
+      // live account credential are read fresh for each lookup.
+      Object.assign(lookupOptions, lookupContext());
       const result = await lookupImpl(phrase, lookupOptions);
 
       // Guard the settlement by the active identity: the resolution of a
       // superseded lookup cannot repaint the current result. The completed
       // card is rendered from this resolved promise, not from the event.
       if (id !== activeId) return;
+      onSettled(phrase, "completed");
       showCard(result?.card);
       setStatus(result?.servedFrom === "stored" ? "Lookup complete (stored card)." : "Lookup complete.");
     } catch (error) {
@@ -186,6 +198,7 @@ export function createSession({
         // message is presented verbatim (with its code) in the status
         // region, the provisional display is cleared, and a retryable
         // envelope offers the Retry button.
+        onSettled(phrase, localOutcome(error.code));
         failWithRetry(error, phrase, formatStreamError(error));
         return;
       }
@@ -195,6 +208,7 @@ export function createSession({
         // the redirect status itself. Both mean the same thing, and the POST
         // was not replayed either way. The redirect guidance is kept as-is
         // from T-015; a redirect carries no retry envelope, so no Retry.
+        onSettled(phrase, localOutcome(error.code));
         clearResult();
         fail(redirectMessage(error.status));
         return;
@@ -202,6 +216,7 @@ export function createSession({
       if (error instanceof HttpLookupError) {
         // A typed HTTP failure: the envelope's message is presented in the
         // status region, and a retryable envelope offers the Retry button.
+        onSettled(phrase, localOutcome(error.code));
         failWithRetry(error, phrase, formatStreamError(error));
         return;
       }
@@ -212,9 +227,11 @@ export function createSession({
       ) {
         // eof / transport / timeout: the stream never delivered a terminal
         // event; the failure is always explicitly recoverable.
+        onSettled(phrase, "no_response");
         failWithRetry(error, phrase, error.message);
         return;
       }
+      onSettled(phrase, "no_response");
       clearResult();
       fail(error instanceof Error && error.message !== "" ? error.message : "The lookup failed.");
     }
@@ -338,6 +355,10 @@ function defaultTokenFn(clientId, nonce) {
  *   The Google ID token source (tests inject a fake).
  * @param {ReturnType<typeof createSessionStore>} [options.store] The
  *   session store (tests inject one over a storage double).
+ * @param {() => string} [options.deviceToken] The 64-hex device token,
+ *   read fresh for the exchange (#398). A non-empty value is sent as
+ *   `x-device-token` on the Google exchange only — the one session route
+ *   besides restore that the backend may read it on.
  * @returns {{signIn: () => Promise<void>}}
  */
 export function createSignInController({
@@ -346,7 +367,9 @@ export function createSignInController({
   clientId,
   fetchImpl = (url, init) => fetch(url, init),
   tokenFn,
-  store = createSessionStore(globalThis.sessionStorage ?? null),
+  store = createSessionStore(resolvePageStorage()),
+  deviceToken = () => "",
+  onSignedIn = () => {},
 } = {}) {
   const setStatus = (text) => {
     if (statusRegion !== null) statusRegion.textContent = text;
@@ -406,9 +429,18 @@ export function createSignInController({
       }
       const { nonce } = await nonceRes.json();
       const idToken = await resolveToken(clientId, nonce);
+      // The device token rides the exchange only (#398 decision 10); an
+      // unreadable token sends the exchange without the header.
+      let tokenHeader = {};
+      try {
+        const token = typeof deviceToken === "function" ? deviceToken() : deviceToken;
+        if (typeof token === "string" && token !== "") tokenHeader = { "x-device-token": token };
+      } catch {
+        tokenHeader = {};
+      }
       const exchangeRes = await fetchImpl(SESSION_GOOGLE_ROUTE, {
         method: "POST",
-        headers: { "content-type": "application/json", ...bearer },
+        headers: { "content-type": "application/json", ...bearer, ...tokenHeader },
         body: JSON.stringify({ idToken }),
       });
       if (exchangeRes.status === 409) {
@@ -426,6 +458,7 @@ export function createSignInController({
       // cancelled or failed exchange never leaves the tab announced as
       // signed in.
       store.save({ ...issued, account: true });
+      onSignedIn();
       setStatus("Signed in.");
     } catch (error) {
       const detail =
@@ -459,6 +492,22 @@ function defaultWriteText(phrase) {
 }
 
 /**
+ * The page's storage (#398): localStorage when it is reachable, else null
+ * so the session store and device token keep their in-memory fallbacks.
+ * Merely reading a storage property can throw where storage is disabled,
+ * so the access is guarded.
+ */
+function resolvePageStorage() {
+  try {
+    const local = globalThis.localStorage;
+    if (local != null && typeof local.getItem === "function") return local;
+  } catch {
+    // localStorage is unreachable; use the in-memory fallbacks.
+  }
+  return null;
+}
+
+/**
  * Wire the page elements of web/index.html: the phrase form (Enter in the
  * field and the Look up button both run one submit handler), the example
  * buttons, the Retry recovery and the Copy controls of the completed card.
@@ -476,9 +525,12 @@ function defaultWriteText(phrase) {
  * @param {(clientId: string, nonce: string) => Promise<string>} [options.tokenFn]
  *   The Google ID token source for the sign-in control (tests inject a
  *   fake; the page defaults to Google Identity Services).
+ * @param {object} [options.storage] The Web Storage holding the session
+ *   and the device token (#398); defaults to the page's localStorage, or
+ *   to in-memory storage when localStorage is unreachable.
  * @returns {void}
  */
-export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText, tokenFn } = {}) {
+export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText, tokenFn, storage } = {}) {
   const form = doc.getElementById("lookup-form");
   const input = doc.getElementById("phrase");
   const status = doc.getElementById("status");
@@ -487,6 +539,157 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
 
   const retryButton = doc.getElementById("retry");
   const copyStatus = doc.getElementById("copy-status");
+  // Captured before the lookup session is built: a 401 job submit clears
+  // the account status region through this element (#398).
+  const accountStatusEl = doc.getElementById("account-status");
+
+  // One storage for both the session store and the device token (#398), and
+  // one session store shared by lookups and sign-in, so a credential
+  // cleared by a rejected job submit is the same one the sign-in control
+  // reads. localStorage survives reloads, which a saved lookup needs; when
+  // it is unreachable the stores keep their in-memory fallbacks.
+  const pageStorage = storage ?? resolvePageStorage();
+  const sessionStore = createSessionStore(pageStorage);
+  const deviceToken = getDeviceToken(pageStorage);
+
+  // --- History (feature 3) ----------------------------------------------------
+  // Optional elements: page doubles without them bind the rest of the page.
+  const historyStatusEl = doc.getElementById("history-status");
+  const historyListEl = doc.getElementById("history-list");
+  const historyMoreEl = doc.getElementById("history-more");
+  const historyHasElements = historyStatusEl !== null && historyListEl !== null && historyMoreEl !== null;
+  const historyStore = createHistory(pageStorage);
+  const historyFetchImpl = fetchImpl ?? ((url, init) => fetch(url, init));
+  let historyGeneration = 0;
+  let historyNextBefore = null;
+  let historyLoadingMore = false;
+
+  function clearHistoryList() {
+    if (historyListEl === null) return;
+    while (historyListEl.firstChild !== null) historyListEl.removeChild(historyListEl.firstChild);
+  }
+
+  function historyRowTime(lookedUpAt) {
+    const date = new Date(lookedUpAt);
+    return Number.isNaN(date.getTime()) ? String(lookedUpAt) : date.toLocaleString();
+  }
+
+  function appendHistoryRow(entry) {
+    if (historyListEl === null) return;
+    const item = doc.createElement("li");
+    item.dataset.outcome = entry.outcome;
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.textContent = entry.phrase;
+    button.addEventListener("click", () => {
+      input.value = entry.phrase;
+      if (entry.outcome === "completed") {
+        runSubmit();
+      } else {
+        syncRetry();
+        input.focus();
+      }
+    });
+    const time = doc.createElement("span");
+    time.textContent = historyRowTime(entry.lookedUpAt);
+    item.appendChild(button);
+    item.appendChild(time);
+    if (entry.outcome !== "completed") {
+      item.appendChild(doc.createTextNode(` · Failed: ${entry.outcome}`));
+    }
+    historyListEl.appendChild(item);
+  }
+
+  function renderLocalHistory() {
+    if (!historyHasElements) return;
+    clearHistoryList();
+    const entries = historyStore.list();
+    for (const entry of entries) appendHistoryRow(entry);
+    historyNextBefore = null;
+    historyMoreEl.hidden = true;
+    historyStatusEl.textContent = entries.length === 0 ? "No lookups yet." : "";
+  }
+
+  function historyCredential() {
+    try {
+      return accountCredential(sessionStore);
+    } catch {
+      return null;
+    }
+  }
+
+  function handleHistoryUnauthorized(sentCredential) {
+    if (sessionStore.get()?.credential === sentCredential) {
+      sessionStore.clear();
+      if (accountStatusEl !== null) accountStatusEl.textContent = "";
+    }
+    renderLocalHistory();
+  }
+
+  async function renderHistory() {
+    if (!historyHasElements) return;
+    const generation = ++historyGeneration;
+    const credential = historyCredential();
+    if (credential === null) {
+      renderLocalHistory();
+      return;
+    }
+    let page;
+    try {
+      page = await fetchHistoryPage({ fetchImpl: historyFetchImpl, credential });
+    } catch (error) {
+      if (generation !== historyGeneration) return;
+      if (error?.status === 401) {
+        handleHistoryUnauthorized(credential);
+        return;
+      }
+      clearHistoryList();
+      historyNextBefore = null;
+      historyMoreEl.hidden = true;
+      historyStatusEl.textContent = "History could not be loaded.";
+      return;
+    }
+    if (generation !== historyGeneration) return;
+    clearHistoryList();
+    for (const entry of page.items) appendHistoryRow(entry);
+    historyNextBefore = page.nextBefore;
+    historyMoreEl.hidden = page.nextBefore === null || page.nextBefore === undefined;
+    historyStatusEl.textContent = page.items.length === 0 ? "No lookups yet." : "";
+  }
+
+  async function loadMoreHistory() {
+    if (!historyHasElements || historyNextBefore === null || historyLoadingMore) return;
+    const generation = historyGeneration;
+    const credential = historyCredential();
+    if (credential === null) {
+      renderHistory();
+      return;
+    }
+    const before = historyNextBefore;
+    // In-flight guard: two quick clicks both read the same cursor, so a
+    // page still being fetched is never fetched (and appended) twice. The
+    // flag clears when the fetch settles, so a later click pages on.
+    historyLoadingMore = true;
+    let page;
+    try {
+      page = await fetchHistoryPage({ fetchImpl: historyFetchImpl, credential, before });
+    } catch (error) {
+      if (generation !== historyGeneration) return;
+      if (error?.status === 401) {
+        handleHistoryUnauthorized(credential);
+        return;
+      }
+      historyMoreEl.hidden = true;
+      historyStatusEl.textContent = "History could not be loaded.";
+      return;
+    } finally {
+      historyLoadingMore = false;
+    }
+    if (generation !== historyGeneration) return;
+    for (const entry of page.items) appendHistoryRow(entry);
+    historyNextBefore = page.nextBefore;
+    historyMoreEl.hidden = page.nextBefore === null || page.nextBefore === undefined;
+  }
 
   // --- Retry state -----------------------------------------------------------
   // Retry is offered for the failed phrase and shown only while the field
@@ -541,7 +744,37 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
   const session = createSession({
     lookupImpl,
     fetchImpl,
+    onSettled: (phrase, outcome) => {
+      historyStore.add(phrase, new Date().toISOString(), outcome);
+      renderHistory();
+    },
     setRetry,
+    // Signed-in lookups (#398): the page submits jobs with the device
+    // token, and with the stored account credential when one is live at
+    // submit time. A 401 reports the rejected credential back, and the
+    // stored session is cleared only when it is still the one sent.
+    lookupContext: () => {
+      // Read the credential as a value for the lookup client (#398): a
+      // failed read submits anonymously rather than failing the lookup.
+      let credential = null;
+      try {
+        credential = accountCredential(sessionStore);
+      } catch {
+        credential = null;
+      }
+      return {
+        transport: "jobs",
+        deviceToken,
+        accountCredential: credential,
+        onAccountRejected: (sent) => {
+          if (sessionStore.get()?.credential === sent) {
+            sessionStore.clear();
+            if (accountStatusEl !== null) accountStatusEl.textContent = "";
+          }
+          renderHistory();
+        },
+      };
+    },
     setStatus: (text) => {
       status.textContent = text;
     },
@@ -631,11 +864,15 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
         : "";
     createSignInController({
       button: signInButton,
-      statusRegion: doc.getElementById("account-status"),
+      statusRegion: accountStatusEl,
       clientId: googleClientId,
       fetchImpl: fetchImpl ?? ((url, init) => fetch(url, init)),
       tokenFn,
-      store: createSessionStore(globalThis.sessionStorage ?? null),
+      store: sessionStore,
+      deviceToken: () => deviceToken,
+      onSignedIn: () => {
+        renderHistory();
+      },
     });
   }
 
@@ -653,6 +890,14 @@ export function bindLookupPage(doc, { lookupImpl = lookup, fetchImpl, writeText,
       input.focus();
     });
   }
+
+  if (historyMoreEl !== null) {
+    historyMoreEl.addEventListener("click", () => {
+      void loadMoreHistory();
+    });
+  }
+
+  renderHistory();
 }
 
 /**

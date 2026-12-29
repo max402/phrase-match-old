@@ -332,6 +332,20 @@ final class HistoryCoordinator {
 
     // MARK: - List operations
 
+    /// Open the history for the signed-in state: signed in shows the
+    /// server history; signed out clears the cached server rows and shows
+    /// only the device's own list, sending no history request.
+    func open(signedIn: Bool) {
+        if signedIn {
+            refresh(scope: .server)
+        } else {
+            serverRows = []
+            serverRowsEpoch += 1
+            Task { try? await store.clearServerHistory() }
+            refresh(scope: .device)
+        }
+    }
+
     /// Reopen the history on `newScope`.
     ///
     /// The order is the contract, not an implementation detail:
@@ -759,6 +773,11 @@ final class HistoryCoordinator {
         let mergeFailure = takeMergeFailure()
         next.failure = state.failure ?? mergeFailure
         listState = next
+        if scope == .server, next.failure?.code == "unauthorized" {
+            Task { @MainActor [weak self] in
+                self?.open(signedIn: false)
+            }
+        }
     }
 
     /// Take the merge failure recorded since the last list report, if there is one.

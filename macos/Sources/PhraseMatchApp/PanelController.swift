@@ -104,8 +104,24 @@ final class PanelController: NSObject, NSWindowDelegate {
         // use and kept in the Keychain, so the same installation keeps
         // ownership of its own jobs across launches.
         let tokens = DeviceTokenStore(storage: KeychainDeviceTokenStorage())
+        // The account session (GH-312): the shared identity client of
+        // the same backend, its session kept in the Keychain under the
+        // backend's normalized endpoint string as the key. The client
+        // may fail to construct for the same reason the lookup client
+        // does; the account controls then fail a sign-in with
+        // `account.error` instead of crashing at launch. Built before
+        // the lookup client (ticket #398) so the job submits can present
+        // its live account credential and report a 401 back to it.
+        let identity = try? IdentityClient(deviceToken: { try tokens.token() })
+        let accountSession = identity.map {
+            MacAccountSession(client: $0,
+                              store: KeychainSessionCredentialStore(),
+                              backendKey: $0.baseURL.absoluteString)
+        }
         let remote = try? PhraseMatchClient(lookupTransport: .jobs,
-                                            deviceToken: { try tokens.token() })
+                                            deviceToken: { try tokens.token() },
+                                            accountCredential: { await accountSession?.accountCredential() ?? nil },
+                                            onAccountRejected: { await accountSession?.invalidate(credential: $0) })
         // The lookup history stays on this Mac (GH-293): completed
         // lookups are recorded into the local store, and the history
         // surface pages through it. Cards are still fetched from the
@@ -126,21 +142,23 @@ final class PanelController: NSObject, NSWindowDelegate {
                         .error("Could not record lookup history: \(error.localizedDescription)")
                 }
             }
+        }, onFailed: { phrase, outcome in
+            Task {
+                do {
+                    try await store.recordFailure(phrase: phrase,
+                                                  outcome: outcome,
+                                                  lookedUpAt: Date())
+                } catch {
+                    Logger(subsystem: AppDefaults.bundleIdentifier, category: "history")
+                        .error("Could not record failed lookup history: \(error.localizedDescription)")
+                }
+            }
         })
         let historyViewModel = remote.map {
-            HistoryViewModel(client: LocalHistoryClient(store: store, remote: $0))
-        }
-        // The account session (GH-312): the shared identity client of
-        // the same backend, its session kept in the Keychain under the
-        // backend's normalized endpoint string as the key. The client
-        // may fail to construct for the same reason the lookup client
-        // does; the account controls then fail a sign-in with
-        // `account.error` instead of crashing at launch.
-        let identity = try? IdentityClient()
-        let accountSession = identity.map {
-            MacAccountSession(client: $0,
-                              store: KeychainSessionCredentialStore(),
-                              backendKey: $0.baseURL.absoluteString)
+            HistoryViewModel(client: LocalHistoryClient(
+                store: store,
+                remote: $0,
+                isSignedIn: { await accountSession?.accountCredential() != nil }))
         }
         self.init(viewModel: viewModel,
                   historyViewModel: historyViewModel,
@@ -302,15 +320,25 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// request beyond the store read.
     private func refreshAccountState() {
         guard let accountSession else {
-            accountSignedIn = false
-            renderAccountPanel()
+            updateAccountSignedIn(false)
             return
         }
         Task {
             await accountSession.refresh()
-            accountSignedIn = await accountSession.state == .signedIn
-            renderAccountPanel()
+            updateAccountSignedIn(await accountSession.state == .signedIn)
         }
+    }
+
+    /// Publish a new signed-in value, resetting the history list when the
+    /// value actually changes so the next load comes from the other source.
+    /// A history page already on screen loads from that source at once.
+    private func updateAccountSignedIn(_ value: Bool) {
+        if value != accountSignedIn {
+            accountSignedIn = value
+            historyViewModel?.reset()
+            rootView?.reloadVisibleHistory()
+        }
+        renderAccountPanel()
     }
 
     /// Run one sign-in against the account session: the session owner
@@ -350,8 +378,7 @@ final class PanelController: NSObject, NSWindowDelegate {
                 accountFailed = true
             }
             accountInProgress = false
-            accountSignedIn = await accountSession.state == .signedIn
-            renderAccountPanel()
+            updateAccountSignedIn(await accountSession.state == .signedIn)
         }
     }
 

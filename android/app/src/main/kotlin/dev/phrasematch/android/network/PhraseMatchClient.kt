@@ -61,8 +61,9 @@ interface PhraseMatchClient {
     fun lookup(phrase: String): Flow<LookupEvent>
 
     /** One page of lookup history, newest first: `limit` within 1…100 and the
-     *  exclusive decimal [before] cursor travelled verbatim. */
-    suspend fun history(limit: Int = 20, before: String? = null): HistoryPage
+     *  exclusive decimal [before] cursor travelled verbatim. Carries the
+     *  account [credential] as `Authorization: Bearer` (feature 3). */
+    suspend fun history(credential: String, limit: Int = 20, before: String? = null): HistoryPage
 
     /** The card with [id] together with the strong ETag a later save must echo. */
     suspend fun fetchCard(id: UUID): FetchedCard

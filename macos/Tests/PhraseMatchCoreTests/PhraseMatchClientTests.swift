@@ -299,7 +299,9 @@ private func makeClient(resourceDeadline: TimeInterval = PhraseMatchClient.resou
                         rejectsRedirects: Bool = true,
                         baseURLString: String = "http://127.0.0.1:8080",
                         lookupTransport: LookupTransport = .requestStream,
-                        deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral
+                        deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral,
+                        accountCredential: @escaping AccountCredentialProvider = { nil },
+                        onAccountRejected: @escaping AccountRejectionHandler = { _ in }
 ) throws -> PhraseMatchClient {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [MockURLProtocol.self]
@@ -309,7 +311,28 @@ private func makeClient(resourceDeadline: TimeInterval = PhraseMatchClient.resou
                                  resourceDeadline: resourceDeadline,
                                  rejectsRedirects: rejectsRedirects,
                                  lookupTransport: lookupTransport,
-                                 deviceToken: deviceToken)
+                                 deviceToken: deviceToken,
+                                 accountCredential: accountCredential,
+                                 onAccountRejected: onAccountRejected)
+}
+
+/// The credentials a job submit's 401 reported through
+/// `onAccountRejected`, in order.
+private final class RejectionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+
+    func record(_ credential: String) {
+        lock.lock()
+        recorded.append(credential)
+        lock.unlock()
+    }
+
+    var all: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
 }
 
 /// A client built from a validated `ClientConfiguration` — the path a mobile
@@ -403,12 +426,16 @@ private func jobSubmitDocument() throws -> (data: Data, jobId: UUID) {
 /// A client on the suite's mock transport with the job transport on,
 /// behind the `/pm` prefix, presenting `jobDeviceToken`.
 private func makeJobClient(baseURLString: String = "http://127.0.0.1:8080/pm",
-                           resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline
+                           resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline,
+                           accountCredential: @escaping AccountCredentialProvider = { nil },
+                           onAccountRejected: @escaping AccountRejectionHandler = { _ in }
 ) throws -> PhraseMatchClient {
     try makeClient(resourceDeadline: resourceDeadline,
                    baseURLString: baseURLString,
                    lookupTransport: .jobs,
-                   deviceToken: { jobDeviceToken })
+                   deviceToken: { jobDeviceToken },
+                   accountCredential: accountCredential,
+                   onAccountRejected: onAccountRejected)
 }
 
 private func utcDate(year: Int, month: Int, day: Int, hour: Int, minute: Int,
@@ -1087,6 +1114,37 @@ func makeFittingContent() -> CardContent {
         } catch PhraseMatchClientError.invalidLimit(let limit) {
             #expect(limit == 0)
         }
+    }
+
+    @Test func historySendsTheAccountCredential() async throws {
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data(#"{"items":[],"nextBefore":null}"#.utf8))
+        }
+        let client = try makeClient(accountCredential: { "acct-1" })
+        _ = try await client.fetchHistory(limit: 20)
+        #expect(MockURLProtocol.recordedRequests.first?.value(
+            forHTTPHeaderField: "Authorization") == "Bearer acct-1")
+        #expect(MockURLProtocol.recordedRequests.first?.url?.path == "/api/v1/history")
+    }
+
+    @Test func rejectedHistoryCredentialIsReportedOnce() async throws {
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 401,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data(#"{"code":"unauthorized","message":"no","retryable":false}"#.utf8))
+        }
+        let rejections = RejectionBox()
+        let client = try makeClient(accountCredential: { "acct-1" },
+                                    onAccountRejected: { rejections.record($0) })
+        do {
+            _ = try await client.fetchHistory(limit: 20)
+            Issue.record("expected http error")
+        } catch PhraseMatchClientError.http(let status, _) {
+            #expect(status == 401)
+        }
+        #expect(rejections.all == ["acct-1"])
     }
 
     // MARK: Card PUT
@@ -2688,6 +2746,104 @@ func makeFittingContent() -> CardContent {
         // The refusal ends the lookup: one request only, no events attach.
         #expect(MockURLProtocol.recordedRequests.count == 1)
         #expect(MockURLProtocol.recordedRequests.first?.httpMethod == "POST")
+    }
+
+    /// AC1 (#398): a `.jobs` lookup whose account provider returns
+    /// `acct-1` sends `X-Session-Credential: acct-1` on the submit and
+    /// no such header on the events request.
+    @Test func signedInSubmitSendsAccountCredential() async throws {
+        let submit = try jobSubmitDocument()
+        let generated = try fixtureData("contract/fixtures/mvp/job-generated.sse")
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "POST" {
+                proto.respond(status: 201,
+                              headers: ["Content-Type": "application/json"],
+                              body: submit.data)
+            } else {
+                proto.beginResponse(status: 200, headers: [
+                    "Content-Type": "text/event-stream",
+                ])
+                proto.write(generated)
+                proto.end()
+            }
+        }
+        let client = try makeJobClient(accountCredential: { "acct-1" })
+        var received: [ServerEvent] = []
+        for try await event in client.lookup(phrase: "делать из мухи слона") {
+            received.append(event)
+        }
+        guard case .complete = received.last else {
+            Issue.record("expected the lookup to complete, got \(received)")
+            return
+        }
+        #expect(MockURLProtocol.recordedRequests.count == 2)
+        let submitRequest = try #require(MockURLProtocol.recordedRequests.first)
+        #expect(submitRequest.value(forHTTPHeaderField: "X-Session-Credential") == "acct-1")
+        let eventsRequest = try #require(MockURLProtocol.recordedRequests.last)
+        #expect(eventsRequest.value(forHTTPHeaderField: "X-Session-Credential") == nil,
+                "the account header rides the submit only")
+    }
+
+    /// AC2 (#398): a `.jobs` lookup whose account provider returns nil
+    /// sends no `X-Session-Credential` on the submit.
+    @Test func anonymousSubmitOmitsAccountCredential() async throws {
+        let submit = try jobSubmitDocument()
+        let generated = try fixtureData("contract/fixtures/mvp/job-generated.sse")
+        MockURLProtocol.handler = { request, proto in
+            if request.httpMethod == "POST" {
+                proto.respond(status: 201,
+                              headers: ["Content-Type": "application/json"],
+                              body: submit.data)
+            } else {
+                proto.beginResponse(status: 200, headers: [
+                    "Content-Type": "text/event-stream",
+                ])
+                proto.write(generated)
+                proto.end()
+            }
+        }
+        let client = try makeJobClient(accountCredential: { nil })
+        var received: [ServerEvent] = []
+        for try await event in client.lookup(phrase: "делать из мухи слона") {
+            received.append(event)
+        }
+        guard case .complete = received.last else {
+            Issue.record("expected the lookup to complete, got \(received)")
+            return
+        }
+        #expect(MockURLProtocol.recordedRequests.count == 2)
+        #expect(MockURLProtocol.recordedRequests.first?
+            .value(forHTTPHeaderField: "X-Session-Credential") == nil,
+                "an anonymous submit carries no account header")
+    }
+
+    /// AC3 (#398): a submit answered 401 while `acct-1` was sent calls
+    /// `onAccountRejected("acct-1")` once, makes exactly one request and
+    /// throws `.http(status: 401, …)` — no resubmit.
+    @Test func unauthorizedSubmitReportsTheRejectedCredentialOnce() async throws {
+        let rejections = RejectionBox()
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 401,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data("""
+                          {"code":"unauthorized","message":"The session credential is unknown or expired.","retryable":false}
+                          """.utf8))
+        }
+        let client = try makeJobClient(accountCredential: { "acct-1" },
+                                       onAccountRejected: { rejections.record($0) })
+        do {
+            for try await _ in client.lookup(phrase: "делать из мухи слона") {}
+            Issue.record("expected the typed 401")
+        } catch let error as PhraseMatchClientError {
+            guard case .http(401, _) = error else {
+                Issue.record("expected .http(401), got \(error)")
+                return
+            }
+        }
+        #expect(MockURLProtocol.recordedRequests.count == 1)
+        #expect(MockURLProtocol.recordedRequests.first?
+            .value(forHTTPHeaderField: "X-Session-Credential") == "acct-1")
+        #expect(rejections.all == ["acct-1"])
     }
 
     /// AC3: an events stream kept open past `lookupDeadline` throws

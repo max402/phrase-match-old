@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -139,7 +140,6 @@ class HistoryScreenTest {
 
     /** The callback counters the renderer tests assert against. */
     private class Callbacks {
-        val scopeChanges = CopyOnWriteArrayList<HistoryScope>()
         val selections = CopyOnWriteArrayList<UUID>()
         val loadMores = AtomicInteger()
         val retries = AtomicInteger()
@@ -153,7 +153,6 @@ class HistoryScreenTest {
         composeRule.setContent {
             HistoryScreen(
                 state = initial,
-                onScopeChange = { scope -> callbacks.scopeChanges += scope },
                 onSelect = { id -> callbacks.selections += id },
                 onLoadMore = { callbacks.loadMores.incrementAndGet() },
                 onRetry = { callbacks.retries.incrementAndGet() },
@@ -234,10 +233,10 @@ class HistoryScreenTest {
         ),
     )
 
-    // ---- AC1: the two scopes are switchable and visibly distinct ---------------
+    // ---- AC1: the account decides the list; the caption says which one ----
 
     @Test
-    fun deviceAndServerListsAreSwitchableAndVisiblyDistinct() {
+    fun deviceListShowsDeviceCaptionAndItsOwnRows() {
         val callbacks = Callbacks()
         showHistoryScreen(
             HistoryScreenState(
@@ -248,20 +247,19 @@ class HistoryScreenTest {
             callbacks,
         )
 
-        // The device scope shows this device's own rows; the server's cached
-        // rows are not on screen while the device chip is the selected one.
+        // The device scope shows this device's own rows and its caption;
+        // the server's cached rows are not on screen, and there are no
+        // scope chips to switch to them.
         composeRule.onNodeWithText(PHRASE).assertExists()
         composeRule.onNodeWithText("tighten the screws").assertDoesNotExist()
-        composeRule.onNodeWithTag("history.device").assertIsSelected()
-        composeRule.onNodeWithTag("history.server").assertIsNotSelected()
-
-        // Switching scope is the ViewModel's action, not the screen's.
-        composeRule.onNodeWithTag("history.server").performClick()
-        assertEquals(listOf(HistoryScope.SERVER), callbacks.scopeChanges.toList())
+        composeRule.onNodeWithTag("history.source.device").assertExists()
+        composeRule.onNodeWithTag("history.source.server").assertDoesNotExist()
+        composeRule.onNodeWithTag("history.device").assertDoesNotExist()
+        composeRule.onNodeWithTag("history.server").assertDoesNotExist()
     }
 
     @Test
-    fun serverScopeShowsItsOwnRowsAndNothingOfTheDevices() {
+    fun serverScopeShowsItsOwnRowsAndServerCaption() {
         val callbacks = Callbacks()
         showHistoryScreen(
             HistoryScreenState(
@@ -274,11 +272,54 @@ class HistoryScreenTest {
 
         composeRule.onNodeWithText("tighten the screws").assertExists()
         composeRule.onNodeWithText(PHRASE).assertDoesNotExist()
-        composeRule.onNodeWithTag("history.server").assertIsSelected()
-        composeRule.onNodeWithTag("history.device").assertIsNotSelected()
+        composeRule.onNodeWithTag("history.source.server").assertExists()
+        composeRule.onNodeWithTag("history.source.device").assertDoesNotExist()
+    }
 
-        composeRule.onNodeWithTag("history.device").performClick()
-        assertEquals(listOf(HistoryScope.DEVICE), callbacks.scopeChanges.toList())
+    @Test
+    fun failedHistoryRowDoesNotOpenACard() {
+        val callbacks = Callbacks()
+        showHistoryScreen(
+            HistoryScreenState(
+                scope = HistoryScope.SERVER,
+                serverRows = listOf(
+                    HistoryItem(
+                        id = "42",
+                        cardId = null,
+                        phrase = "небывалая фраза",
+                        sourceLanguage = null,
+                        lookedUpAt = SERVER_TIME,
+                        outcome = "invalid_request",
+                    ),
+                ),
+            ),
+            callbacks,
+        )
+
+        composeRule.onNodeWithText("небывалая фраза").assertExists()
+        composeRule.onNodeWithText("Failed: invalid_request").assertExists()
+        composeRule.onAllNodesWithTag("history.row")[0].performClick()
+        assertTrue("a failed row opens no card", callbacks.selections.isEmpty())
+    }
+
+    @Test
+    fun failedDeviceRowShowsItsOutcomeAndOpensNothing() {
+        val callbacks = Callbacks()
+        showHistoryScreen(
+            HistoryScreenState(
+                scope = HistoryScope.DEVICE,
+                deviceRows = listOf(
+                    DeviceHistoryEntry(
+                        UUID.randomUUID(), null, "небывалая фраза", DEVICE_TIME, outcome = "provider_timeout",
+                    ),
+                ),
+            ),
+            callbacks,
+        )
+
+        composeRule.onNodeWithText("Failed: provider_timeout").assertExists()
+        composeRule.onAllNodesWithTag("history.row")[0].performClick()
+        assertTrue("a failed device row opens no card", callbacks.selections.isEmpty())
     }
 
     // ---- AC2: the lists retain original spellings ------------------------------
@@ -580,30 +621,17 @@ class HistoryScreenTest {
     // ---- The ticket's worked example and the navigation, end to end ------------
 
     @Test
-    fun historyActionOpensTheDeviceListAndTheServerScopeReachesTheBackend() {
+    fun historyActionOpensTheDeviceListSignedOut() {
         val (backend, _) = startFixture()
         launchApp()
 
         // The History action is live and opens the history destination.
+        // Signed out, the account decides: the device caption and this
+        // device's own (empty) list, and no history request at all.
         composeRule.onNodeWithTag("navigation.history").performClick()
-        composeRule.waitUntil(10_000) { exists("history.device") }
-
-        // The device scope opens first and sends nothing: its rows already
-        // come from this device's store, which is empty here.
+        composeRule.waitUntil(10_000) { exists("history.source.device") }
         assertEquals(0, backend.requestCount)
         composeRule.onNodeWithTag("history.empty").assertExists()
-
-        // The server scope is the one that may reach the backend, and the
-        // fixture answers the contract's refusal for the route it does not
-        // model — a verdict, not a hang.
-        composeRule.onNodeWithTag("history.server").performClick()
-        awaitRequest(backend)
-        composeRule.waitUntil(10_000) { exists("failure.message") }
-        assertEquals(listOf("GET /api/v1/history"), backend.takeUnexpectedRoutes())
-
-        // The fixture's refusal carries the server's own non-retryable
-        // flag, so nothing on screen offers a retry of it.
-        composeRule.onNodeWithTag("lookup.retry").assertDoesNotExist()
     }
 
     @Test

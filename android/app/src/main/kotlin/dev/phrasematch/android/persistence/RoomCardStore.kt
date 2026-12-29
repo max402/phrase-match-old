@@ -72,6 +72,7 @@ class RoomCardStore(
                     cardId = card.id,
                     phrase = submittedPhrase,
                     completedAt = completedAt.toString(),
+                    outcome = "completed",
                 ),
             )
             upsertGuarded(card, cardJson)
@@ -88,12 +89,30 @@ class RoomCardStore(
             entities.map { entity ->
                 DeviceHistoryEntry(
                     id = UUID.fromString(entity.id),
-                    cardId = UUID.fromString(entity.cardId),
+                    cardId = entity.cardId?.let(UUID::fromString),
                     phrase = entity.phrase,
                     completedAt = Instant.parse(entity.completedAt),
+                    outcome = entity.outcome,
                 )
             }
         }
+
+    override suspend fun recordFailure(phrase: String, outcome: String, at: Instant) {
+        historyDao.insert(
+            DeviceHistoryEntity(
+                backend = backendKey,
+                id = UUID.randomUUID().toString(),
+                cardId = null,
+                phrase = phrase,
+                completedAt = at.toString(),
+                outcome = outcome,
+            ),
+        )
+    }
+
+    override suspend fun clearServerHistory() {
+        historyDao.deleteAllServerHistory(backendKey)
+    }
 
     /**
      * The idempotent page merge of issue #132: every item is written under
@@ -113,6 +132,7 @@ class RoomCardStore(
                 phrase = item.phrase,
                 sourceLanguage = item.sourceLanguage,
                 lookedUpAt = item.lookedUpAt,
+                outcome = item.outcome,
             )
         }
         database.withTransaction { historyDao.upsertServerHistory(entities) }
@@ -127,6 +147,7 @@ class RoomCardStore(
                     phrase = entity.phrase,
                     sourceLanguage = entity.sourceLanguage,
                     lookedUpAt = entity.lookedUpAt,
+                    outcome = entity.outcome,
                 )
             }
         }

@@ -6,6 +6,7 @@ import dev.phrasematch.android.contract.HistoryPage
 import dev.phrasematch.android.contract.LookupEvent
 import dev.phrasematch.android.contract.LookupRequest
 import dev.phrasematch.android.contract.WireJson
+import dev.phrasematch.android.contract.WireValidation
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -90,6 +91,8 @@ class OkHttpPhraseMatchClient(
     private val configuration: ClientConfiguration,
     httpClient: OkHttpClient = OkHttpClient(),
     private val lookupTransport: LookupTransport = LookupTransport.RequestStream,
+    private val accountCredential: suspend () -> String? = { null },
+    private val onAccountRejected: suspend (String) -> Unit = {},
 ) : PhraseMatchClient {
 
     /** The JSON half, on the request budget. [JsonCardTransport] builds its own
@@ -110,8 +113,8 @@ class OkHttpPhraseMatchClient(
      *  #172's. */
     private val idempotencyKeys = ConcurrentHashMap<String, String>()
 
-    override suspend fun history(limit: Int, before: String?): HistoryPage =
-        jsonTransport.history(limit, before)
+    override suspend fun history(credential: String, limit: Int, before: String?): HistoryPage =
+        jsonTransport.history(credential, limit, before)
 
     override suspend fun fetchCard(id: UUID): FetchedCard = jsonTransport.fetchCard(id)
 
@@ -150,16 +153,25 @@ class OkHttpPhraseMatchClient(
      *  token as its Bearer credential and the collection's idempotency key.
      *  The body is pre-encoded, so an invalid phrase threw before this call
      *  existed, exactly as on the request-stream path. */
-    private fun jobSubmitRequest(body: OneShotJsonBody, token: String, key: String): Request {
+    private fun jobSubmitRequest(
+        body: OneShotJsonBody,
+        token: String,
+        key: String,
+        accountCredential: String? = null,
+    ): Request {
         val url = configuration.endpoint.baseUrl.newBuilder()
             .addEncodedPathSegments(LOOKUP_JOBS_PATH)
             .build()
-        return Request.Builder()
+        val builder = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $token")
             .header("Idempotency-Key", key)
-            .post(body)
-            .build()
+        // The live account credential rides the submit only (ticket #398);
+        // the events call proves ownership with the device token alone.
+        if (accountCredential != null) {
+            builder.header("X-Session-Credential", accountCredential)
+        }
+        return builder.post(body).build()
     }
 
     /** The events call of one job (GH-285): the same Bearer credential as the
@@ -243,18 +255,45 @@ class OkHttpPhraseMatchClient(
         currentCall: AtomicReference<Call?>,
     ) {
         val token = jobs.deviceToken()
+        // The live account credential, read once per collection before the
+        // submit's budget is computed (ticket #398). A read that throws
+        // submits anonymously — only cancellation propagates.
+        val credential = try {
+            accountCredential()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        }
 
         val submitRemaining = configuration.lookupDeadline - started.elapsedNow()
         if (submitRemaining <= Duration.ZERO) throw ClientFailure.Timeout
         val submitCall = streamClientFor(submitRemaining)
-            .newCall(jobSubmitRequest(body, token, key))
+            .newCall(jobSubmitRequest(body, token, key, credential))
         currentCall.set(submitCall)
         val jobId = awaitHeaderBlock(submitCall).use { response ->
             if (response.code != 200 && response.code != 201) {
+                // A 401 on a submit that presented an account credential
+                // means that credential is no longer accepted: report it
+                // (once, for the value this submit sent) before throwing,
+                // and never resubmit. An anonymous 401 has nothing to report.
+                if (response.code == 401 && credential != null) {
+                    reportAccountRejection(credential)
+                }
                 // A refusal is the JSON error the contract says it is; for a
                 // 409 lookup_in_progress the envelope's optional jobId member
-                // decodes through WireJson and is dropped with it.
-                throw ClientFailure.Http(response.code, decodeError(response))
+                // decodes through WireJson and is dropped with it. The job
+                // submit's refusals can carry history-outcome codes the
+                // shared envelope set lacks (`rate_limited`, `unauthorized`,
+                // `idempotency_conflict`), so decode against the union here
+                // only, keeping the server's code for the history record.
+                throw ClientFailure.Http(
+                    response.code,
+                    decodeError(
+                        response,
+                        WireValidation.ENVELOPE_ERROR_CODES + WireValidation.HISTORY_OUTCOMES,
+                    ),
+                )
             }
             try {
                 WireJson.decodeJobSubmit(response.body.string())
@@ -271,6 +310,19 @@ class OkHttpPhraseMatchClient(
         awaitHeaderBlock(eventsCall).use { response ->
             requireEventStream(response)
             sendEvents(response.body, started)
+        }
+    }
+
+    /** Report a credential the submit was answered 401 for. A failure of
+     *  the report itself — other than cancellation — is ignored: the
+     *  lookup's typed HTTP failure is the verdict either way (ticket #398). */
+    private suspend fun reportAccountRejection(credential: String) {
+        try {
+            onAccountRejected(credential)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // The rejection report is best-effort; the 401 still throws.
         }
     }
 
@@ -429,8 +481,11 @@ class OkHttpPhraseMatchClient(
         if (!isEventStream) throw ClientFailure.InvalidResponse
     }
 
-    private fun decodeError(response: Response): ApiError? = try {
-        WireJson.decodeError(response.body.string())
+    private fun decodeError(
+        response: Response,
+        allowedCodes: Set<String> = WireValidation.ENVELOPE_ERROR_CODES,
+    ): ApiError? = try {
+        WireJson.decodeError(response.body.string(), allowedCodes)
     } catch (failure: Exception) {
         // A redirect, an empty body, or a body that is not this envelope carries
         // no decodable API error; the status alone is the verdict.

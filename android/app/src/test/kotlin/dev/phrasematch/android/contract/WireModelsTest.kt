@@ -111,6 +111,22 @@ class WireModelsTest {
         assertEquals("9007199254740993", page.nextBefore)
     }
 
+    // AC11 (feature 3): a refused row decodes with no card and its outcome.
+    @Test
+    fun failedHistoryItemDecodesWithoutACard() {
+        val page = WireJson.decodeHistory(FixtureLoader.text("wire/history-page-failed.json"))
+
+        assertEquals(1, page.items.size)
+        val item = page.items.single()
+        assertEquals("9007199254740999", item.id)
+        assertNull(item.cardId)
+        assertNull(item.sourceLanguage)
+        assertEquals("делать из мухи слона", item.phrase)
+        assertEquals("2026-12-11T10:07:00.000001Z", item.lookedUpAt)
+        assertEquals("invalid_request", item.outcome)
+        assertNull(page.nextBefore)
+    }
+
     @Test
     fun sseFixturesDecodeToTheEventSequencesTheContractDescribes() {
         // error.sse: accepted -> lookup_error, terminal lookup_error.
@@ -433,6 +449,8 @@ class WireModelsTest {
             "item id negative" to JsonPrimitive("-1"),
             "item id empty" to JsonPrimitive(""),
             "item cardId not a UUID" to JsonPrimitive("not-a-uuid"),
+            "completed item with null cardId" to JsonNull,
+            "completed item with null sourceLanguage" to JsonNull,
             "item sourceLanguage not ru" to JsonPrimitive("en"),
             "item lookedUpAt February 30" to JsonPrimitive("2026-02-30T00:00:00Z"),
             "item lookedUpAt ten fractional digits" to JsonPrimitive("2026-12-11T10:06:12.0891543210Z"),
@@ -447,6 +465,8 @@ class WireModelsTest {
             "item id negative" to listOf("items", "0", "id"),
             "item id empty" to listOf("items", "0", "id"),
             "item cardId not a UUID" to listOf("items", "0", "cardId"),
+            "completed item with null cardId" to listOf("items", "0", "cardId"),
+            "completed item with null sourceLanguage" to listOf("items", "0", "sourceLanguage"),
             "item sourceLanguage not ru" to listOf("items", "0", "sourceLanguage"),
             "item lookedUpAt February 30" to listOf("items", "0", "lookedUpAt"),
             "item lookedUpAt ten fractional digits" to listOf("items", "0", "lookedUpAt"),
@@ -481,6 +501,13 @@ class WireModelsTest {
         val itemExtra = base.withExtra(listOf("items", "0"), "extra", JsonPrimitive(1))
         assertRejected("history: unknown item property", itemExtra.toString()) {
             WireJson.decodeHistory(itemExtra.toString())
+        }
+
+        // A refused row must not carry a card (feature 3).
+        val failedWithCard = Json.parseToJsonElement(FixtureLoader.text("wire/history-page-failed.json"))
+            .replacing(listOf("items", "0", "cardId"), JsonPrimitive("3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45"))
+        assertRejected("history: failed item with a cardId", failedWithCard.toString()) {
+            WireJson.decodeHistory(failedWithCard.toString())
         }
 
         // Accepted boundary values: explicit null cursor and an empty page.

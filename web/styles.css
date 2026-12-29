@@ -136,3 +136,39 @@ h1 {
   color: var(--muted);
   font-style: italic;
 }
+
+#history {
+  margin-top: 2rem;
+  border-top: 1px solid var(--border);
+  padding-top: 0.5rem;
+}
+
+#history h2 {
+  font-size: 1.2rem;
+}
+
+#history-list {
+  padding-left: 1.25rem;
+}
+
+#history-list li {
+  margin-bottom: 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+#history-list li button,
+#history-more {
+  padding: 0.375rem 0.75rem;
+  font: inherit;
+  cursor: pointer;
+}
+
+#history-list li button:focus-visible,
+#history-more:focus-visible {
+  outline: 3px solid currentColor;
+  outline-offset: 2px;
+}
+
+#history-status {
+  color: var(--muted);
+}

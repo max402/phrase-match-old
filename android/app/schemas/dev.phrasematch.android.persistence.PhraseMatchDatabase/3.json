@@ -1,0 +1,196 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 3,
+    "identityHash": "2c8a8bd064904a41481b7b2627aeb97c",
+    "entities": [
+      {
+        "tableName": "cards",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`backend` TEXT NOT NULL, `card_id` TEXT NOT NULL, `normalized_phrase` TEXT NOT NULL, `revision` INTEGER NOT NULL, `card_json` TEXT NOT NULL, PRIMARY KEY(`backend`, `card_id`))",
+        "fields": [
+          {
+            "fieldPath": "backend",
+            "columnName": "backend",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cardId",
+            "columnName": "card_id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "normalizedPhrase",
+            "columnName": "normalized_phrase",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "revision",
+            "columnName": "revision",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cardJson",
+            "columnName": "card_json",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "backend",
+            "card_id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "cards_backend_normalized_phrase",
+            "unique": true,
+            "columnNames": [
+              "backend",
+              "normalized_phrase"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `cards_backend_normalized_phrase` ON `${TABLE_NAME}` (`backend`, `normalized_phrase`)"
+          }
+        ]
+      },
+      {
+        "tableName": "device_history",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`insertion_order` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `backend` TEXT NOT NULL, `id` TEXT NOT NULL, `card_id` TEXT, `phrase` TEXT NOT NULL, `completed_at` TEXT NOT NULL, `outcome` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "insertionOrder",
+            "columnName": "insertion_order",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "backend",
+            "columnName": "backend",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cardId",
+            "columnName": "card_id",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "phrase",
+            "columnName": "phrase",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "completedAt",
+            "columnName": "completed_at",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "outcome",
+            "columnName": "outcome",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "insertion_order"
+          ]
+        },
+        "indices": [
+          {
+            "name": "device_history_backend_id",
+            "unique": true,
+            "columnNames": [
+              "backend",
+              "id"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `device_history_backend_id` ON `${TABLE_NAME}` (`backend`, `id`)"
+          },
+          {
+            "name": "device_history_backend_order",
+            "unique": false,
+            "columnNames": [
+              "backend",
+              "insertion_order"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `device_history_backend_order` ON `${TABLE_NAME}` (`backend`, `insertion_order`)"
+          }
+        ]
+      },
+      {
+        "tableName": "server_history",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`backend` TEXT NOT NULL, `id` TEXT NOT NULL, `card_id` TEXT, `phrase` TEXT NOT NULL, `source_language` TEXT, `looked_up_at` TEXT NOT NULL, `outcome` TEXT NOT NULL, PRIMARY KEY(`backend`, `id`))",
+        "fields": [
+          {
+            "fieldPath": "backend",
+            "columnName": "backend",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cardId",
+            "columnName": "card_id",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "phrase",
+            "columnName": "phrase",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "sourceLanguage",
+            "columnName": "source_language",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "lookedUpAt",
+            "columnName": "looked_up_at",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "outcome",
+            "columnName": "outcome",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "backend",
+            "id"
+          ]
+        }
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '2c8a8bd064904a41481b7b2627aeb97c')"
+    ]
+  }
+}

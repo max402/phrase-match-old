@@ -4,8 +4,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,7 +14,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,11 +51,9 @@ import java.util.UUID
  *  a retry exactly when the failure is retryable. Load more belongs to the
  *  server scope alone and appears exactly while the ViewModel says another
  *  page is available, pressed out while that page is in flight (AC4). */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HistoryScreen(
     state: HistoryScreenState,
-    onScopeChange: (HistoryScope) -> Unit,
     onSelect: (UUID) -> Unit,
     onLoadMore: () -> Unit,
     onRetry: () -> Unit,
@@ -69,32 +64,21 @@ fun HistoryScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // GH-58/13: the scope chips wrap so both stay reachable when a 2.0
-        // font scale no longer fits them on one line of a phone-sized viewport.
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // GH-58/13: the 48 × 48 dp minimum interactive target on both
-            // scope chips; each stays a named control reporting its selection.
-            FilterChip(
-                selected = state.scope == HistoryScope.DEVICE,
-                onClick = { onScopeChange(HistoryScope.DEVICE) },
-                label = { Text(stringResource(R.string.history_device)) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("history.device"),
-            )
-            FilterChip(
-                selected = state.scope == HistoryScope.SERVER,
-                onClick = { onScopeChange(HistoryScope.SERVER) },
-                label = { Text(stringResource(R.string.history_server)) },
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("history.server"),
-            )
-        }
+        // The account decides which history is shown (feature 3): a caption
+        // says which one this is, instead of scope chips a signed-out
+        // writer could use to ask for server history.
+        Text(
+            text = stringResource(
+                if (state.scope == HistoryScope.DEVICE) R.string.history_device
+                else R.string.history_server
+            ),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier.testTag(
+                if (state.scope == HistoryScope.DEVICE) "history.source.device"
+                else "history.source.server"
+            ),
+        )
 
         if (state.offline) {
             // A fact about the device, said beside whatever it still holds:
@@ -217,7 +201,8 @@ private fun ColumnScope.DeviceHistoryList(
             HistoryRow(
                 phrase = entry.phrase,
                 time = entry.completedAt.toString(),
-                onClick = { onSelect(entry.cardId) },
+                outcome = entry.outcome,
+                onClick = entry.cardId?.let { cardId -> { onSelect(cardId) } },
             )
         }
     }
@@ -252,7 +237,8 @@ private fun ColumnScope.ServerHistoryList(
             HistoryRow(
                 phrase = item.phrase,
                 time = item.lookedUpAt,
-                onClick = { onSelect(UUID.fromString(item.cardId)) },
+                outcome = item.outcome,
+                onClick = item.cardId?.let { { onSelect(UUID.fromString(it)) } },
             )
         }
     }
@@ -265,11 +251,19 @@ private fun ColumnScope.ServerHistoryList(
  *  in that order — it wraps at every width (no line limit, no ellipsis)
  *  and measures at least 48 × 48 dp. */
 @Composable
-private fun HistoryRow(phrase: String, time: String, onClick: () -> Unit) {
+private fun HistoryRow(
+    phrase: String,
+    time: String,
+    outcome: String,
+    onClick: (() -> Unit)?,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onClick)
+            .then(
+                if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick)
+                else Modifier
+            )
             .heightIn(min = 48.dp)
             .padding(vertical = 8.dp)
             .testTag("history.row"),
@@ -285,5 +279,13 @@ private fun HistoryRow(phrase: String, time: String, onClick: () -> Unit) {
             color = MaterialTheme.colorScheme.secondary,
             modifier = Modifier.testTag("history.row.time"),
         )
+        if (outcome != "completed") {
+            Text(
+                text = stringResource(R.string.history_outcome_failed, outcome),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.testTag("history.row.outcome"),
+            )
+        }
     }
 }

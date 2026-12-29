@@ -5,14 +5,16 @@
       "cardId": "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45",
       "phrase": "делать из мухи слона",
       "sourceLanguage": "ru",
-      "lookedUpAt": "2026-12-11T10:06:12.089154Z"
+      "lookedUpAt": "2026-12-11T10:06:12.089154Z",
+      "outcome": "completed"
     },
     {
       "id": "9007199254740993",
       "cardId": "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45",
       "phrase": "Делать из мухи слона",
       "sourceLanguage": "ru",
-      "lookedUpAt": "2026-12-11T10:05:00.412377Z"
+      "lookedUpAt": "2026-12-11T10:05:00.412377Z",
+      "outcome": "completed"
     }
   ],
   "nextBefore": "9007199254740993"

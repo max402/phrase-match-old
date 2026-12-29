@@ -446,9 +446,9 @@ private fun LookupDestination(
 
 /** The history destination (GH-127): the session-scoped [HistoryViewModel]
  *  rendered by [HistoryScreen]. Every interaction is an action the ViewModel
- *  owns — a scope switch is `refresh(scope)`, a row tap selects the card and
- *  opens the card route that carries its UUID, load more and retry are the
- *  ViewModel's own. Unconfigured, there is no history to show. */
+ *  owns — `open()` selects the list from the account state, a row tap selects
+ *  the card and opens the card route that carries its UUID, load more and retry
+ *  are the ViewModel's own. Unconfigured, there is no history to show. */
 @Composable
 private fun HistoryDestination(
     historyViewModel: HistoryViewModel?,
@@ -466,11 +466,13 @@ private fun HistoryDestination(
         } else {
             // Back on the list, no card is open: a selection left behind would
             // let its card failure take the list's Retry.
-            LaunchedEffect(viewModel) { viewModel.clearSelection() }
+            LaunchedEffect(viewModel) {
+                viewModel.clearSelection()
+                viewModel.open()
+            }
             val state by viewModel.state.collectAsStateWithLifecycle()
             HistoryScreen(
                 state = state,
-                onScopeChange = viewModel::refresh,
                 onSelect = { cardId ->
                     viewModel.select(cardId)
                     navController.navigate(AppRoutes.historyCard(cardId))

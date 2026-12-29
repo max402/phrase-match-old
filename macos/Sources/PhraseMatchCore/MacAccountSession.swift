@@ -284,6 +284,46 @@ public actor MacAccountSession {
         }
     }
 
+    /// The credential of a live *account* session, or nil — with no
+    /// anonymous fallback and no request (ticket #398). A stored anonymous
+    /// session and an expired account session both answer nil; a thrown
+    /// store read also answers nil, so a transient Keychain error submits
+    /// the lookup anonymously instead of failing it. `state` is republished
+    /// from whatever the read found.
+    public func accountCredential() async -> String? {
+        await acquireLock()
+        defer { releaseLock() }
+        do {
+            let stored = try store.read(backendKey: backendKey)
+            publish(stored)
+            guard let stored, stored.isAccount, isLive(stored) else { return nil }
+            return stored.credential
+        } catch {
+            // A thrown read is not evidence of absence: keep the last
+            // published state and let the lookup go anonymous.
+            return nil
+        }
+    }
+
+    /// Drop the stored session, but only when `credential` is the one
+    /// stored (ticket #398): a 401 on a submit that presented a stale
+    /// credential must not clear a newer session stored since. A matching
+    /// credential clears the store and publishes `.anonymous`; any other
+    /// value changes nothing.
+    public func invalidate(credential: String) async {
+        await acquireLock()
+        defer { releaseLock() }
+        guard let stored = try? store.read(backendKey: backendKey),
+              stored.credential == credential else { return }
+        do {
+            try store.clear(backendKey: backendKey)
+            publish(nil)
+        } catch {
+            // A failed clear leaves the stored session in place; state
+            // keeps describing it rather than claiming it is gone.
+        }
+    }
+
     /// The session to authenticate as on this backend.
     ///
     /// Returns the stored session when it is still live, making no request

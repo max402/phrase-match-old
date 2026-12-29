@@ -466,7 +466,7 @@ struct AccessibilityBaselineTests {
             DeviceHistoryEntry(id: UUID(uuidString: "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB")!,
                                cardID: UUID(uuidString: "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC")!,
                                phrase: "затянуть гайки",
-                               completedAt: Date(timeIntervalSince1970: 1_700_000_000)),
+                               completedAt: Date(timeIntervalSince1970: 1_700_000_000), outcome: "completed"),
         ])
         let historyCoordinator = HistoryCoordinator(client: EmptyHistoryClient(), store: store)
         historyCoordinator.refresh(scope: .device)
@@ -817,15 +817,15 @@ struct AccessibilityBaselineTests {
         // closures — invisible to reflection, the way the row's identity is
         // in the AC1 test. The screen's hit floor is therefore pinned in the
         // source: the row label carries the 44 pt frame and its content shape
-        // inside the Button, and the screen refreshes on the device's own
-        // scope alone (GH-294), which the source pins too.
+        // inside the Button, and the screen opens through `open(signedIn:)`,
+        // which the source pins too.
         // Whatever the built tree does reflect must not fall below 44 either.
         let store = TestCardStore()
         store.seedDeviceHistory([
             DeviceHistoryEntry(id: UUID(uuidString: "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB")!,
                                cardID: UUID(uuidString: "CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC")!,
                                phrase: "затянуть гайки",
-                               completedAt: Date(timeIntervalSince1970: 1_700_000_000)),
+                               completedAt: Date(timeIntervalSince1970: 1_700_000_000), outcome: "completed"),
         ])
         let historyCoordinator = HistoryCoordinator(client: EmptyHistoryClient(), store: store)
         historyCoordinator.refresh(scope: .device)
@@ -848,8 +848,8 @@ struct AccessibilityBaselineTests {
                 ".frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)\n"
                     + "            .contentShape(Rectangle())"),
                 "the history row's hit area must be the frame inside its button label")
-        #expect(historySource.contains("coordinator.refresh(scope: .device)"),
-                "the history screen must refresh on the device's own scope alone")
+        #expect(historySource.contains("coordinator.open(signedIn: isSignedIn())"),
+                "the history screen must open through the signed-in flag")
         #expect(!historySource.contains("scopeBinding"),
                 "the scope picker's binding must be gone with the picker")
     }

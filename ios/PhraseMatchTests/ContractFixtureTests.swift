@@ -525,13 +525,28 @@ struct ContractFixtureTests: FixtureTestSupport {
                 "scenario \(scenario.id) sent \(ScriptedBackend.requests.count) requests, wanted \(wantedRequests)")
 
         // The two write counters, read back out of the real database: the
-        // history rows, and which card the phrase's key points at.
+        // history rows, and which card the phrase's key points at. The vector's
+        // deviceHistoryWrites counts completion writes; a scenario that ends in
+        // a finished failure additionally writes one failure row, while a
+        // cancelled or superseded run writes nothing. The terminal state is
+        // published before the claimed write's async task lands it, so wait
+        // for that write before reading either counter.
+        if let save = coordinator.pendingCompletionSave { await save.value }
         let history = try await store.deviceHistory()
-        #expect(history.count == scenario.deviceHistoryWrites,
-                "scenario \(scenario.id) wrote \(history.count) device-history rows, wanted \(scenario.deviceHistoryWrites)")
+        let endsInFailure = scenario.states.last == "failed"
+        #expect(history.count == scenario.deviceHistoryWrites + (endsInFailure ? 1 : 0),
+                "scenario \(scenario.id) wrote \(history.count) device-history rows, wanted \(scenario.deviceHistoryWrites + (endsInFailure ? 1 : 0))")
         if scenario.deviceHistoryWrites == 1, let row = history.first {
             #expect(row.phrase == sharedSubmittedPhrase,
                     "scenario \(scenario.id): the history row shows \(row.phrase)")
+        }
+        if endsInFailure, let row = history.first {
+            #expect(row.cardID == nil,
+                    "scenario \(scenario.id): a failure row opens no card")
+            #expect(row.phrase == sharedSubmittedPhrase,
+                    "scenario \(scenario.id): the failure row shows \(row.phrase)")
+            #expect(row.outcome == (scenario.failureCode ?? "no_response"),
+                    "scenario \(scenario.id): the failure row outcome is \(row.outcome)")
         }
 
         let persisted: CardEnvelope?

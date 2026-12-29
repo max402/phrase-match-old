@@ -3,6 +3,7 @@ package app.phrasematch.identity
 import app.phrasematch.PhraseMatchApplication
 import app.phrasematch.domain.CanonicalUtc
 import app.phrasematch.domain.SourceLanguage
+import app.phrasematch.http.DeviceTokenOwner
 import app.phrasematch.storage.POSTGRES_TEST_IMAGE
 import com.fasterxml.jackson.databind.JsonNode
 import java.net.URI
@@ -235,6 +236,45 @@ class AccountRecoveryIntegrationTest {
         assertTrue(
             phrase in historyPhrases(app.port, issued.credential),
             "AC2: the account's earlier history is readable with the new credential: ${historyPhrases(app.port, issued.credential)}",
+        )
+    }
+
+    // ── GH-399 AC39: a restore with a device token attaches digest history ───
+
+    @Test
+    fun restoreWithDeviceTokenAttachesDeviceHistory() {
+        val subject = newSubject()
+        val app = startApp()
+        val store = app.context.getBean(PrincipalDataStore::class.java)
+        val cardId = firstStoredCardId()
+        val deviceToken = "gh399-ac39-device-token"
+        val digestOwner = DeviceTokenOwner.of(deviceToken)
+
+        val account = signedInAccount(app, subject)
+        assertEquals(204, deleteAccount(app.port, account.credential, CONFIRMED).status.value())
+        assertEquals(1, setDeletionRequestedAt(subject, STORED_NOW.minus(Duration.ofDays(29))))
+
+        // The device owner's history, stored under the digest in both owner
+        // columns while the account sits in its deletion window.
+        val phrase = "gh399-ac39-digest-lookup"
+        store.recordLookup(digestOwner, cardId, phrase, SourceLanguage.RU, FIXED_NOW)
+
+        val installation = issuedOf(post(app.port, "/api/v1/sessions/anonymous"))
+        val token = "gh399-ac39-restore-token-" + UUID.randomUUID()
+        prepareSignIn(app, installation.credential, token, VerifiedGoogleIdentity(subject, "rowan@example.com", "Rowan Writer"))
+        val restored = restoreWithDeviceToken(app.port, installation.credential, token, deviceToken)
+
+        assertEquals(201, restored.status.value(), "AC39: the restore with a device token answers 201, got: $restored")
+        assertEquals(
+            account.principalId,
+            issuedOf(restored).principalId,
+            "AC39: the restore lands on the original principal",
+        )
+        assertNull(deletionRequestedAt(subject), "AC39: deletion_requested_at is NULL after the restore")
+        assertEquals(
+            listOf(listOf(account.principalId, digestOwner.value.toString())),
+            rows("SELECT principal_id::text, device_owner_id::text FROM lookup_history WHERE phrase = ?", phrase),
+            "AC39: the restore moved the digest-owned row to the account, keeping its device owner",
         )
     }
 
@@ -536,6 +576,16 @@ class AccountRecoveryIntegrationTest {
     /** `POST /api/v1/sessions/google/restore` — GH-290's confirmation. */
     private fun restore(port: Int, credential: String, idToken: String): HttpResult =
         exchangeBody(port, credential, idToken, "/api/v1/sessions/google/restore")
+
+    /** `POST /api/v1/sessions/google/restore` carrying an `X-Device-Token` header, as #399's clients send it. */
+    private fun restoreWithDeviceToken(port: Int, credential: String, idToken: String, deviceToken: String): HttpResult {
+        val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/api/v1/sessions/google/restore"))
+            .header("Content-Type", "application/json")
+            .header("X-Device-Token", deviceToken)
+            .POST(HttpRequest.BodyPublishers.ofString("""{"idToken":"$idToken"}"""))
+        builder.header("Authorization", "Bearer $credential")
+        return send(builder.build())
+    }
 
     private fun exchangeBody(port: Int, credential: String?, idToken: String, path: String): HttpResult {
         val builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path"))

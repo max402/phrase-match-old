@@ -8,6 +8,9 @@ import app.phrasematch.domain.RequestValidator
 import app.phrasematch.identity.AccountDeletion
 import app.phrasematch.identity.LookupOwnerId
 import app.phrasematch.identity.SessionService
+import app.phrasematch.lookup.AnonymousLookupLimit
+import app.phrasematch.lookup.AttemptOwner
+import app.phrasematch.lookup.LookupAttemptHistory
 import app.phrasematch.lookup.LookupJob
 import app.phrasematch.lookup.LookupJobEvent
 import app.phrasematch.lookup.LookupJobEventKind
@@ -22,11 +25,15 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import java.util.UUID
+import org.slf4j.LoggerFactory
+import org.springframework.dao.DataAccessException
 import org.springframework.http.HttpHeaders
 import org.springframework.http.InvalidMediaTypeException
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
+import org.springframework.transaction.TransactionException
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
@@ -69,14 +76,19 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter
  *
  * **Everything refuses before the stream and before admission.** The Host and
  * Origin guard and the 32 KiB body cap run in [ApiRequestGuard], ahead of this
- * class. Here the order is §3's and §8's: the device token, the concrete-JSON
- * media type, the strict UTF-8 decode and §3's body validation, then the
- * `Idempotency-Key` — present, non-empty, and at most
- * [LookupJobStore.MAX_KEY_CODE_POINTS] code points. A submit that reaches the
- * ledger and comes back refused bound nothing: §3 keeps every refusal before
- * admission unbound, so the caller's next submit may spend the same key, and no
- * job, event, or history row exists behind `400`, `401`, `403`, `409`, `415`, or
- * `503 storage_failure`. The two `409`s are §8's named conflicts and are the
+ * class. Here the order is §3's and §8's as [submit] spells it out: the device
+ * token, then #297's `X-Session-Credential` while both are still answers about
+ * who the caller is, then the concrete-JSON media type, the strict UTF-8 decode
+ * and §3's body validation, then the `Idempotency-Key` — present, non-empty, and
+ * at most [LookupJobStore.MAX_KEY_CODE_POINTS] code points — then a replay of a
+ * bound key, then the anonymous rate limits, then the ledger. A submit that
+ * reaches the ledger and comes back refused bound nothing: §3 keeps every
+ * refusal before admission unbound, so the caller's next submit may spend the
+ * same key, and no job or event exists behind `400`, `401`, `403`, `409`, `415`,
+ * `429`, or `503 storage_failure`. A refusal does leave a history row, though:
+ * #399 records one for every refusal whose body earns one under the phrase
+ * gate, except the `401 job_unauthorized`, the `415`, and the bodies that
+ * carry no usable phrase. The two `409`s are §8's named conflicts and are the
  * submit route's only answers that name a job, and only when the caller owns it.
  *
  * **No `503 busy` at submit.** §3 lists a full queue among the pre-admission
@@ -96,32 +108,57 @@ class LookupJobController(
     private val eventStreams: LookupJobEventStream,
     private val sessions: SessionService,
     private val accounts: AccountDeletion,
+    private val limits: AnonymousLookupLimit,
+    private val attemptHistory: LookupAttemptHistory,
 ) {
 
     /**
-     * §3's submit-or-find. §3's own order: the device token first, so a caller
-     * with no token never spends a body or a key; then the media type, the
-     * decode and the body rules the current lookup route already owns; then the
-     * `Idempotency-Key`. Only after all four does the ledger decide anything,
-     * which is what makes every answer above it a refusal that created nothing.
+     * §3's submit-or-find, in #399's settled order:
      *
-     * The answers are §3's status table: a new key gives `201` with §4's status
-     * document and the `Location` of the job it created; a known key with an
-     * equivalent request gives `200` with that job's *current* document, which is
-     * why a replay after the job finished reports the finished job rather than
-     * re-reporting the admission, and why it costs no second provider call and no
-     * second history row; a known key with changed content gives §8's
-     * `idempotency_conflict`; and an unused key whose canonical lookup key is
-     * already held by a live job gives §3's `lookup_in_progress`, retryable, with
-     * that job's id only for the caller who can follow it.
+     * (a) the device token first, so a caller with no token never spends a
+     * body or a key — `401 job_unauthorized`, no count, no history row;
+     * (b) #297's `X-Session-Credential`, while both headers are still answers
+     * about *who the caller is*: a present header that is not a current
+     * account session is `401 unauthorized` before admission, so it creates no
+     * job and leaves the key unused, and a valid one admits the job under the
+     * caller's account principal ([accountOwner], below). An absent header
+     * admits the job under the device-token owner alone. The refusal is the
+     * one refusal recorded before the body is read: the history gate below
+     * still decides whether the body as sent earns a row;
+     * (c) the concrete-JSON media type — `415`, no count, no row;
+     * (d) the decode and the body rules the current lookup route already
+     * owns, then the `Idempotency-Key` — a resulting `ApiException` is held,
+     * not thrown yet, so a replay and the rate limits below still get their
+     * say in the order §3 fixes;
+     * (e) a replay of a bound key with an equivalent request answers `200`
+     * with that job's *current* document, before any counting: no second
+     * provider call, no second history row, and no spent rate-limit slot;
+     * (f) an anonymous submit spends a submit slot against the rolling-hour
+     * limits of #309;
+     * (g) a held `400` is thrown now, winning over a `429` the count above
+     * would have answered — the count is spent either way;
+     * (h) an anonymous submit the count refused answers `429 rate_limited`,
+     * retryable, before admission: no job, key unused;
+     * (i) an anonymous generation is checked against the UTC-day limits —
+     * a stored hit spends none — and a refused one answers the same `429`;
+     * (j) the ledger decides, as before.
      *
-     * #297's `X-Session-Credential` is checked right after the device token,
-     * while both are still answers about *who the caller is*: a present header
-     * that is not a current account session is `401 unauthorized` before any
-     * body is read and before the ledger runs, so it creates no job and leaves
-     * the key unused, and a valid one admits the job under the caller's account
-     * principal ([accountOwner], below). An absent header admits the job under
-     * the device-token owner alone.
+     * The answers are §3's status table: a new key gives `201` with §4's
+     * status document and the `Location` of the job it created; a known key
+     * with changed content gives §8's `idempotency_conflict`; and an unused
+     * key whose canonical lookup key is already held by a live job gives
+     * §3's `lookup_in_progress`, retryable, with that job's id only for the
+     * caller who can follow it.
+     *
+     * Every refusal from (b) onward that names one of the recorded codes —
+     * `invalid_request`, `missing_idempotency_key`, `unauthorized`,
+     * `lookup_in_progress`, `idempotency_conflict`, `rate_limited` or
+     * `storage_failure` — writes one history row through
+     * [LookupAttemptHistory], subject to the body gate [attemptFromBody]
+     * owns; a storage failure inside steps (e) to (j) records `storage_failure`
+     * and rethrows, so [LookupErrorHandler] still answers `503`. The owner
+     * of the row is the account when (b) resolved one, and the device owner
+     * otherwise.
      */
     @PostMapping("/lookup-jobs")
     fun submit(
@@ -130,27 +167,209 @@ class LookupJobController(
         @RequestHeader(name = SESSION_CREDENTIAL_HEADER, required = false) sessionCredential: String?,
         request: HttpServletRequest,
     ): ResponseEntity<String> {
-        val owner = deviceOwner(request)
-        val accountPrincipal = accountOwner(sessionCredential)
+        // (a) The device token: no token is a refusal before anything else
+        // happens — no count, no history row.
+        val token = bearerCredential(request)
+            ?: throw ApiException(ApiErrorCode.JOB_UNAUTHORIZED, DEVICE_TOKEN_MESSAGE)
+        val owner = DeviceTokenOwner.of(token)
+
+        // (b) The account behind X-Session-Credential. On the 401 the body is
+        // read only to decide whether the attempt earns a history row, and
+        // then the refusal is thrown as before.
+        val accountPrincipal: UUID? = try {
+            accountOwner(sessionCredential)
+        } catch (failure: ApiException) {
+            recordUnauthorizedAttempt(request, contentType, owner, failure)
+            throw failure
+        }
+
+        // (c) The media type: a non-JSON body earns no count and no row.
         requireJsonContentType(contentType)
-        val validated = validatedRequest(readBody(request))
-        val key = requireIdempotencyKey(idempotencyKey)
 
-        return when (val decision = jobStore.submit(owner, key, validated.request, accountPrincipal)) {
-            is SubmitJobResult.Created ->
-                ResponseEntity
-                    .created(URI.create("$JOB_ROUTE${decision.job.id}"))
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(statusDocument(decision.job))
+        // (d) The body and the key, holding the first refusal instead of
+        // throwing it, so (e) and (f) can still decide in §3's order.
+        var held: ApiException? = null
+        var body: String? = null
+        try {
+            body = readBody(request)
+        } catch (failure: ApiException) {
+            held = failure
+        }
+        var validated: RequestValidator.Result.Valid? = null
+        if (held == null) {
+            validated = try {
+                validatedRequest(body!!)
+            } catch (failure: ApiException) {
+                held = failure
+                null
+            }
+        }
+        var key: String? = null
+        if (held == null) {
+            key = try {
+                requireIdempotencyKey(idempotencyKey)
+            } catch (failure: ApiException) {
+                held = failure
+                null
+            }
+        }
 
-            is SubmitJobResult.Replay -> jsonOk(statusDocument(decision.job))
+        val attemptOwner = if (accountPrincipal != null) {
+            AttemptOwner.Account(accountPrincipal)
+        } else {
+            AttemptOwner.Device(owner)
+        }
+        val tokenDigest = MessageDigest.getInstance("SHA-256").digest(token.toByteArray(Charsets.UTF_8))
 
-            is SubmitJobResult.IdempotencyConflict ->
-                apiErrorEnvelope(ApiErrorCode.IDEMPOTENCY_CONFLICT, CONFLICT_MESSAGE)
+        try {
+            // (e) A replay of a bound key with an equivalent request costs
+            // no rate-limit slot and writes no second history row.
+            if (held == null) {
+                val replay = jobStore.findReplay(owner, key!!, validated!!.request)
+                if (replay != null) {
+                    return jsonOk(statusDocument(replay))
+                }
+            }
 
-            is SubmitJobResult.LookupInProgress -> inProgress(decision)
+            // (f) The anonymous submit count, spent before the held 400 is
+            // thrown so a refused submit still costs the slot §3 counts.
+            val submitAdmitted = accountPrincipal != null ||
+                limits.admitSubmit(tokenDigest, request.remoteAddr)
+
+            // (g) A held 400 wins over a 429 the count above would answer.
+            held?.let { failure ->
+                recordAttempt(attemptOwner, body, failure.code.wireValue)
+                throw failure
+            }
+
+            // (h) The submit limit refused this anonymous submit.
+            if (!submitAdmitted) {
+                recordAttempt(attemptOwner, body, ApiErrorCode.RATE_LIMITED.wireValue)
+                return apiErrorEnvelope(ApiErrorCode.RATE_LIMITED, RATE_LIMIT_MESSAGE)
+            }
+
+            // (i) The anonymous generation limit, spent before admission; a
+            // stored hit spends none.
+            if (accountPrincipal == null &&
+                !limits.admitGeneration(tokenDigest, request.remoteAddr, validated!!.key)
+            ) {
+                recordAttempt(attemptOwner, body, ApiErrorCode.RATE_LIMITED.wireValue)
+                return apiErrorEnvelope(ApiErrorCode.RATE_LIMITED, RATE_LIMIT_MESSAGE)
+            }
+
+            // (j) The ledger decides: admission, conflict, or the live job.
+            return when (val decision = jobStore.submit(owner, key!!, validated!!.request, accountPrincipal)) {
+                is SubmitJobResult.Created ->
+                    ResponseEntity
+                        .created(URI.create("$JOB_ROUTE${decision.job.id}"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(statusDocument(decision.job))
+
+                is SubmitJobResult.Replay -> jsonOk(statusDocument(decision.job))
+
+                is SubmitJobResult.IdempotencyConflict -> {
+                    recordAttempt(attemptOwner, body, ApiErrorCode.IDEMPOTENCY_CONFLICT.wireValue)
+                    apiErrorEnvelope(ApiErrorCode.IDEMPOTENCY_CONFLICT, CONFLICT_MESSAGE)
+                }
+
+                is SubmitJobResult.LookupInProgress -> {
+                    recordAttempt(attemptOwner, body, ApiErrorCode.LOOKUP_IN_PROGRESS.wireValue)
+                    inProgress(decision)
+                }
+            }
+        } catch (failure: DataAccessException) {
+            recordAttempt(attemptOwner, body, ApiErrorCode.STORAGE_FAILURE.wireValue)
+            throw failure
+        } catch (failure: TransactionException) {
+            recordAttempt(attemptOwner, body, ApiErrorCode.STORAGE_FAILURE.wireValue)
+            throw failure
         }
     }
+
+    /**
+     * #399's history row for a `401 unauthorized` refused at step (b),
+     * before any body rule has run: the row is written only when the content
+     * type is concrete JSON and the body as sent earns one under
+     * [attemptFromBody]'s gate. The owner is the device owner — (b) did not
+     * resolve an account — and the body read here is for the row alone, since
+     * the refusal is thrown next either way.
+     */
+    private fun recordUnauthorizedAttempt(
+        request: HttpServletRequest,
+        contentType: String?,
+        owner: LookupOwnerId,
+        failure: ApiException,
+    ) {
+        if (!isConcreteJson(contentType)) {
+            return
+        }
+        val body = try {
+            readBody(request)
+        } catch (unreadable: ApiException) {
+            return
+        }
+        recordAttempt(AttemptOwner.Device(owner), body, failure.code.wireValue)
+    }
+
+    /**
+     * One refused attempt's history row, subject to the body gate. A row is
+     * written only when [body] decodes as an object whose `phrase` is a JSON
+     * string of 1 to 160 code points; the phrase is stored exactly as
+     * submitted and `sourceLanguage` is the submitted string when the body
+     * carried one. A failure to write leaves the original answer untouched —
+     * it is logged without the phrase, never rethrown.
+     */
+    private fun recordAttempt(owner: AttemptOwner, body: String?, outcome: String) {
+        val attempt = body?.let { attemptFromBody(it) } ?: return
+        try {
+            attemptHistory.recordAttempt(
+                owner,
+                attempt.phrase,
+                attempt.sourceLanguage,
+                outcome,
+                Instant.now().truncatedTo(ChronoUnit.MICROS),
+            )
+        } catch (failure: RuntimeException) {
+            logger.warn("failed to record lookup attempt history for outcome $outcome", failure)
+        }
+    }
+
+    /**
+     * The history gate: the body as a JSON document that is an object whose
+     * `phrase` is a JSON string of 1 to 160 code points, with
+     * `sourceLanguage` the submitted string when the body carried one (a
+     * string, even an unsupported one) and `null` when it was missing or not
+     * a string. Anything else — not JSON, not an object, a missing, wrong-typed
+     * or out-of-range phrase — earns no row.
+     */
+    private fun attemptFromBody(body: String): AttemptText? {
+        val document = try {
+            DomainJson.readDocument(body)
+        } catch (@Suppress("TooGenericExceptionCaught") unparseable: Exception) {
+            return null
+        }
+        if (!document.isObject) {
+            return null
+        }
+        val phraseNode = document.get("phrase") ?: return null
+        if (!phraseNode.isTextual) {
+            return null
+        }
+        val phrase = phraseNode.textValue()
+        if (PhraseNormalization.codePointLength(phrase) !in 1..RequestValidator.MAX_PHRASE_CODE_POINTS) {
+            return null
+        }
+        val sourceLanguageNode = document.get("sourceLanguage")
+        val sourceLanguage = if (sourceLanguageNode != null && sourceLanguageNode.isTextual) {
+            sourceLanguageNode.textValue()
+        } else {
+            null
+        }
+        return AttemptText(phrase, sourceLanguage)
+    }
+
+    /** The submitted phrase and language an attempt's history row records. */
+    private data class AttemptText(val phrase: String, val sourceLanguage: String?)
 
     /**
      * §4's status document for [rawJobId]'s job, after §4's ordered check: no
@@ -400,23 +619,26 @@ class LookupJobController(
      * JSON is refused.
      */
     private fun requireJsonContentType(contentType: String?) {
+        if (!isConcreteJson(contentType)) {
+            throw ApiException(
+                ApiErrorCode.UNSUPPORTED_MEDIA_TYPE,
+                "this endpoint accepts application/json request bodies, got: ${clipMessage(contentType)}",
+            )
+        }
+    }
+
+    /** Whether [contentType] is a concrete JSON media type, the check [requireJsonContentType] answers with. */
+    private fun isConcreteJson(contentType: String?): Boolean {
         val parsed = try {
             contentType?.let { MediaType.parseMediaType(it) }
         } catch (@Suppress("SwallowedException") unparseable: InvalidMediaTypeException) {
             null
         }
         val subtype = parsed?.subtype?.lowercase()
-        val concreteJson =
-            parsed != null &&
+        return parsed != null &&
             parsed.isConcrete &&
             parsed.type.equals("application", ignoreCase = true) &&
             (subtype == "json" || (subtype?.endsWith("+json") == true && !subtype.contains('*')))
-        if (!concreteJson) {
-            throw ApiException(
-                ApiErrorCode.UNSUPPORTED_MEDIA_TYPE,
-                "this endpoint accepts application/json request bodies, got: ${clipMessage(contentType)}",
-            )
-        }
     }
 
     /**
@@ -501,6 +723,11 @@ class LookupJobController(
         const val CONFLICT_MESSAGE: String = "This Idempotency-Key was already used for a different lookup request."
         const val IN_PROGRESS_MESSAGE: String = "A lookup job for this phrase is already running."
         const val CURSOR_MESSAGE: String = "Last-Event-ID must be a decimal event number."
+
+        /** #399's fixed refusal for an anonymous submit over the rate limits. */
+        const val RATE_LIMIT_MESSAGE: String = "Too many lookups. Try again later."
+
+        private val logger = LoggerFactory.getLogger(LookupJobController::class.java)
     }
 }
 

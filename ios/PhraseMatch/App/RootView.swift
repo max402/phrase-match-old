@@ -219,7 +219,8 @@ struct RootView: View {
             case .list:
                 HistoryView(coordinator: coordinator,
                             targets: model.settings.targets,
-                            onEdit: { cardID in editorSelection = EditorSelection(id: cardID) })
+                            onEdit: { cardID in editorSelection = EditorSelection(id: cardID) },
+                            isSignedIn: { session.account?.accountCredential() != nil })
             case .cardDetail:
                 HistoryCardView(coordinator: coordinator,
                                 targets: model.settings.targets,

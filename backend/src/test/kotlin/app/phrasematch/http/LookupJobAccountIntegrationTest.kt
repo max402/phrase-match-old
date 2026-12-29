@@ -125,6 +125,13 @@ class LookupJobAccountIntegrationTest {
             "--spring.datasource.url=${postgres.jdbcUrl}",
             "--spring.datasource.username=${postgres.username}",
             "--spring.datasource.password=${postgres.password}",
+            // #399: lift every anonymous rate limit so the shared 127.0.0.1
+            // address counters cannot make this suite's submits fail; the
+            // rate-limit suite sets its own tight limits.
+            "--phrasematch.lookup.rate-limit.anonymous-submits-per-token-per-hour=1000",
+            "--phrasematch.lookup.rate-limit.anonymous-submits-per-address-per-hour=1000",
+            "--phrasematch.lookup.rate-limit.anonymous-generations-per-token-per-day=1000",
+            "--phrasematch.lookup.rate-limit.anonymous-generations-per-address-per-day=1000",
         )
         port = (application as ServletWebServerApplicationContext).webServer!!.port
         http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()

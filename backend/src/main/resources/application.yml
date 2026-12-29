@@ -10,6 +10,16 @@ server:
 phrasematch:
   lookup:
     mode: ${PHRASEMATCH_LOOKUP_MODE:poc}
+    # The anonymous rate limits (#399): rolling-hour submit limits per device
+    # token and per client address, and UTC-day generation limits per device
+    # token and per client address. Bound through
+    # `phrasematch.lookup.rate-limit`; the defaults are the owner's settled
+    # numbers (30, 60, 10, 20). Signed-in writers skip every limit.
+    rate-limit:
+      anonymous-submits-per-token-per-hour: ${PHRASEMATCH_ANONYMOUS_SUBMITS_PER_TOKEN_PER_HOUR:30}
+      anonymous-submits-per-address-per-hour: ${PHRASEMATCH_ANONYMOUS_SUBMITS_PER_ADDRESS_PER_HOUR:60}
+      anonymous-generations-per-token-per-day: ${PHRASEMATCH_ANONYMOUS_GENERATIONS_PER_TOKEN_PER_DAY:10}
+      anonymous-generations-per-address-per-day: ${PHRASEMATCH_ANONYMOUS_GENERATIONS_PER_ADDRESS_PER_DAY:20}
   # The development mode (#163): `poc` is the single-owner local installation,
   # where the v1 direct correction and the unscoped history read keep the
   # same-origin loopback trust they were designed for; `shared` is a development

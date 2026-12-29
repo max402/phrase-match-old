@@ -4,7 +4,6 @@ import app.phrasematch.domain.Card
 import app.phrasematch.domain.DomainJson
 import app.phrasematch.domain.HistoryItem
 import app.phrasematch.domain.HistoryPage
-import app.phrasematch.domain.SourceLanguage
 import java.sql.ResultSet
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -57,10 +56,11 @@ class JdbcCardLibrary(
         val items = fetched.take(limit).map { row ->
             HistoryItem(
                 id = row.id.toString(),
-                cardId = row.cardId.toString(),
+                cardId = row.cardId?.toString(),
                 phrase = row.phrase,
-                sourceLanguage = sourceLanguageOf(row.sourceLanguage),
+                sourceLanguage = row.sourceLanguage,
                 lookedUpAt = row.lookedUpAt,
+                outcome = row.outcome,
             )
         }
         // §4 and the architect note: when another page exists the cursor is the
@@ -114,16 +114,13 @@ class JdbcCardLibrary(
         jdbc.query(CardRows.SELECT_CARD_SQL + " WHERE id = ?", CardRows.rowMapper, id)
             .firstOrNull()
 
-    private fun sourceLanguageOf(wireValue: String): SourceLanguage =
-        SourceLanguage.entries.firstOrNull { it.wireValue == wireValue }
-            ?: error("stored history row carries unknown source language \"$wireValue\"")
-
     private data class HistoryRow(
         val id: Long,
-        val cardId: UUID,
+        val cardId: UUID?,
         val phrase: String,
-        val sourceLanguage: String,
+        val sourceLanguage: String?,
         val lookedUpAt: Instant,
+        val outcome: String,
     )
 
     private object HistoryRowMapper : RowMapper<HistoryRow> {
@@ -134,6 +131,7 @@ class JdbcCardLibrary(
                 phrase = rs.getString("phrase"),
                 sourceLanguage = rs.getString("source_language"),
                 lookedUpAt = rs.getObject("looked_up_at", OffsetDateTime::class.java).toInstant(),
+                outcome = rs.getString("outcome"),
             )
     }
 
@@ -149,26 +147,25 @@ class JdbcCardLibrary(
         // exactly as GH-156 required (PrincipalDataIntegrationTest). The
         // predicate is part of the row selection, applied before the cursor and
         // the limit, so `nextBefore` is derived from these rows alone.
-        // The `card_id IS NOT NULL` filter skips cardless rows — a failed
-        // job's own history row and V12's `ON DELETE SET NULL` leftovers —
-        // which this reader cannot represent yet; #318 removes it when
-        // HistoryItem.cardId becomes nullable.
+        // #399: a cardless row is visible when it is not a completed attempt —
+        // a refused attempt's row is the point of the page — while a
+        // completed row whose card was deleted (V12's `ON DELETE SET NULL`)
+        // stays hidden.
         const val SELECT_HISTORY_SQL = """
-            SELECT id, card_id, phrase, source_language, looked_up_at
+            SELECT id, card_id, phrase, source_language, looked_up_at, outcome
             FROM lookup_history
             WHERE (principal_id IS NULL OR substring(principal_id::text, 15, 1) = '8')
-              AND card_id IS NOT NULL
+              AND (card_id IS NOT NULL OR outcome <> 'completed')
             ORDER BY id DESC
             LIMIT ?
         """
 
-        // #318 removes the `card_id IS NOT NULL` filter when HistoryItem.cardId
-        // becomes nullable (see SELECT_HISTORY_SQL above).
         const val SELECT_HISTORY_BEFORE_SQL = """
-            SELECT id, card_id, phrase, source_language, looked_up_at
+            SELECT id, card_id, phrase, source_language, looked_up_at, outcome
             FROM lookup_history
             WHERE (principal_id IS NULL OR substring(principal_id::text, 15, 1) = '8')
-              AND id < ? AND card_id IS NOT NULL
+              AND (card_id IS NOT NULL OR outcome <> 'completed')
+              AND id < ?
             ORDER BY id DESC
             LIMIT ?
         """

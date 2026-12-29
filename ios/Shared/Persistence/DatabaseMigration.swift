@@ -156,6 +156,65 @@ enum DatabaseMigration {
                                         "source_language", "looked_up_at"]),
             ]
         ),
+        // Version 3 adds `outcome` to both history tables and makes the
+        // card/language references nullable, so a failed lookup — which has
+        // no card — is a row like any other. `device_history` is rebuilt
+        // (SQLite cannot relax a NOT NULL in place) carrying existing rows
+        // forward as `completed`; `server_history` is dropped and recreated
+        // because it is a cache that the next page rebuilds.
+        Step(
+            version: 3,
+            statements: [
+                """
+                CREATE TABLE device_history_v3 (
+                    id TEXT NOT NULL,
+                    backend_key TEXT NOT NULL,
+                    card_id TEXT,
+                    phrase TEXT NOT NULL,
+                    completed_at_reference_seconds REAL NOT NULL,
+                    outcome TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    PRIMARY KEY (backend_key, id)
+                );
+                """,
+                """
+                INSERT INTO device_history_v3
+                    (id, backend_key, card_id, phrase,
+                     completed_at_reference_seconds, outcome, sequence)
+                    SELECT id, backend_key, card_id, phrase,
+                           completed_at_reference_seconds, 'completed', sequence
+                      FROM device_history;
+                """,
+                "DROP TABLE device_history;",
+                "ALTER TABLE device_history_v3 RENAME TO device_history;",
+                """
+                CREATE INDEX device_history_order
+                    ON device_history (backend_key, sequence);
+                """,
+                "DROP TABLE IF EXISTS server_history;",
+                """
+                CREATE TABLE server_history (
+                    backend_key TEXT NOT NULL,
+                    history_id TEXT NOT NULL,
+                    card_id TEXT,
+                    phrase TEXT NOT NULL,
+                    source_language TEXT,
+                    looked_up_at REAL NOT NULL,
+                    outcome TEXT NOT NULL,
+                    PRIMARY KEY (backend_key, history_id)
+                );
+                """,
+            ],
+            tables: [
+                TableContract(table: "device_history",
+                              columns: ["id", "backend_key", "card_id", "phrase",
+                                        "completed_at_reference_seconds", "outcome",
+                                        "sequence"]),
+                TableContract(table: "server_history",
+                              columns: ["backend_key", "history_id", "card_id", "phrase",
+                                        "source_language", "looked_up_at", "outcome"]),
+            ]
+        ),
     ]
 
     /// The highest version this build can bring a file to.

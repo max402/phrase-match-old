@@ -114,6 +114,7 @@
          the server\'s history cached on this device. -->
     <string name="history_device">На этом устройстве</string>
     <string name="history_server">На сервере</string>
+    <string name="history_outcome_failed">Не удалось: %1$s</string>
     <string name="history_offline">Нет сети — показывается история, сохранённая на этом устройстве.</string>
     <string name="history_empty_device">На этом устройстве ещё ничего не искали.</string>
     <string name="history_empty_server">История сервера ещё не сохранена на этом устройстве.</string>

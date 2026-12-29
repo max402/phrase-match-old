@@ -10,6 +10,7 @@ import dev.phrasematch.android.contract.Provenance
 import dev.phrasematch.android.contract.WireJson
 import dev.phrasematch.android.lookup.FailureMapper
 import dev.phrasematch.android.lookup.MobileFailure
+import dev.phrasematch.android.lookup.localOutcome
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -117,6 +118,8 @@ class PhraseMatchClientTest {
         requestDeadline: Duration = 15.seconds,
         eventListener: EventListener? = null,
         lookupTransport: LookupTransport = LookupTransport.RequestStream,
+        accountCredential: suspend () -> String? = { null },
+        onAccountRejected: suspend (String) -> Unit = {},
     ): OkHttpPhraseMatchClient {
         val configuration = ClientConfiguration(endpoint, lookupDeadline, requestDeadline)
         val injected = if (eventListener == null) {
@@ -124,7 +127,13 @@ class PhraseMatchClientTest {
         } else {
             OkHttpClient.Builder().eventListenerFactory { eventListener }.build()
         }
-        return OkHttpPhraseMatchClient(configuration, injected, lookupTransport)
+        return OkHttpPhraseMatchClient(
+            configuration,
+            injected,
+            lookupTransport,
+            accountCredential,
+            onAccountRejected,
+        )
     }
 
     /** What one collection of a lookup Flow produced: the events it delivered in
@@ -421,10 +430,14 @@ class PhraseMatchClientTest {
     private fun jobClient(
         lookupDeadline: Duration = 120.seconds,
         eventListener: EventListener? = null,
+        accountCredential: suspend () -> String? = { null },
+        onAccountRejected: suspend (String) -> Unit = {},
     ): OkHttpPhraseMatchClient = client(
         lookupDeadline = lookupDeadline,
         eventListener = eventListener,
         lookupTransport = LookupTransport.Jobs { deviceToken },
+        accountCredential = accountCredential,
+        onAccountRejected = onAccountRejected,
     )
 
     /** The 201 a new-key submit answers with: the mvp fixture's status
@@ -469,6 +482,133 @@ class PhraseMatchClientTest {
         assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", events.url.encodedPath)
         assertEquals("Bearer $deviceToken", events.getHeader("Authorization"))
         assertEquals("text/event-stream", events.getHeader("Accept"))
+    }
+
+    @Test
+    fun signedInSubmitSendsAccountCredential() {
+        // AC14 (#398): a jobs lookup whose supplier returns `acct-1`
+        // sends `X-Session-Credential: acct-1` on the submit and not on
+        // the events request.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-generated.sse")))
+
+        val outcome = drain(jobClient(accountCredential = { "acct-1" }))
+
+        assertNull("the stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(2, server.requestCount)
+        val submit = takeRequest()
+        assertEquals("acct-1", submit.getHeader("X-Session-Credential"))
+        val events = takeRequest()
+        assertNull("the account header rides the submit only",
+            events.getHeader("X-Session-Credential"))
+    }
+
+    @Test
+    fun anonymousSubmitOmitsAccountCredential() {
+        // AC15 (#398): a jobs lookup whose supplier returns null sends
+        // no `X-Session-Credential`.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-generated.sse")))
+
+        val outcome = drain(jobClient(accountCredential = { null }))
+
+        assertNull("the stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(2, server.requestCount)
+        assertNull(takeRequest().getHeader("X-Session-Credential"))
+    }
+
+    @Test
+    fun unauthorizedSubmitInvalidatesTheSentCredentialOnce() {
+        // AC16 (#398): a 401 submit sent with `acct-1` calls
+        // `onAccountRejected("acct-1")` once, makes one request and
+        // fails with ClientFailure.Http status 401 — no resubmit.
+        server.enqueue(
+            errorResponse(
+                401,
+                """{"code":"unauthorized","message":"The session credential is unknown or expired.","retryable":false}""",
+            ),
+        )
+        val rejected = CopyOnWriteArrayList<String>()
+
+        val outcome = drain(
+            jobClient(
+                accountCredential = { "acct-1" },
+                onAccountRejected = { rejected.add(it) },
+            ),
+        )
+
+        assertEquals(emptyList<LookupEvent>(), outcome.events)
+        assertEquals(401, (outcome.typedFailure as ClientFailure.Http).status)
+        assertEquals(1, server.requestCount)
+        assertEquals("acct-1", takeRequest().getHeader("X-Session-Credential"))
+        assertEquals(listOf("acct-1"), rejected)
+    }
+
+    @Test
+    fun rateLimitedSubmitKeepsItsOutcome() {
+        // A 429 submit's `rate_limited` code is a history outcome the shared
+        // envelope set lacks: the job-submit decode must keep it, so the
+        // failure maps to a retryable history outcome instead of
+        // InvalidResponse / no_response.
+        server.enqueue(
+            errorResponse(
+                429,
+                """{"code":"rate_limited","message":"Too many lookups. Try again later.","retryable":true}""",
+            ),
+        )
+
+        val outcome = drain(jobClient())
+
+        val expected = ClientFailure.Http(
+            429,
+            ApiError("rate_limited", "Too many lookups. Try again later.", true),
+        )
+        assertEquals(expected, outcome.typedFailure)
+        assertEquals(1, server.requestCount)
+        val mapped = FailureMapper.from(expected)
+        assertEquals(MobileFailure.Http("rate_limited", true), mapped)
+        assertEquals("rate_limited", localOutcome(mapped))
+    }
+
+    @Test
+    fun unauthorizedSubmitWithoutAccountCredentialKeepsItsOutcome() {
+        // A 401 submit's `unauthorized` code likewise sits outside the
+        // shared envelope set: the decode keeps it, so the device history
+        // records `unauthorized` rather than `no_response`.
+        server.enqueue(
+            errorResponse(
+                401,
+                """{"code":"unauthorized","message":"The session credential is unknown or expired.","retryable":false}""",
+            ),
+        )
+
+        val outcome = drain(jobClient())
+
+        val expected = ClientFailure.Http(
+            401,
+            ApiError("unauthorized", "The session credential is unknown or expired.", false),
+        )
+        assertEquals(expected, outcome.typedFailure)
+        assertEquals(1, server.requestCount)
+        val mapped = FailureMapper.from(expected)
+        assertEquals(MobileFailure.Http("unauthorized", false), mapped)
+        assertEquals("unauthorized", localOutcome(mapped))
+    }
+
+    @Test
+    fun unreadableAccountCredentialSubmitsAnonymously() {
+        // AC17 (#398): a supplier that throws IOException still
+        // completes the lookup, submitted without the header.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-generated.sse")))
+
+        val outcome = drain(
+            jobClient(accountCredential = { throw java.io.IOException("unreadable") }),
+        )
+
+        assertNull("the stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(2, server.requestCount)
+        assertNull(takeRequest().getHeader("X-Session-Credential"))
     }
 
     @Test
@@ -707,7 +847,7 @@ class PhraseMatchClientTest {
 
         val failure = runCatching {
             within(20.seconds) {
-                client(lookupDeadline = 120.seconds, requestDeadline = 300.milliseconds).history(20, null)
+                client(lookupDeadline = 120.seconds, requestDeadline = 300.milliseconds).history("test-credential", 20, null)
             }
         }.exceptionOrNull()
 
@@ -725,7 +865,7 @@ class PhraseMatchClientTest {
         val subject = client()
 
         within {
-            subject.history(20, "00009007199254740997")
+            subject.history("test-credential", 20, "00009007199254740997")
             subject.fetchCard(cardId)
             subject.saveCard(cardId, seedContent(), 3)
         }
@@ -752,8 +892,8 @@ class PhraseMatchClientTest {
     fun theJsonHalfRefusesLimitsOutsideOneToHundredWithoutARequest() {
         val subject = client()
 
-        assertThrows(IllegalArgumentException::class.java) { within { subject.history(0, null) } }
-        assertThrows(IllegalArgumentException::class.java) { within { subject.history(101, null) } }
+        assertThrows(IllegalArgumentException::class.java) { within { subject.history("test-credential", 0, null) } }
+        assertThrows(IllegalArgumentException::class.java) { within { subject.history("test-credential", 101, null) } }
         assertEquals(0, server.requestCount)
     }
 

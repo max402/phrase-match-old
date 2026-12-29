@@ -122,20 +122,35 @@ enum class LookupStreamErrorCode(val wireValue: String, val retryable: Boolean) 
  * string of a bigint, kept as a string because values above 2^53-1 must not
  * pass through a binary float on their way to a client; [phrase] is the text
  * exactly as submitted, including case and spacing (§3).
+ *
+ * #399: a refused attempt has no card, so [cardId] is `null` unless
+ * [outcome] is `completed`; and [sourceLanguage] is the submitted string
+ * when the body carried one — even an unsupported one — and `null` when it
+ * was missing or not a string, so the field is a plain string rather than a
+ * [SourceLanguage]. Both fields are required on the wire
+ * ([JsonProperty] `required`): an explicit `null` is a refusal's shape, a
+ * missing field is a partial document.
  */
 data class HistoryItem(
     val id: String,
-    val cardId: String,
+    @param:JsonProperty(required = true)
+    val cardId: String?,
     val phrase: String,
-    val sourceLanguage: SourceLanguage,
+    @param:JsonProperty(required = true)
+    val sourceLanguage: String?,
     val lookedUpAt: Instant,
+    val outcome: String,
 ) {
     init {
         require(id.matches(DECIMAL)) { "history id must be a decimal string, got $id" }
-        require(cardId.matches(UUID_PATTERN)) { "cardId must be a UUID string, got $cardId" }
+        require(cardId == null || cardId.matches(UUID_PATTERN)) { "cardId must be a UUID string or null, got $cardId" }
         val length = PhraseNormalization.codePointLength(phrase)
         require(length in 1..MAX_PHRASE_CODE_POINTS) {
             "phrase must be 1-$MAX_PHRASE_CODE_POINTS characters, got $length"
+        }
+        require(outcome in OUTCOMES) { "outcome must be one of the contract's vocabulary, got $outcome" }
+        require((outcome == "completed") == (cardId != null)) {
+            "cardId is present exactly when outcome is completed, got outcome $outcome with cardId $cardId"
         }
     }
 
@@ -144,6 +159,15 @@ data class HistoryItem(
         private val UUID_PATTERN =
             Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
         private const val MAX_PHRASE_CODE_POINTS = 160
+
+        /** §3's fixed outcome vocabulary — the V12 CHECK's list. */
+        private val OUTCOMES = setOf(
+            "completed",
+            "invalid_request", "missing_idempotency_key", "unauthorized", "job_unauthorized",
+            "lookup_in_progress", "idempotency_conflict", "rate_limited", "busy", "storage_failure",
+            "unsupported_phrase", "invalid_provider_output", "provider_timeout",
+            "provider_unavailable", "provider_uncertain",
+        )
     }
 }
 

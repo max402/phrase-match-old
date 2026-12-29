@@ -963,4 +963,18 @@ struct HistoryViewModelTests {
         await refreshTask?.value
         #expect(!model.listState.isLoading)
     }
+
+    @Test func failedHistoryPageDecodes() throws {
+        let json = Data(#"{"items":[{"id":"9007199254740999","cardId":null,"phrase":"делать из мухи слона","sourceLanguage":null,"lookedUpAt":"2026-12-11T10:07:00.000001Z","outcome":"invalid_request"}],"nextBefore":null}"#.utf8)
+        let page = try WireCoding.makeDecoder().decode(HistoryPage.self, from: json)
+        #expect(page.items.count == 1)
+        #expect(page.items[0].cardId == nil)
+        #expect(page.items[0].outcome == "invalid_request")
+        #expect(page.items[0].sourceLanguage == nil)
+
+        let mismatched = Data(#"{"items":[{"id":"1","cardId":null,"phrase":"x","sourceLanguage":null,"lookedUpAt":"2026-12-11T10:07:00Z","outcome":"completed"}],"nextBefore":null}"#.utf8)
+        #expect(throws: DecodingError.self) {
+            try WireCoding.makeDecoder().decode(HistoryPage.self, from: mismatched)
+        }
+    }
 }

@@ -144,7 +144,12 @@ class GoogleAccountExchange(
      * is stable for that subject; the credential is new on every call and is
      * returned exactly once, here.
      */
-    fun exchangeGoogle(installation: SessionPrincipal, idToken: String, restore: Boolean = false): IssuedSession {
+    fun exchangeGoogle(
+        installation: SessionPrincipal,
+        idToken: String,
+        restore: Boolean = false,
+        deviceOwner: LookupOwnerId? = null,
+    ): IssuedSession {
         val identity = verifier.verify(idToken)
         val nonce = identity.nonce ?: throw GoogleTokenRejectedException("the ID token carries no nonce")
 
@@ -171,6 +176,11 @@ class GoogleAccountExchange(
             // its deletion request is after this instant, and the sign-in is
             // refused as the closed-window 401 at or before it.
             recoveryCutoff = now.minus(RECOVERY_WINDOW),
+            // #399: the signing-in installation's device-token owner, when the
+            // route carried one. The store attaches that owner's unattached
+            // history rows to the account in this transaction; `null` attaches
+            // nothing.
+            deviceOwner = deviceOwner,
         )
         return IssuedSession(accountPrincipalId, credential, expiresAt)
     }
@@ -249,5 +259,6 @@ interface GoogleAccountStore {
         nonceVerifier: String,
         restore: Boolean,
         recoveryCutoff: Instant,
+        deviceOwner: LookupOwnerId? = null,
     ): UUID
 }

@@ -260,17 +260,21 @@ object WireJson {
             else -> null
         }
 
-    /** Decodes an HTTP API error object (the envelopeError code set). The
-     *  optional `jobId` member of the envelope (contract/wire-schemas.mjs
+    /** Decodes an HTTP API error object, validating its code against
+     *  [allowedCodes] — the envelopeError code set by default. The optional
+     *  `jobId` member of the envelope (contract/wire-schemas.mjs
      *  envelopeError) is accepted for code `lookup_in_progress` only — the
      *  active job's id, present when that job belongs to the caller's own
      *  device token — validated as a UUID and not carried further: [ApiError]
      *  stays the three-member shape. Any other code carrying `jobId` is a
-     *  violation. */
-    fun decodeError(text: String): ApiError {
+     *  violation. A caller may widen [allowedCodes] to the history-outcome
+     *  set when the route's refusals can carry codes the shared envelope
+     *  set does not list (the job submit's `rate_limited`, `unauthorized`
+     *  and `idempotency_conflict`). */
+    fun decodeError(text: String, allowedCodes: Set<String> = WireValidation.ENVELOPE_ERROR_CODES): ApiError {
         val payload = json.decodeFromString(EnvelopeErrorPayload.serializer(), text)
         val error = ApiError(payload.code, payload.message, payload.retryable)
-        WireValidation.validateApiError(error, WireValidation.ENVELOPE_ERROR_CODES)
+        WireValidation.validateApiError(error, allowedCodes)
         payload.jobId?.let { jobId ->
             WireValidation.requireOneOf(
                 payload.code,

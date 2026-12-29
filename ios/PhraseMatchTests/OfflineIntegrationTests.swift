@@ -25,8 +25,8 @@ struct OfflineIntegrationTests: FixtureTestSupport {
     /// device is known offline sends nothing at all — the installed offline
     /// fixture's trace stays empty, which is the proof — ends at the vectors'
     /// failure (`failureCode: null`, retryable) beside the scope's snapshot when
-    /// it has one and with no snapshot when it has none, and writes nothing: the
-    /// history rows and the cached card are exactly what the seed left.
+    /// it has one and with no snapshot when it has none, and writes one failure
+    /// row beside the seed: the cached card is exactly what the seed left.
     @Test("A known-offline submission ends at the vectors' failure and reaches no transport")
     func knownOfflineSubmissionsEndAtTheVectorsFailure() async throws {
         await FixtureTransportLease.acquire()
@@ -59,8 +59,16 @@ struct OfflineIntegrationTests: FixtureTestSupport {
                 "the offline hit did not show the device's snapshot")
         #expect(FixtureURLProtocol.trace.isEmpty,
                 "a known-offline submission reached the transport: \(FixtureURLProtocol.trace)")
-        #expect(try await hitStore.deviceHistory().count == 1,
-                "the offline run wrote a history row")
+        // The failure state is on screen before `recordFailure`'s async task writes
+        // its row, so wait for the claimed write before reading the history.
+        if let save = hit.coordinator.pendingCompletionSave { await save.value }
+        let hitHistory = try await hitStore.deviceHistory()
+        #expect(hitHistory.count == 2,
+                "the offline hit wrote \(hitHistory.count) history rows, wanted the seed and one failure row")
+        #expect(hitHistory.filter { $0.cardID == nil }.count == 1,
+                "the offline hit left no failure row beside the seed")
+        #expect(hitHistory.first(where: { $0.cardID == nil })?.outcome == "no_response",
+                "the offline hit's failure row does not carry no_response")
         #expect(try await hitStore.card(phrase: "делать из мухи слона") == published,
                 "the offline run changed the cached card")
 
@@ -82,7 +90,17 @@ struct OfflineIntegrationTests: FixtureTestSupport {
                 "the offline miss invented a snapshot")
         #expect(FixtureURLProtocol.trace.isEmpty,
                 "a known-offline miss reached the transport: \(FixtureURLProtocol.trace)")
-        #expect(try await missStore.deviceHistory().isEmpty, "the offline miss wrote history")
+        // The failure state is on screen before `recordFailure`'s async task writes
+        // its row, so wait for the claimed write before reading the history.
+        if let save = miss.coordinator.pendingCompletionSave { await save.value }
+        let missHistory = try await missStore.deviceHistory()
+        #expect(missHistory.count == 1,
+                "the offline miss wrote \(missHistory.count) history rows, wanted one failure row")
+        #expect(missHistory.first?.cardID == nil, "the offline miss row opens a card")
+        #expect(missHistory.first?.outcome == "no_response",
+                "the offline miss row outcome is \(missHistory.first?.outcome ?? "none")")
+        #expect(missHistory.first?.phrase == "делать из мухи слона",
+                "the offline miss row does not show the submitted phrase")
     }
 
     // MARK: The offline vectors, transport-decided
@@ -134,7 +152,17 @@ struct OfflineIntegrationTests: FixtureTestSupport {
                 "the transport's offline failure is not retryable")
         #expect(coordinator.state.cachedCard == cachedSnapshot(),
                 "the offline failure dropped the device's snapshot")
-        #expect(try await store.deviceHistory().isEmpty, "a failed refresh wrote history")
+        // The failure state is on screen before `recordFailure`'s async task writes
+        // its row, so wait for the claimed write before reading the history.
+        if let save = coordinator.pendingCompletionSave { await save.value }
+        let history = try await store.deviceHistory()
+        #expect(history.count == 1,
+                "the offline failure wrote \(history.count) history rows, wanted one failure row")
+        #expect(history.first?.cardID == nil, "the offline failure row opens a card")
+        #expect(history.first?.outcome == "no_response",
+                "the offline failure row outcome is \(history.first?.outcome ?? "none")")
+        #expect(history.first?.phrase == "делать из мухи слона",
+                "the offline failure row does not show the submitted phrase")
 
         // Nothing replays by itself; only the explicit retry sends again.
         await settle()

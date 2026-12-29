@@ -1244,6 +1244,7 @@ class CardValidationTest {
             CodeCase(ApiErrorCode.PROPOSAL_ALREADY_DECIDED, "proposal_already_decided", 409, false),
             CodeCase(ApiErrorCode.REPORT_ALREADY_DECIDED, "report_already_decided", 409, false),
             CodeCase(ApiErrorCode.SENSE_REMOVED, "sense_removed", 409, false),
+            CodeCase(ApiErrorCode.RATE_LIMITED, "rate_limited", 429, true),
             CodeCase(ApiErrorCode.STALE_REVISION, "stale_revision", 412, false),
             CodeCase(ApiErrorCode.PAYLOAD_TOO_LARGE, "payload_too_large", 413, false),
             CodeCase(ApiErrorCode.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", 415, false),
@@ -1329,13 +1330,17 @@ class CardValidationTest {
             id = "42",
             cardId = "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45",
             phrase = "делать из мухи слона",
-            sourceLanguage = SourceLanguage.RU,
+            sourceLanguage = "ru",
             lookedUpAt = Instant.parse("2026-12-11T09:00:00Z"),
+            outcome = "completed",
         )
         assertThrows(IllegalArgumentException::class.java, { ok.copy(id = "0x2a") }, "a history id is a decimal string")
         assertThrows(IllegalArgumentException::class.java, { ok.copy(cardId = "not-a-uuid") }, "a card id is a UUID string")
         assertThrows(IllegalArgumentException::class.java, { ok.copy(phrase = "") }, "an empty phrase cannot be a history row")
         assertThrows(IllegalArgumentException::class.java, { ok.copy(phrase = "🙂".repeat(161)) }, "161 code points exceed the phrase cap")
+        assertThrows(IllegalArgumentException::class.java, { ok.copy(outcome = "complete") }, "outcome must be in the contract's vocabulary")
+        assertThrows(IllegalArgumentException::class.java, { ok.copy(cardId = null) }, "a completed item must carry its card")
+        assertThrows(IllegalArgumentException::class.java, { ok.copy(outcome = "invalid_request") }, "a refused item must carry no card")
         assertThrows(IllegalArgumentException::class.java, { page.copy(nextBefore = "9007199254740993x") }, "a cursor must be a decimal string")
         assertEquals(HistoryPage(page.items, null), page.copy(nextBefore = null), "null means the end of the log")
     }

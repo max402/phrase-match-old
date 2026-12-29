@@ -207,8 +207,12 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
                     normalizedPhrase = row[jobs.NORMALIZED_PHRASE],
                     // #297: the job's owner is the account it was submitted under
                     // when it carries one, and the device-token owner otherwise —
-                    // the history row takes whichever the job row holds.
-                    principalId = row[jobs.PRINCIPAL_ID] ?: row[jobs.OWNER_ID],
+                    // the history row takes whichever the job row holds. Both
+                    // ids are kept, because #399's device_owner_id is the
+                    // device-token owner exactly when the job carries no
+                    // account principal.
+                    accountPrincipalId = row[jobs.PRINCIPAL_ID],
+                    ownerId = row[jobs.OWNER_ID],
                     submittedAt = row[jobs.CREATED_AT],
                 )
             }
@@ -364,7 +368,10 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
             .set(history.CARD_ID, cardId)
             .set(history.PHRASE, held.submittedPhrase)
             .set(history.SOURCE_LANGUAGE, held.sourceLanguage)
-            .set(history.PRINCIPAL_ID, held.principalId)
+            .set(history.PRINCIPAL_ID, held.accountPrincipalId ?: held.ownerId)
+            // #399: an anonymous job keeps its device identity in
+            // device_owner_id; a signed-in job's row leaves it null.
+            .set(history.DEVICE_OWNER_ID, held.ownerId.takeIf { held.accountPrincipalId == null })
             .set(history.LOOKED_UP_AT, DSL.value(held.submittedAt))
             .set(history.OUTCOME, outcome)
             .execute()
@@ -522,7 +529,8 @@ class JooqJobResultCommit(dataSource: DataSource) : JobResultCommit {
         val submittedPhrase: String,
         val sourceLanguage: String,
         val normalizedPhrase: String,
-        val principalId: UUID,
+        val accountPrincipalId: UUID?,
+        val ownerId: UUID,
         val submittedAt: OffsetDateTime,
     )
 

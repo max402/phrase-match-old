@@ -49,25 +49,49 @@ class JooqPrincipalDataStore(dataSource: DataSource) : PrincipalDataStore {
 
     private val accounts = GoogleAccounts.GOOGLE_ACCOUNTS
 
-    override fun pageHistory(owner: LookupOwnerId, limit: Int, before: Long?): HistoryPage {
+    override fun pageHistory(owner: LookupOwnerId, limit: Int, before: Long?): HistoryPage =
+        pageWithPredicate(
+            limit,
+            before,
+            history.PRINCIPAL_ID.eq(owner.value).and(visibleCardFilter()),
+        )
+
+    /**
+     * #399: the device owner's unattached rows only — `device_owner_id` and
+     * `principal_id` both the owner id, so sign-in attachment has not moved
+     * the row to an account. Same cursor, limit and card filter as
+     * [pageHistory].
+     */
+    override fun pageAnonymousHistory(deviceOwner: LookupOwnerId, limit: Int, before: Long?): HistoryPage =
+        pageWithPredicate(
+            limit,
+            before,
+            history.DEVICE_OWNER_ID.eq(deviceOwner.value)
+                .and(history.PRINCIPAL_ID.eq(deviceOwner.value))
+                .and(visibleCardFilter()),
+        )
+
+    /**
+     * One page under [predicate]: owner filtering first, so the cursor and
+     * the limit below only ever narrow the selected rows, never the shared
+     * table. The card filter keeps a cardless row only when it is not a
+     * `completed` attempt — a completed row whose card was deleted stays
+     * hidden, while a refused attempt's cardless row is exactly what the
+     * page is for.
+     */
+    private fun pageWithPredicate(limit: Int, before: Long?, predicate: org.jooq.Condition): HistoryPage {
         require(limit in CardLibrary.MIN_HISTORY_LIMIT..CardLibrary.MAX_HISTORY_LIMIT) {
             "history limit must be ${CardLibrary.MIN_HISTORY_LIMIT}-${CardLibrary.MAX_HISTORY_LIMIT}, got $limit"
         }
         require(before == null || before >= 0) { "history cursor must not be negative, got $before" }
 
-        // Owner filtering first: the cursor and the limit below only ever
-        // narrow this owner's rows, never the shared table. The
-        // CARD_ID.isNotNull filter skips a failed job's cardless row, which
-        // this reader cannot represent yet — #318 removes it when
-        // HistoryItem.cardId becomes nullable.
-        val ownerPredicate = history.PRINCIPAL_ID.eq(owner.value).and(history.CARD_ID.isNotNull)
-        val scoped = before?.let { cursor -> ownerPredicate.and(history.ID.lt(cursor)) } ?: ownerPredicate
+        val scoped = before?.let { cursor -> predicate.and(history.ID.lt(cursor)) } ?: predicate
 
         // One row past the page decides "another page exists" without a second
         // query, and that extra row is this owner's too — the existence check
-        // counts only rows the owner predicate already selected.
+        // counts only rows the predicate already selected.
         val fetched = dsl
-            .select(history.ID, history.CARD_ID, history.PHRASE, history.SOURCE_LANGUAGE, history.LOOKED_UP_AT)
+            .select(history.ID, history.CARD_ID, history.PHRASE, history.SOURCE_LANGUAGE, history.LOOKED_UP_AT, history.OUTCOME)
             .from(history)
             .where(scoped)
             .orderBy(history.ID.desc())
@@ -77,15 +101,20 @@ class JooqPrincipalDataStore(dataSource: DataSource) : PrincipalDataStore {
         val items = fetched.take(limit).map { row ->
             HistoryItem(
                 id = row[history.ID].toString(),
-                cardId = row[history.CARD_ID].toString(),
+                cardId = row[history.CARD_ID]?.toString(),
                 phrase = row[history.PHRASE],
-                sourceLanguage = sourceLanguageOf(row[history.SOURCE_LANGUAGE]),
+                sourceLanguage = row[history.SOURCE_LANGUAGE],
                 lookedUpAt = row.get(history.LOOKED_UP_AT, Instant::class.java),
+                outcome = row[history.OUTCOME],
             )
         }
         val nextBefore = if (fetched.size > limit) items.last().id else null
         return HistoryPage(items, nextBefore)
     }
+
+    /** A row is visible unless it is a completed attempt whose card is gone. */
+    private fun visibleCardFilter() =
+        history.CARD_ID.isNotNull.or(history.OUTCOME.ne(COMPLETED_OUTCOME))
 
     override fun recordLookup(
         owner: LookupOwnerId,
@@ -99,6 +128,11 @@ class JooqPrincipalDataStore(dataSource: DataSource) : PrincipalDataStore {
             .set(history.PHRASE, phrase)
             .set(history.SOURCE_LANGUAGE, sourceLanguage.wireValue)
             .set(history.PRINCIPAL_ID, owner.value)
+            // #399: a version 8 owner is a device token, so the row keeps its
+            // device identity in device_owner_id; an account principal's row
+            // leaves it null. The version nibble is the same distinction the
+            // legacy readers use.
+            .set(history.DEVICE_OWNER_ID, owner.value.takeIf { it.version() == 8 })
             // Microseconds before the write: timestamptz keeps microseconds,
             // so the stored value and the read-back value are equal.
             .set(history.LOOKED_UP_AT, lookedUpAt.truncatedTo(ChronoUnit.MICROS).atOffset(ZoneOffset.UTC))
@@ -148,7 +182,8 @@ class JooqPrincipalDataStore(dataSource: DataSource) : PrincipalDataStore {
                 ?: error("stored preferences carry unknown target language \"$wireValue\"")
         }
 
-    private fun sourceLanguageOf(wireValue: String): SourceLanguage =
-        SourceLanguage.entries.firstOrNull { it.wireValue == wireValue }
-            ?: error("stored history row carries unknown source language \"$wireValue\"")
+    private companion object {
+        /** §3's outcome for a job that resolved a card: the column's own default. */
+        private const val COMPLETED_OUTCOME = "completed"
+    }
 }

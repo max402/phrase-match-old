@@ -519,12 +519,13 @@ final class HistoryView: NSView {
               renderedItems.indices.contains(index)
         else { return }
         let item = renderedItems[index]
-        displayedCardID = item.cardId
+        guard let cardID = item.cardId else { return }
+        displayedCardID = cardID
         // The card page header names the reopened submission: the phrase as
         // submitted (plan §3) and its local display time.
         cardHeaderLabel.stringValue =
             "\(item.phrase) — \(dateFormatter.string(from: item.lookedUpAt))"
-        historyViewModel.select(cardID: item.cardId)
+        historyViewModel.select(cardID: cardID)
     }
 
     // MARK: - Rendering
@@ -727,7 +728,10 @@ final class HistoryView: NSView {
         phrase.translatesAutoresizingMaskIntoConstraints = false
 
         let timeText = dateFormatter.string(from: item.lookedUpAt)
-        let time = PassthroughLabel(labelWithString: timeText)
+        let displayTime = item.cardId == nil
+            ? "\(timeText) · Failed: \(item.outcome)"
+            : timeText
+        let time = PassthroughLabel(labelWithString: displayTime)
         time.font = NSFont.systemFont(ofSize: 10)
         time.textColor = .secondaryLabelColor
         time.translatesAutoresizingMaskIntoConstraints = false
@@ -751,8 +755,11 @@ final class HistoryView: NSView {
         ])
 
         // VoiceOver reads the row as one button naming the submission;
-        // the button's (empty) title would announce nothing.
-        row.setAccessibilityLabel("\(item.phrase) — looked up \(timeText)")
+        // the button's (empty) title would announce nothing. A failed row
+        // announces the failed text as well.
+        row.setAccessibilityLabel(item.cardId == nil
+            ? "\(item.phrase) — looked up \(displayTime)"
+            : "\(item.phrase) — looked up \(timeText)")
         return row
     }
 }

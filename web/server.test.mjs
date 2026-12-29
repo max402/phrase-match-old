@@ -40,6 +40,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  HISTORY_ROUTE,
+  LOOKUP_JOBS_ROUTE,
   LOOKUP_ROUTE,
   MAX_REQUEST_BYTES,
   STATIC_ROUTES,
@@ -54,6 +56,21 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 /** The shared wire fixture the mock upstream replays for its default case. */
 const GENERATED_SSE = readFileSync(
   path.resolve(here, "..", "contract", "fixtures", "wire", "generated.sse"),
+  "utf8"
+);
+
+/** The jobs fixture the mock upstream answers a submit with (#398), and the
+ *  events stream its events route replays, accepted naming that job. */
+const JOB_SUBMIT = JSON.parse(
+  readFileSync(path.resolve(here, "..", "contract", "fixtures", "mvp", "job-submit.json"), "utf8")
+);
+const JOB_ID = JOB_SUBMIT.jobId;
+
+const HISTORY_PAGE = JSON.parse(
+  readFileSync(path.resolve(here, "..", "contract", "fixtures", "wire", "history-page.json"), "utf8")
+);
+const JOB_GENERATED_SSE = readFileSync(
+  path.resolve(here, "..", "contract", "fixtures", "mvp", "job-generated.sse"),
   "utf8"
 );
 
@@ -182,7 +199,7 @@ function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
         // A non-JSON body is recorded as null; routing falls through.
       }
       const isLookupPost = req.method === "POST" && pathname === LOOKUP_ROUTE;
-      requests.push({ method: req.method, pathname, headers: req.headers, phrase, body });
+      requests.push({ method: req.method, url: req.url, pathname, headers: req.headers, phrase, body });
       if (isLookupPost) lookupPosts += 1;
       onRequest?.({ method: req.method, pathname, phrase, lookupPosts });
 
@@ -195,8 +212,28 @@ function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
         res.end(text);
       };
 
+      if (req.method === "GET" && pathname === "/api/v1/history") {
+        json(200, HISTORY_PAGE);
+        return;
+      }
       if (req.method === "GET" && pathname === "/health") {
         json(200, { status: "ok" });
+        return;
+      }
+      // The lookup-job routes (#398): a submit answers the fixture's 201
+      // job, and the events route replays the fixture's generated job
+      // stream, so a forwarded jobs lookup is visible in `requests` with
+      // its headers and resolves end to end through the proxy.
+      if (req.method === "POST" && pathname === LOOKUP_JOBS_ROUTE) {
+        json(201, JOB_SUBMIT);
+        return;
+      }
+      if (req.method === "GET" && new RegExp(`^${LOOKUP_JOBS_ROUTE}/[^/]+/events$`).test(pathname)) {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-store",
+        });
+        res.end(JOB_GENERATED_SSE);
         return;
       }
       // The session routes (#314): any listed session path answers an
@@ -432,10 +469,14 @@ function postWithoutHost(port, body) {
 }
 
 
-/** The real lookup client aimed at a running companion proxy. */
+/** The real lookup client aimed at a running companion proxy, pinned to
+ *  the legacy stream transport the proxy tests exercise (#398): the page
+ *  wiring asks for jobs, but the mock's hold and redirect phrase routing
+ *  is stream-shaped, and these tests are about the proxy, not the page's
+ *  transport. */
 function proxiedLookup(proxyPort) {
   const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init);
-  return (phrase, options) => lookup(phrase, { ...options, fetchImpl });
+  return (phrase, options) => lookup(phrase, { ...options, transport: "stream", fetchImpl });
 }
 
 // --- test doubles for the session and page-wiring tests ------------------------
@@ -867,6 +908,107 @@ if (process.argv.includes("--serve-mock")) {
         assert.equal(mock.requests.length, 1);
         assert.equal(mock.requests[0].headers.authorization, undefined);
         assert.equal(mock.requests[0].headers["x-device-token"], undefined);
+      });
+    });
+  });
+
+  describe("companion proxy: lookup-job routes (#398)", () => {
+    it("forwards the two lookup job routes with their headers", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init);
+        const result = await lookup("делать из мухи слона", {
+          transport: "jobs",
+          deviceToken: "d".repeat(64),
+          accountCredential: "acct-1",
+          fetchImpl,
+        });
+        assert.equal(result.servedFrom, "generated", "the jobs stream resolves through the proxy");
+
+        assert.equal(mock.requests.length, 2, "the submit and the events GET, nothing else");
+        const [submit, events] = mock.requests;
+        assert.deepEqual([submit.method, submit.pathname], ["POST", LOOKUP_JOBS_ROUTE]);
+        assert.equal(submit.headers.authorization, "Bearer " + "d".repeat(64));
+        assert.match(submit.headers["idempotency-key"], /^[0-9a-f-]{36}$/);
+        assert.equal(submit.headers["x-session-credential"], "acct-1", "the account header rides the submit");
+        assert.equal(submit.phrase, "делать из мухи слона");
+        assert.deepEqual([events.method, events.pathname], ["GET", `${LOOKUP_JOBS_ROUTE}/${JOB_ID}/events`]);
+        assert.equal(events.headers.authorization, "Bearer " + "d".repeat(64));
+        assert.equal(events.headers["x-session-credential"], undefined, "the account header never rides the events call");
+        assert.equal(events.headers["idempotency-key"], undefined);
+      });
+    });
+
+    it("refuses wrong methods and non-UUID or status job paths here, never upstream", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        assert.equal((await rawRequest(proxyPort, { pathname: LOOKUP_JOBS_ROUTE })).status, 405, "GET the submit route");
+        assert.equal(
+          (await rawRequest(proxyPort, { method: "POST", pathname: `${LOOKUP_JOBS_ROUTE}/${JOB_ID}/events`, body: "{}" })).status,
+          405,
+          "POST the events route"
+        );
+        assert.equal(
+          (await rawRequest(proxyPort, { pathname: `${LOOKUP_JOBS_ROUTE}/not-a-uuid/events` })).status,
+          404,
+          "a non-UUID job id is not an events route"
+        );
+        assert.equal(
+          (await rawRequest(proxyPort, { pathname: `${LOOKUP_JOBS_ROUTE}/${JOB_ID}` })).status,
+          404,
+          "the status route is not forwarded"
+        );
+        assert.equal(
+          (await rawRequest(proxyPort, { pathname: `${LOOKUP_JOBS_ROUTE}/${JOB_ID}/events/extra` })).status,
+          404,
+          "a deeper path is not an events route"
+        );
+        // None of the above reached the upstream.
+        assert.deepEqual(mock.requests, []);
+      });
+    });
+
+    it("serves /device-token.mjs", async () => {
+      await withProxy(async ({ proxyPort }) => {
+        const res = await rawRequest(proxyPort, { pathname: "/device-token.mjs" });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers["content-type"], "text/javascript; charset=utf-8");
+        assert.ok(res.body.includes("getDeviceToken"));
+      });
+    });
+  });
+
+  describe("companion proxy: history route (feature 3)", () => {
+    it("forwards GET /api/v1/history with Authorization and its query", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        const res = await rawRequest(proxyPort, {
+          pathname: `${HISTORY_ROUTE}?limit=20&before=7&extra=ignored`,
+          headers: { authorization: "Bearer acct-9", accept: "application/json", "x-device-token": "must-not-forward" },
+        });
+        assert.equal(res.status, 200);
+        assert.equal(JSON.parse(res.body).items.length, 2);
+        assert.equal(mock.requests.length, 1);
+        const [request] = mock.requests;
+        assert.equal(request.method, "GET");
+        assert.equal(request.url, `${HISTORY_ROUTE}?limit=20&before=7`, "only limit and before are forwarded");
+        assert.equal(request.headers.authorization, "Bearer acct-9");
+        assert.equal(request.headers.accept, "application/json");
+        assert.equal(request.headers["x-device-token"], undefined);
+      });
+    });
+
+    it("serves /history.mjs", async () => {
+      await withProxy(async ({ proxyPort }) => {
+        const res = await rawRequest(proxyPort, { pathname: "/history.mjs" });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers["content-type"], "text/javascript; charset=utf-8");
+        assert.ok(res.body.includes("HISTORY_KEY"));
+      });
+    });
+
+    it("refuses non-GET history requests here, never upstream", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        assert.equal((await rawRequest(proxyPort, { method: "POST", pathname: HISTORY_ROUTE, body: "" })).status, 405);
+        assert.equal((await rawRequest(proxyPort, { method: "DELETE", pathname: HISTORY_ROUTE })).status, 405);
+        assert.deepEqual(mock.requests, []);
       });
     });
   });

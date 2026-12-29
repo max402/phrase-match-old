@@ -554,6 +554,11 @@ final class IOSAccountSession {
     /// attempt starts, exactly as Android's view model clears `failed`.
     private(set) var hasFailed = false
 
+    /// Called, awaited, after a successful sign-in has written the account
+    /// session — for example to drop cached server history that belongs to
+    /// a previous sign-in state.
+    var onSignedIn: (@MainActor () async -> Void)?
+
     /// True only for a stored, unexpired session that belongs to an account:
     /// the signed-in state the Settings screen announces, and nothing an
     /// anonymous credential can reach.
@@ -584,12 +589,38 @@ final class IOSAccountSession {
     ///   means the store or the environment is broken, and the caller treats a
     ///   nil owner as the section's disabled state.
     static func make(backendKey: String,
-                     store: any IOSAccountSessionStore = KeychainAccountSessionStore())
+                     store: any IOSAccountSessionStore = KeychainAccountSessionStore(),
+                     deviceToken: DeviceTokenProvider? = nil)
         throws -> IOSAccountSession {
         let configuration = try BackendSession.productionConfiguration(backendKey)
         return IOSAccountSession(backendKey: backendKey,
-                                 identityClient: try IdentityClient(configuration: configuration),
+                                 identityClient: try IdentityClient(configuration: configuration,
+                                                                     deviceToken: deviceToken),
                                  store: store)
+    }
+
+    /// The credential of a live *account* session, or nil — with no
+    /// anonymous fallback and no request (ticket #398). A stored anonymous
+    /// session and an expired account session both answer nil; a thrown
+    /// store read also answers nil, so a transient Keychain error submits
+    /// the lookup anonymously instead of failing it.
+    func accountCredential() -> String? {
+        guard let stored = try? store.read(backendKey: backendKey) else { return nil }
+        storedSession = stored
+        guard stored.isAccount, isLive(stored) else { return nil }
+        return stored.credential
+    }
+
+    /// Drop the stored session, but only when `credential` is the one
+    /// stored (ticket #398): a 401 on a submit that presented a stale
+    /// credential must not clear a newer session stored since. A matching
+    /// credential clears the store and the in-memory session; any other
+    /// value changes nothing.
+    func invalidate(credential: String) {
+        guard let stored = try? store.read(backendKey: backendKey),
+              stored.credential == credential else { return }
+        try? store.clear(backendKey: backendKey)
+        storedSession = nil
     }
 
     /// The ticket's interface entry point: sign in over the production
@@ -638,6 +669,7 @@ final class IOSAccountSession {
                                            isAccount: true)
             try store.write(backendKey: backendKey, session: account)
             storedSession = account
+            await onSignedIn?()
         } catch is CancellationError {
             // The task was abandoned: not a failure, nothing to show.
         } catch let error as GoogleIdTokenProvider.ProviderError where error == .cancelled {

@@ -135,6 +135,7 @@ class AccountViewModel(
         try {
             account.signIn { nonce -> idTokenProvider.idToken(activityContext, nonce) }
             _state.update { it.copy(inProgress = false, failed = false) }
+            clearServerHistoryQuietly()
             emitLog("sign-in completed")
         } catch (cancelled: GoogleSignInCancelled) {
             // The user closed the sheet: not a failure, nothing to show.
@@ -174,6 +175,7 @@ class AccountViewModel(
             try {
                 account.restore(pending)
                 _state.update { it.copy(inProgress = false) }
+                clearServerHistoryQuietly()
                 emitLog("restore completed")
             } catch (cancellation: CancellationException) {
                 _state.update { it.copy(inProgress = false) }
@@ -261,6 +263,18 @@ class AccountViewModel(
             // The class only: a message could carry a credential.
             _state.update { it.copy(inProgress = false, failed = true) }
             emitLog("account deletion failed: ${failure.javaClass.simpleName}")
+        }
+    }
+
+    /** Clear the cached server history after a successful sign-in or restore
+     *  (feature 3, rule 8). A store failure does not mark the sign-in failed. */
+    private suspend fun clearServerHistoryQuietly() {
+        try {
+            cardStore.clearServerHistory()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            emitLog("server history clear refused -> storage")
         }
     }
 
