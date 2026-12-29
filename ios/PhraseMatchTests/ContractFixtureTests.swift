@@ -528,7 +528,10 @@ struct ContractFixtureTests: FixtureTestSupport {
         // history rows, and which card the phrase's key points at. The vector's
         // deviceHistoryWrites counts completion writes; a scenario that ends in
         // a finished failure additionally writes one failure row, while a
-        // cancelled or superseded run writes nothing.
+        // cancelled or superseded run writes nothing. The terminal state is
+        // published before the claimed write's async task lands it, so wait
+        // for that write before reading either counter.
+        if let save = coordinator.pendingCompletionSave { await save.value }
         let history = try await store.deviceHistory()
         let endsInFailure = scenario.states.last == "failed"
         #expect(history.count == scenario.deviceHistoryWrites + (endsInFailure ? 1 : 0),

@@ -59,6 +59,9 @@ struct OfflineIntegrationTests: FixtureTestSupport {
                 "the offline hit did not show the device's snapshot")
         #expect(FixtureURLProtocol.trace.isEmpty,
                 "a known-offline submission reached the transport: \(FixtureURLProtocol.trace)")
+        // The failure state is on screen before `recordFailure`'s async task writes
+        // its row, so wait for the claimed write before reading the history.
+        if let save = hit.coordinator.pendingCompletionSave { await save.value }
         let hitHistory = try await hitStore.deviceHistory()
         #expect(hitHistory.count == 2,
                 "the offline hit wrote \(hitHistory.count) history rows, wanted the seed and one failure row")
@@ -87,6 +90,9 @@ struct OfflineIntegrationTests: FixtureTestSupport {
                 "the offline miss invented a snapshot")
         #expect(FixtureURLProtocol.trace.isEmpty,
                 "a known-offline miss reached the transport: \(FixtureURLProtocol.trace)")
+        // The failure state is on screen before `recordFailure`'s async task writes
+        // its row, so wait for the claimed write before reading the history.
+        if let save = miss.coordinator.pendingCompletionSave { await save.value }
         let missHistory = try await missStore.deviceHistory()
         #expect(missHistory.count == 1,
                 "the offline miss wrote \(missHistory.count) history rows, wanted one failure row")
@@ -146,6 +152,9 @@ struct OfflineIntegrationTests: FixtureTestSupport {
                 "the transport's offline failure is not retryable")
         #expect(coordinator.state.cachedCard == cachedSnapshot(),
                 "the offline failure dropped the device's snapshot")
+        // The failure state is on screen before `recordFailure`'s async task writes
+        // its row, so wait for the claimed write before reading the history.
+        if let save = coordinator.pendingCompletionSave { await save.value }
         let history = try await store.deviceHistory()
         #expect(history.count == 1,
                 "the offline failure wrote \(history.count) history rows, wanted one failure row")

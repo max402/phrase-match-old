@@ -1437,6 +1437,9 @@ struct ShareViewControllerTests {
         try await waitUntil("the cached card beside an offline failure") {
             flow.coordinator.state.failure == .offline && flow.coordinator.state.cachedCard == seed
         }
+        // The failure state is on screen before `recordFailure`'s async task writes
+        // its row, so wait for the claimed write before reading the history.
+        if let save = flow.coordinator.pendingCompletionSave { await save.value }
 
         let shown = ShareLookupView(initialPhrase: sharedPhrase,
                                     coordinator: flow.coordinator,
@@ -1537,6 +1540,10 @@ struct ShareViewControllerTests {
         #expect(failureStrings.contains("failure.message"), "the backend's message is what the writer reads")
         #expect(!failureStrings.contains("lookup.retry"),
                 "a non-retryable refusal offers no retry — the fixture says retryable: false")
+
+        // The failure state is on screen before `recordFailure`'s async task writes
+        // its row, so wait for the claimed write before reading the history.
+        if let save = failedFlow.coordinator.pendingCompletionSave { await save.value }
 
         let app = try makeAppStore(storage: failingStorage, backendKey: failedFlow.session.backendKey)
         let failedHistory = try await app.deviceHistory()

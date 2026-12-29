@@ -639,6 +639,9 @@ struct LookupCoordinatorTests {
             #expect(failure.retryable == scenario.retryable,
                     "scenario \(scenario.id) reported retryable \(String(describing: failure.retryable)), wanted \(String(describing: scenario.retryable))")
 
+            // The terminal state is published before the claimed write's async
+            // task lands it, so wait for that write before scoring the counters.
+            if let save = harness.coordinator.pendingCompletionSave { await save.value }
             #expect(harness.store.cacheWrites == scenario.cacheWrites,
                     "scenario \(scenario.id) wrote \(harness.store.cacheWrites) cache snapshots, wanted \(scenario.cacheWrites)")
             #expect(harness.store.historyWrites == scenario.deviceHistoryWrites,
