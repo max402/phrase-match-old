@@ -237,6 +237,10 @@ final class LookupCoordinator {
             // Refused input sends nothing and reads nothing: there is no phrase
             // to look up (AC2). The retired request above is what carries the
             // "and it cannot come back later" half of this branch.
+            if !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               phrase.unicodeScalars.count <= PhraseKey.maximumCodePoints {
+                recordFailure(phrase: phrase, outcome: "invalid_request")
+            }
             publish(LookupScreenState(lookup: .failed(Self.invalidInputFailure),
                                       cachedCard: nil, failure: .invalidInput,
                                       isRefreshing: false))
@@ -429,6 +433,9 @@ final class LookupCoordinator {
         guard activeRequestID == id, !Task.isCancelled, !terminalSeen else { return }
         terminalSeen = true
         isStreamMirrored = false
+        if let phrase = savedPhrase {
+            recordFailure(phrase: phrase, outcome: "no_response")
+        }
         emitLog(snapshot == nil ? "lookup offline -> no snapshot" : "lookup offline -> snapshot")
         publish(LookupScreenState(lookup: .failed(Self.offlineFailure), cachedCard: snapshot,
                                   failure: .offline, isRefreshing: false))
@@ -552,6 +559,28 @@ final class LookupCoordinator {
                                       cachedCard: state.cachedCard,
                                       failure: MobileFailure(lookupFailure),
                                       isRefreshing: false))
+            if let phrase = savedPhrase {
+                recordFailure(phrase: phrase,
+                              outcome: HistoryOutcome.local(lookupFailure.code))
+            }
+        }
+    }
+
+    /// Record one failed lookup, once, on the completion task so an owner
+    /// that waits on `pendingCompletionSave` (the Share extension) waits
+    /// for this write too. A write failure is only logged.
+    private func recordFailure(phrase: String, outcome: String) {
+        completionSaves += 1
+        let saveCount = completionSaves
+        completionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.completionSaves == saveCount { self.completionTask = nil } }
+            do {
+                try await self.store.recordFailure(phrase: phrase, outcome: outcome,
+                                                   at: Date())
+            } catch {
+                self.emitLog("failure save failed -> storage")
+            }
         }
     }
 

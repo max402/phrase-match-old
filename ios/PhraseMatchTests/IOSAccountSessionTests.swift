@@ -80,6 +80,24 @@ struct IOSAccountSessionTests {
     /// answers with. The provider is handed the server's nonce, every request
     /// rides the session's credential, and the stored session is the signed-in
     /// state.
+    @Test func successfulSignInReportsOnce() async throws {
+        IdentityStubProtocol.reset(answers: [
+            "/api/v1/sessions/anonymous": (201, Self.sessionJSON(
+                principalId: "principal-anon", credential: "anon-credential")),
+            "/api/v1/sessions/google/nonce": (201, Self.json([
+                "nonce": "nonce-1", "expiresAt": Self.futureExpiry])),
+            "/api/v1/sessions/google": (201, Self.sessionJSON(
+                principalId: "principal-account", credential: "account-credential")),
+        ])
+        let store = InMemoryAccountSessionStore()
+        let account = try makeAccountSession(store: store)
+        var reports = 0
+        account.onSignedIn = { reports += 1 }
+        await account.signIn(idTokenProvider: FakeIdTokenProvider())
+        #expect(reports == 1)
+        #expect(account.isSignedIn)
+    }
+
     @Test("AC1 the fake exchange completes and stores the account session")
     func signInStoresTheAccountCredential() async throws {
         IdentityStubProtocol.reset(answers: [

@@ -21,7 +21,8 @@ import Foundation
 /// the list is re-read.
 struct DeviceHistoryEntry: Sendable, Equatable, Identifiable {
     let id: UUID
-    let cardID: UUID
+    let cardID: UUID?
     let phrase: String
     let completedAt: Date
+    let outcome: String
 }

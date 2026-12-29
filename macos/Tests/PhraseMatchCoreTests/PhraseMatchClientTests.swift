@@ -1116,6 +1116,37 @@ func makeFittingContent() -> CardContent {
         }
     }
 
+    @Test func historySendsTheAccountCredential() async throws {
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 200,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data(#"{"items":[],"nextBefore":null}"#.utf8))
+        }
+        let client = try makeClient(accountCredential: { "acct-1" })
+        _ = try await client.fetchHistory(limit: 20)
+        #expect(MockURLProtocol.recordedRequests.first?.value(
+            forHTTPHeaderField: "Authorization") == "Bearer acct-1")
+        #expect(MockURLProtocol.recordedRequests.first?.url?.path == "/api/v1/history")
+    }
+
+    @Test func rejectedHistoryCredentialIsReportedOnce() async throws {
+        MockURLProtocol.handler = { _, proto in
+            proto.respond(status: 401,
+                          headers: ["Content-Type": "application/json"],
+                          body: Data(#"{"code":"unauthorized","message":"no","retryable":false}"#.utf8))
+        }
+        let rejections = RejectionBox()
+        let client = try makeClient(accountCredential: { "acct-1" },
+                                    onAccountRejected: { rejections.record($0) })
+        do {
+            _ = try await client.fetchHistory(limit: 20)
+            Issue.record("expected http error")
+        } catch PhraseMatchClientError.http(let status, _) {
+            #expect(status == 401)
+        }
+        #expect(rejections.all == ["acct-1"])
+    }
+
     // MARK: Card PUT
 
     /// The PUT sends the complete content and the exact strong

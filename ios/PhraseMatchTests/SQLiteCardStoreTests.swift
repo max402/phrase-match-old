@@ -183,7 +183,8 @@ struct SQLiteCardStoreTests {
             let lowercaseSnapshot = try await reopened.card(id: lowercaseID)
             #expect(lowercaseSnapshot == lowercase, "and so does the second, at its own revision")
             for entry in history {
-                let opened = try await reopened.card(id: entry.cardID)
+                let cardID = try #require(entry.cardID)
+                let opened = try await reopened.card(id: cardID)
                 #expect(opened != nil, "no submission is recorded for a card with no snapshot")
             }
 
@@ -765,8 +766,8 @@ struct SQLiteCardStoreTests {
 
     // MARK: - Schema initialization
 
-    @Test("A fresh install reaches schema version 2 and reopening runs no further step")
-    func freshInstallReachesVersionTwo() async throws {
+    @Test("A fresh install reaches schema version 3 and reopening runs no further step")
+    func freshInstallReachesVersionThree() async throws {
         try await withDatabaseURL { url in
             try await withStore(at: url) { store in
                 try await store.upsert(cardEnvelope(id: UUID(), revision: 3, sourcePhrase: "ЁЖ"))
@@ -777,7 +778,7 @@ struct SQLiteCardStoreTests {
 
             let raw = try RawConnection(url: url)
             let version = try raw.int64("PRAGMA user_version;")
-            #expect(version == 2, "a fresh install is at the version this build knows")
+            #expect(version == 3, "a fresh install is at the version this build knows")
             let tables = try raw.int64("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table';")
             #expect(tables == 4, "cards, card_phrase_keys, device_history and server_history")
 
@@ -794,7 +795,7 @@ struct SQLiteCardStoreTests {
                 #expect(settings.journalMode == "wal")
             }
             let versionAfterReopen = try raw.int64("PRAGMA user_version;")
-            #expect(versionAfterReopen == 2)
+            #expect(versionAfterReopen == 3)
             let tablesAfterReopen = try raw.int64(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table';")
             #expect(tablesAfterReopen == 4, "the current file ran no further step")
@@ -831,14 +832,14 @@ struct SQLiteCardStoreTests {
 
             // And the file is still openable by a build that knows the schema:
             // with the impostor table gone, the same step applies cleanly, and
-            // the version-2 step that follows it lands in the same open.
+            // the version-2 and version-3 steps that follow it land in the same open.
             try blocking.run("DROP TABLE cards;")
             try await withStore(at: url) { store in
                 let history = try await store.deviceHistory()
                 #expect(history.isEmpty)
             }
             let versionAfterRepair = try raw.int64("PRAGMA user_version;")
-            #expect(versionAfterRepair == 2)
+            #expect(versionAfterRepair == 3)
         }
     }
 
@@ -864,7 +865,7 @@ struct SQLiteCardStoreTests {
 
             let raw = try RawConnection(url: url)
             let versionBeforeReplay = try raw.int64("PRAGMA user_version;")
-            #expect(versionBeforeReplay == 2)
+            #expect(versionBeforeReplay == 3)
             // The version record goes missing while every table and row stays.
             try raw.run("PRAGMA user_version = 0;")
 
@@ -874,17 +875,19 @@ struct SQLiteCardStoreTests {
                 let history = try await store.deviceHistory()
                 #expect(history.count == 1, "or the submission")
                 let serverRows = try await store.serverHistory()
-                #expect(serverRows.count == 1, "or the server row")
+                // The version-3 step drops and recreates the server-history
+                // cache, so a full replay from version 0 empties it.
+                #expect(serverRows.isEmpty, "the version-3 step drops the cached server history")
             }
 
             let versionAfterReplay = try raw.int64("PRAGMA user_version;")
-            #expect(versionAfterReplay == 2, "the version is recorded again")
+            #expect(versionAfterReplay == 3, "the version is recorded again")
             let snapshotRows = try raw.int64("SELECT COUNT(*) FROM cards;")
             #expect(snapshotRows == 2, "the replay added no snapshot")
             let keyRows = try raw.int64("SELECT COUNT(*) FROM card_phrase_keys;")
             #expect(keyRows == 2, "or no phrase key: still one per normalized phrase")
             let serverHistoryRows = try raw.int64("SELECT COUNT(*) FROM server_history;")
-            #expect(serverHistoryRows == 1, "or a duplicated server row")
+            #expect(serverHistoryRows == 0, "the version-3 step recreated the cache empty")
         }
     }
 
@@ -946,13 +949,13 @@ struct SQLiteCardStoreTests {
             let snapshotRows = try raw.int64("SELECT COUNT(*) FROM cards;")
             #expect(snapshotRows == 0, "no snapshot was needed for the server row")
             let version = try raw.int64("PRAGMA user_version;")
-            #expect(version == 2, "the fresh install is at the version that has the table")
+            #expect(version == 3, "the fresh install is at the version that has the table")
         }
     }
 
     /// AC1, the upgrade half: a file left by a version-1 build — the three
     /// original tables and a device submission in them — is brought to version
-    /// 2 in place, keeps every row it already had, and then supports server
+    /// 3 in place, keeps every row it already had, and then supports server
     /// history exactly like a fresh install.
     @Test("A version-1 database upgrades to server history and keeps its rows")
     func versionOneDatabaseUpgradesToServerHistory() async throws {
@@ -998,12 +1001,13 @@ struct SQLiteCardStoreTests {
                 + "'\(legacyCardID.uuidString)', 'старое', "
                 + "\(legacyCompletedAt.timeIntervalSinceReferenceDate), 1);")
 
-            // Opening the upgraded file runs the version-2 step in place.
+            // Opening the upgraded file runs the version-2 and version-3 steps in place.
             try await withStore(at: url) { store in
                 let legacyHistory = try await store.deviceHistory()
                 #expect(legacyHistory.count == 1, "the version-1 row survived the upgrade")
                 #expect(legacyHistory[0].cardID == legacyCardID)
                 #expect(legacyHistory[0].completedAt == legacyCompletedAt)
+                #expect(legacyHistory[0].outcome == "completed")
 
                 try await store.mergeServerHistory(HistoryPage(
                     items: [serverItem(id: "5", cardId: UUID(), phrase: "всё")],
@@ -1014,11 +1018,64 @@ struct SQLiteCardStoreTests {
 
             let raw = try RawConnection(url: url)
             let version = try raw.int64("PRAGMA user_version;")
-            #expect(version == 2, "the upgrade recorded version 2")
+            #expect(version == 3, "the upgrade recorded version 3")
             let deviceHistoryRows = try raw.int64("SELECT COUNT(*) FROM device_history;")
             #expect(deviceHistoryRows == 1, "the upgrade added no device row")
             let serverHistoryRows = try raw.int64("SELECT COUNT(*) FROM server_history;")
             #expect(serverHistoryRows == 1, "one server row from the merge")
+        }
+    }
+
+    @Test("A version-2 database upgrades to version 3 keeping its device row as completed")
+    func versionTwoRowsSurviveTheUpgradeToThree() async throws {
+        try await withDatabaseURL { url in
+            let v2 = try RawConnection(url: url)
+            try v2.run("""
+                CREATE TABLE cards (
+                    backend_key TEXT NOT NULL, card_id TEXT NOT NULL,
+                    normalized_phrase TEXT NOT NULL, revision INTEGER NOT NULL,
+                    card_json TEXT NOT NULL, PRIMARY KEY (backend_key, card_id));
+                """)
+            try v2.run("""
+                CREATE TABLE card_phrase_keys (
+                    backend_key TEXT NOT NULL, normalized_phrase TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    PRIMARY KEY (backend_key, normalized_phrase));
+                """)
+            try v2.run("""
+                CREATE TABLE device_history (
+                    id TEXT NOT NULL, backend_key TEXT NOT NULL,
+                    card_id TEXT NOT NULL, phrase TEXT NOT NULL,
+                    completed_at_reference_seconds REAL NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    PRIMARY KEY (backend_key, id));
+                """)
+            try v2.run("CREATE INDEX device_history_order ON device_history (backend_key, sequence);")
+            try v2.run("""
+                CREATE TABLE server_history (
+                    backend_key TEXT NOT NULL, history_id TEXT NOT NULL,
+                    card_id TEXT NOT NULL, phrase TEXT NOT NULL,
+                    source_language TEXT NOT NULL, looked_up_at REAL NOT NULL,
+                    PRIMARY KEY (backend_key, history_id));
+                """)
+            try v2.run("PRAGMA user_version = 2;")
+            let legacyCardID = UUID()
+            let completedAt = microInstant(2, 500_000)
+            try v2.run("INSERT INTO device_history "
+                + "(id, backend_key, card_id, phrase, completed_at_reference_seconds, sequence) "
+                + "VALUES ('\(UUID().uuidString)', '\(pilotBackend)', "
+                + "'\(legacyCardID.uuidString)', 'старое', "
+                + "\(completedAt.timeIntervalSinceReferenceDate), 1);")
+
+            try await withStore(at: url) { store in
+                let history = try await store.deviceHistory()
+                #expect(history.count == 1)
+                #expect(history[0].cardID == legacyCardID)
+                #expect(history[0].outcome == "completed")
+                #expect(history[0].completedAt == completedAt)
+            }
+            let raw = try RawConnection(url: url)
+            #expect(try raw.int64("PRAGMA user_version;") == 3)
         }
     }
 

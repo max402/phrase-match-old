@@ -554,6 +554,11 @@ final class IOSAccountSession {
     /// attempt starts, exactly as Android's view model clears `failed`.
     private(set) var hasFailed = false
 
+    /// Called, awaited, after a successful sign-in has written the account
+    /// session — for example to drop cached server history that belongs to
+    /// a previous sign-in state.
+    var onSignedIn: (@MainActor () async -> Void)?
+
     /// True only for a stored, unexpired session that belongs to an account:
     /// the signed-in state the Settings screen announces, and nothing an
     /// anonymous credential can reach.
@@ -664,6 +669,7 @@ final class IOSAccountSession {
                                            isAccount: true)
             try store.write(backendKey: backendKey, session: account)
             storedSession = account
+            await onSignedIn?()
         } catch is CancellationError {
             // The task was abandoned: not a failure, nothing to show.
         } catch let error as GoogleIdTokenProvider.ProviderError where error == .cancelled {

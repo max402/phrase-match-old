@@ -424,21 +424,63 @@ public struct CompleteEvent: Codable, Sendable, Equatable {
 }
 
 /// One `GET /history` item. `id` and the page cursor are decimal strings so
-/// bigint precision is preserved; `cardId` is the card UUID string.
+/// bigint precision is preserved; `cardId` is the card UUID string when the
+/// lookup completed, nil otherwise. `outcome` is `completed` for a completed
+/// lookup and the failure code otherwise.
 public struct HistoryItem: Codable, Sendable, Equatable {
     public var id: String
-    public var cardId: UUID
+    public var cardId: UUID?
     public var phrase: String
-    public var sourceLanguage: String
+    public var sourceLanguage: String?
     public var lookedUpAt: Date
+    public var outcome: String
 
-    public init(id: String, cardId: UUID, phrase: String, sourceLanguage: String,
-                lookedUpAt: Date) {
+    public init(id: String, cardId: UUID?, phrase: String, sourceLanguage: String?,
+                lookedUpAt: Date, outcome: String = "completed") {
         self.id = id
         self.cardId = cardId
         self.phrase = phrase
         self.sourceLanguage = sourceLanguage
         self.lookedUpAt = lookedUpAt
+        self.outcome = outcome
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.cardId = try container.decodeIfPresent(UUID.self, forKey: .cardId)
+        self.phrase = try container.decode(String.self, forKey: .phrase)
+        self.sourceLanguage = try container.decodeIfPresent(String.self, forKey: .sourceLanguage)
+        self.lookedUpAt = try Self.decodeLookedUpAt(container)
+        self.outcome = try container.decodeIfPresent(String.self, forKey: .outcome) ?? "completed"
+        guard (self.outcome == "completed") == (self.cardId != nil) else {
+            throw DecodingError.dataCorrupted(DecodingError.Context(
+                codingPath: decoder.codingPath,
+                debugDescription: "HistoryItem outcome \(self.outcome) does not match cardId presence"
+            ))
+        }
+    }
+
+    /// Decode `lookedUpAt` from either a canonical UTC string (the wire form
+    /// `WireCoding` decodes) or a reference-date number (the form the plain
+    /// `JSONEncoder`/`JSONDecoder` pair the local history file uses).
+    private static func decodeLookedUpAt(_ container: KeyedDecodingContainer<CodingKeys>) throws -> Date {
+        if let date = try? container.decode(Date.self, forKey: .lookedUpAt) {
+            return date
+        }
+        if let text = try? container.decode(String.self, forKey: .lookedUpAt),
+           let date = WireDate.parse(text) {
+            return date
+        }
+        if let seconds = try? container.decode(Double.self, forKey: .lookedUpAt) {
+            return Date(timeIntervalSinceReferenceDate: seconds)
+        }
+        // Re-run the typed decode so the error names the real cause.
+        return try container.decode(Date.self, forKey: .lookedUpAt)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, cardId, phrase, sourceLanguage, lookedUpAt, outcome
     }
 }
 

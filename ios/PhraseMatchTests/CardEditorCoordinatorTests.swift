@@ -211,7 +211,7 @@ private final class FakeCardStore: CardStore, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         recordedCompletions.append(card)
         entries.append(DeviceHistoryEntry(id: UUID(), cardID: card.id,
-                                          phrase: submittedPhrase, completedAt: completedAt))
+                                          phrase: submittedPhrase, completedAt: completedAt, outcome: "completed"))
         snapshots[card.id] = card
     }
 

@@ -251,12 +251,24 @@ private final class FakeCardStore: CardStore, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         recorded.append(Completion(phrase: submittedPhrase, card: card))
         entries.append(DeviceHistoryEntry(id: UUID(), cardID: card.id,
-                                          phrase: submittedPhrase, completedAt: completedAt))
+                                          phrase: submittedPhrase, completedAt: completedAt, outcome: "completed"))
     }
 
     func mergeServerHistory(_ page: HistoryPage) async throws {}
 
     func serverHistory() async throws -> [HistoryItem] { [] }
+
+    func recordFailure(phrase: String, outcome: String, at: Date) async throws {
+        recordFailureEntry(phrase: phrase, outcome: outcome, at: at)
+    }
+
+    func clearServerHistory() async throws {}
+
+    private func recordFailureEntry(phrase: String, outcome: String, at: Date) {
+        lock.lock(); defer { lock.unlock() }
+        entries.append(DeviceHistoryEntry(id: UUID(), cardID: nil,
+                                          phrase: phrase, completedAt: at, outcome: outcome))
+    }
 }
 
 /// The lines the coordinator and the reused core view model logged, and the state
@@ -1844,6 +1856,36 @@ struct LookupCoordinatorTests {
         try await harness.awaitStream(1)
         #expect(harness.client.submittedPhrases == [submittedPhrase, submittedPhrase],
                 "retrying the unknown code resent \(harness.client.submittedPhrases)")
+    }
+
+    @Test func failedLookupRecordsItsOutcome() async throws {
+        let harness = Harness()
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await harness.awaitStream(0)
+        harness.client.yield(.lookupError(ErrorEnvelope(
+            code: "provider_timeout", message: "slow", retryable: true)))
+        harness.client.finish()
+        try await waitUntil("the failure to record") {
+            !(try await harness.store.deviceHistory()).isEmpty
+        }
+        await settle()
+        let entries = try await harness.store.deviceHistory()
+        #expect(entries.count == 1)
+        #expect(entries[0].cardID == nil)
+        #expect(entries[0].outcome == "provider_timeout")
+        #expect(entries[0].phrase == submittedPhrase)
+    }
+
+    @Test func cancelledLookupRecordsNothing() async throws {
+        let harness = Harness()
+        harness.coordinator.submit(phrase: submittedPhrase)
+        try await harness.awaitStream(0)
+        harness.coordinator.cancel()
+        harness.client.yield(.lookupError(ErrorEnvelope(
+            code: "provider_timeout", message: "slow", retryable: true)))
+        harness.client.finish()
+        await settle()
+        #expect(try await harness.store.deviceHistory().isEmpty)
     }
 
     // MARK: - The seam against the real client and the real store

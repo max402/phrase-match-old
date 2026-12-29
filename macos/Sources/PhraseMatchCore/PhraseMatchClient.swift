@@ -523,8 +523,15 @@ public struct PhraseMatchClient: Sendable {
         var request = URLRequest(url: historyURL(query: query))
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let credential = await accountCredential()
+        if let credential {
+            request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+        }
         let (data, http) = try await send(request)
         guard (200..<300).contains(http.statusCode) else {
+            if http.statusCode == 401, let credential {
+                await onAccountRejected(credential)
+            }
             throw httpError(status: http.statusCode, body: data)
         }
         return try decode(HistoryPage.self, from: data)

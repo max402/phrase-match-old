@@ -1449,7 +1449,14 @@ struct ShareViewControllerTests {
                 "the stored card must be on screen as the device's own copy")
         #expect(hasText(strings, "Saved on this device"))
 
-        #expect(try await app.deviceHistory().isEmpty, "an offline read writes no submission")
+        let offlineHistory = try await app.deviceHistory()
+        #expect(offlineHistory.count == 1,
+                "the offline read wrote \(offlineHistory.count) history rows, wanted one failure row")
+        #expect(offlineHistory.first?.cardID == nil, "the offline failure row opens a card")
+        #expect(offlineHistory.first?.outcome == "no_response",
+                "the offline failure row outcome is \(offlineHistory.first?.outcome ?? "none")")
+        #expect(offlineHistory.first?.phrase == sharedPhrase,
+                "the offline failure row does not show the shared phrase")
         #expect(try await app.card(phrase: sharedPhrase) == seed, "an offline read changes nothing")
         #expect(fixture.requests == [lookupTraceLine],
                 "the offline verdict came from the transport, not from an injected flag: \(fixture.trace)")
@@ -1458,7 +1465,7 @@ struct ShareViewControllerTests {
 
     /// AC12's deterministic delayed generation, and the terminal-failure shape beside it: the stream
     /// stays open with nothing handed back until the fixture releases its frames, and `error.sse` ends
-    /// a lookup with the backend's own code — which writes nothing.
+    /// a lookup with the backend's own code — which writes one failure row.
     @Test("AC12 Delayed generation and a terminal failure are both exercised on the fixture")
     func delayedGenerationAndTerminalFailure() async throws {
         // Delayed generation: the request is out, the stream is open, and no card has arrived.
@@ -1532,7 +1539,14 @@ struct ShareViewControllerTests {
                 "a non-retryable refusal offers no retry — the fixture says retryable: false")
 
         let app = try makeAppStore(storage: failingStorage, backendKey: failedFlow.session.backendKey)
-        #expect(try await app.deviceHistory().isEmpty, "a failed lookup writes no history")
+        let failedHistory = try await app.deviceHistory()
+        #expect(failedHistory.count == 1,
+                "the failed lookup wrote \(failedHistory.count) history rows, wanted one failure row")
+        #expect(failedHistory.first?.cardID == nil, "the failure row opens a card")
+        #expect(failedHistory.first?.outcome == "unsupported_phrase",
+                "the failure row outcome is \(failedHistory.first?.outcome ?? "none")")
+        #expect(failedHistory.first?.phrase == sharedPhrase,
+                "the failure row does not show the shared phrase")
         failedController.finishWithCompletion()
     }
 

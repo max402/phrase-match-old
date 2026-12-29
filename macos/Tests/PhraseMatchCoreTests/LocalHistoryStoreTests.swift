@@ -198,4 +198,91 @@ struct LocalHistoryStoreTests {
         #expect(fetched.etag == "\"1\"")
         #expect(remote.cardCalls == [cardIDB])
     }
+
+    @Test func recordsAFailedLookupWithOutcome() async throws {
+        let store = LocalHistoryStore(fileURL: temporaryFileURL())
+        try await store.recordFailure(phrase: "закручивание гаек",
+                                      outcome: "provider_timeout",
+                                      lookedUpAt: Date(timeIntervalSince1970: 100))
+        let page = await store.page(limit: nil, before: nil)
+        #expect(page.items.count == 1)
+        #expect(page.items[0].cardId == nil)
+        #expect(page.items[0].sourceLanguage == nil)
+        #expect(page.items[0].outcome == "provider_timeout")
+        // Blank and over-long phrases write nothing.
+        try await store.recordFailure(phrase: "  ", outcome: "busy",
+                                      lookedUpAt: Date(timeIntervalSince1970: 101))
+        try await store.recordFailure(phrase: String(repeating: "а", count: 161),
+                                      outcome: "busy",
+                                      lookedUpAt: Date(timeIntervalSince1970: 102))
+        #expect((await store.page(limit: nil, before: nil)).items.count == 1)
+        #expect(HistoryOutcome.local("interrupted") == "no_response")
+        #expect(HistoryOutcome.local("provider_timeout") == "provider_timeout")
+    }
+
+    @Test func itemWithoutOutcomeReadsAsCompleted() async throws {
+        let fileURL = temporaryFileURL()
+        let directory = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // A legacy entry written by the plain encoder: numeric date, no outcome.
+        let json = #"[{"id":"1","cardId":"\#(cardIDA.uuidString)","phrase":"Один","sourceLanguage":"ru","lookedUpAt":100.0}]"#
+        try Data(json.utf8).write(to: fileURL)
+        let page = await LocalHistoryStore(fileURL: fileURL).page(limit: nil, before: nil)
+        #expect(page.items.count == 1)
+        #expect(page.items[0].outcome == "completed")
+    }
+
+    @Test func signedOutHistoryMakesNoRemoteCall() async throws {
+        let store = LocalHistoryStore(fileURL: temporaryFileURL())
+        try await store.record(cardID: cardIDA, phrase: "Один", sourceLanguage: "ru",
+                               lookedUpAt: Date(timeIntervalSince1970: 100))
+        let remote = RecordingHistoryClient()
+        let client = LocalHistoryClient(store: store, remote: remote,
+                                        isSignedIn: { false })
+        let page = try await client.fetchHistory(limit: nil, before: nil)
+        #expect(page.items.map(\.phrase) == ["Один"])
+        #expect(remote.historyCallCount == 0)
+    }
+
+    @Test func signedInHistoryComesFromTheServer() async throws {
+        let store = LocalHistoryStore(fileURL: temporaryFileURL())
+        try await store.record(cardID: cardIDA, phrase: "local", sourceLanguage: "ru",
+                               lookedUpAt: Date(timeIntervalSince1970: 100))
+        let remote = RecordingHistoryClient()
+        let client = LocalHistoryClient(store: store, remote: remote,
+                                        isSignedIn: { true })
+        let page = try await client.fetchHistory(limit: nil, before: nil)
+        #expect(page.items.map(\.phrase) == ["remote page"])
+        #expect(remote.historyCallCount == 1)
+    }
+
+    @Test func rejectedServerHistoryFallsBackToLocal() async throws {
+        let store = LocalHistoryStore(fileURL: temporaryFileURL())
+        try await store.record(cardID: cardIDA, phrase: "local", sourceLanguage: "ru",
+                               lookedUpAt: Date(timeIntervalSince1970: 100))
+        let remote = RejectingHistoryClient()
+        let client = LocalHistoryClient(store: store, remote: remote,
+                                        isSignedIn: { true })
+        let page = try await client.fetchHistory(limit: nil, before: nil)
+        #expect(page.items.map(\.phrase) == ["local"])
+        #expect(remote.historyCallCount == 1)
+    }
+}
+
+/// A remote history client whose every page is a 401.
+private final class RejectingHistoryClient: HistoryClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    var historyCallCount: Int { lock.lock(); defer { lock.unlock() }; return calls }
+    func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage {
+        recordCall()
+        throw PhraseMatchClientError.http(status: 401, error: nil)
+    }
+
+    private func recordCall() {
+        lock.lock(); calls += 1; lock.unlock()
+    }
+    func fetchCard(id: UUID) async throws -> FetchedCard {
+        throw PhraseMatchClientError.http(status: 401, error: nil)
+    }
 }

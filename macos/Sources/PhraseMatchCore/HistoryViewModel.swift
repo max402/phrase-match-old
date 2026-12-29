@@ -166,6 +166,18 @@ public final class HistoryViewModel {
         }
     }
 
+    /// Drop everything the list is showing — for example when the account
+    /// changes and the source of history switches: cancel the in-flight
+    /// list task, bump the generation so its result cannot repaint, drop
+    /// the cursor, publish an empty list state, and clear the selection.
+    public func reset() {
+        listGeneration += 1
+        listTask?.cancel()
+        nextBeforeCursor = nil
+        setListState(HistoryListState())
+        clearSelection()
+    }
+
     /// Retry the most recent failed operation: the first page when no
     /// cursor is known (a refresh failed, or its rows are empty), the next
     /// page otherwise. Exposed so the view's Retry control and the tests

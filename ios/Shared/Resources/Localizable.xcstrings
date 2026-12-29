@@ -1345,6 +1345,22 @@
         }
       }
     },
+    "history.failed" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed: %@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось: %@"
+          }
+        }
+      }
+    },
     "history.loadMore" : {
       "localizations" : {
         "en" : {

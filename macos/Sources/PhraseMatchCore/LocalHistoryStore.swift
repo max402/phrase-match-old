@@ -60,6 +60,24 @@ public actor LocalHistoryStore {
         try writeAtomically(entries)
     }
 
+    /// Record one failed lookup. The entry gets the next decimal id and a
+    /// nil card id and source language; `outcome` is the failure code.
+    /// Phrases breaking the admission rule — blank, or over 160 code
+    /// points — write nothing. Throws only when the file cannot be written.
+    public func recordFailure(phrase: String, outcome: String, lookedUpAt: Date) throws {
+        guard !phrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              phrase.unicodeScalars.count <= 160 else { return }
+        var entries = loadEntries()
+        let nextID = (entries.compactMap { Int($0.id) }.max() ?? 0) + 1
+        entries.append(HistoryItem(id: String(nextID),
+                                   cardId: nil,
+                                   phrase: phrase,
+                                   sourceLanguage: nil,
+                                   lookedUpAt: lookedUpAt,
+                                   outcome: outcome))
+        try writeAtomically(entries)
+    }
+
     /// One page of history, newest first. `before` is the exclusive
     /// decimal-string cursor from a previous page's `nextBefore`; nil
     /// requests the newest page. A nil `limit` reads as the default page
@@ -106,22 +124,66 @@ public actor LocalHistoryStore {
     }
 }
 
-/// The `HistoryClient` behind the Mac's history surface (GH-293): pages of
-/// lookup history come from the local store — they never reach the server,
-/// so users sharing an anonymous server never see each other's history —
-/// while cards are still fetched from the server by id (that route stays
-/// public, and the card page always shows the current revision).
-public struct LocalHistoryClient: HistoryClient {
+/// The `HistoryClient` behind the Mac's history surface (GH-293): signed
+/// out, pages of lookup history come from the local store and never reach
+/// the server, so users sharing an anonymous server never see each other's
+/// history; signed in, they come from the server. Cards are still fetched
+/// from the server by id (that route stays public, and the card page always
+/// shows the current revision).
+///
+/// The first page picks the source: remote when signed in, local otherwise.
+/// A remote 401 on the first page returns the local first page and switches
+/// the source to local. Later pages use the source of the last first page,
+/// and remote errors on later pages propagate.
+public actor LocalHistoryClient: HistoryClient {
+    private enum Source {
+        case local
+        case remote
+    }
+
     private let store: LocalHistoryStore
     private let remote: any HistoryClient
+    private let isSignedIn: @Sendable () async -> Bool
+    private var source: Source?
 
-    public init(store: LocalHistoryStore, remote: any HistoryClient) {
+    public init(store: LocalHistoryStore,
+                remote: any HistoryClient,
+                isSignedIn: @escaping @Sendable () async -> Bool = { false }) {
         self.store = store
         self.remote = remote
+        self.isSignedIn = isSignedIn
     }
 
     public func fetchHistory(limit: Int?, before: String?) async throws -> HistoryPage {
-        await store.page(limit: limit, before: before)
+        if before == nil || source == nil {
+            let signedIn = await isSignedIn()
+            if signedIn {
+                do {
+                    let page = try await remote.fetchHistory(limit: limit, before: before)
+                    source = .remote
+                    return page
+                } catch {
+                    if before == nil,
+                       case .http(let status, _) = error as? PhraseMatchClientError,
+                       status == 401 {
+                        source = .local
+                        return await store.page(limit: limit, before: before)
+                    }
+                    throw error
+                }
+            }
+            source = .local
+            return await store.page(limit: limit, before: before)
+        }
+        guard let source else {
+            return await store.page(limit: limit, before: before)
+        }
+        switch source {
+        case .remote:
+            return try await remote.fetchHistory(limit: limit, before: before)
+        case .local:
+            return await store.page(limit: limit, before: before)
+        }
     }
 
     public func fetchCard(id: UUID) async throws -> FetchedCard {

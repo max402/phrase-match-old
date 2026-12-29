@@ -175,9 +175,11 @@ final class BackendSession {
         let validated = try configuration(rawEndpoint)
         let key = validated.baseURL.absoluteString
         let tokens = DeviceTokenStore(storage: DefaultsDeviceTokenStorage(defaults: defaults))
+        let store = try SQLiteCardStore(databaseURL: databaseURL, backendKey: key)
         let owner = LazyAccountOwner(backendKey: key,
                                      deviceToken: { try tokens.token() },
-                                     accountStore: accountStore)
+                                     accountStore: accountStore,
+                                     onSignedIn: { try? await store.clearServerHistory() })
         return BackendSession(backendKey: key,
                               client: try PhraseMatchClient(configuration: validated,
                                                            session: session,
@@ -185,8 +187,7 @@ final class BackendSession {
                                                            deviceToken: { try tokens.token() },
                                                            accountCredential: { await owner.accountCredential() },
                                                            onAccountRejected: { await owner.invalidate(credential: $0) }),
-                              store: try SQLiteCardStore(databaseURL: databaseURL,
-                                                         backendKey: key),
+                              store: store,
                               accountOwner: owner)
     }
 
@@ -239,16 +240,19 @@ final class LazyAccountOwner {
     private let backendKey: String
     private let deviceToken: DeviceTokenProvider?
     private let accountStore: any IOSAccountSessionStore
+    private let onSignedIn: (@MainActor () async -> Void)?
 
     private var owner: IOSAccountSession?
     private var ownerIsBuilt = false
 
     init(backendKey: String,
          deviceToken: DeviceTokenProvider? = nil,
-         accountStore: any IOSAccountSessionStore = KeychainAccountSessionStore()) {
+         accountStore: any IOSAccountSessionStore = KeychainAccountSessionStore(),
+         onSignedIn: (@MainActor () async -> Void)? = nil) {
         self.backendKey = backendKey
         self.deviceToken = deviceToken
         self.accountStore = accountStore
+        self.onSignedIn = onSignedIn
     }
 
     /// The account session owner of this backend, built on first access,
@@ -256,9 +260,11 @@ final class LazyAccountOwner {
     var account: IOSAccountSession? {
         if !ownerIsBuilt {
             ownerIsBuilt = true
-            owner = try? IOSAccountSession.make(backendKey: backendKey,
-                                                store: accountStore,
-                                                deviceToken: deviceToken)
+            let built = try? IOSAccountSession.make(backendKey: backendKey,
+                                                    store: accountStore,
+                                                    deviceToken: deviceToken)
+            built?.onSignedIn = onSignedIn
+            owner = built
         }
         return owner
     }

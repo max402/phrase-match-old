@@ -779,4 +779,43 @@ struct LookupViewModelTests {
         model.applyCorrection(corrected.card)
         #expect(completions.count == 2)
     }
+
+    @Test func failedLookupReportsItsOutcomeOnce() async throws {
+        let client = GatedLookupClient()
+        var failures: [(String, String)] = []
+        let model = LookupViewModel(client: client, clockNanos: { 0 },
+                                    emitLog: { _ in },
+                                    onFailed: { phrase, outcome in failures.append((phrase, outcome)) })
+        model.submit(phrase: "делать из мухи слона")
+        #expect(await waitForStream(client))
+        client.yield(.lookupError(ErrorEnvelope(code: "provider_timeout",
+                                                 message: "slow", retryable: true)))
+        client.finish()
+        #expect(await waitUntil { failures.count == 1 })
+        await model.lookupTask?.value
+        #expect(failures.count == 1)
+        #expect(failures[0].0 == "делать из мухи слона")
+        #expect(failures[0].1 == "provider_timeout")
+        // Blank input reports nothing.
+        model.submit(phrase: "  ")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        #expect(failures.count == 1)
+    }
+
+    @Test func supersededLookupReportsNoFailure() async throws {
+        let client = GatedLookupClient()
+        var failures: [(String, String)] = []
+        let model = LookupViewModel(client: client, clockNanos: { 0 },
+                                    emitLog: { _ in },
+                                    onFailed: { phrase, outcome in failures.append((phrase, outcome)) })
+        model.submit(phrase: "первое")
+        #expect(await waitForStream(client))
+        model.submit(phrase: "второе")
+        #expect(await waitForStream(client, count: 2))
+        client.yield(.lookupError(ErrorEnvelope(code: "busy", message: "busy", retryable: true)),
+                     toStream: 0)
+        client.finish(toStream: 0)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(failures.isEmpty)
+    }
 }

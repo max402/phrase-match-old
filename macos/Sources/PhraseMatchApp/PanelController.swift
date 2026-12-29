@@ -142,9 +142,23 @@ final class PanelController: NSObject, NSWindowDelegate {
                         .error("Could not record lookup history: \(error.localizedDescription)")
                 }
             }
+        }, onFailed: { phrase, outcome in
+            Task {
+                do {
+                    try await store.recordFailure(phrase: phrase,
+                                                  outcome: outcome,
+                                                  lookedUpAt: Date())
+                } catch {
+                    Logger(subsystem: AppDefaults.bundleIdentifier, category: "history")
+                        .error("Could not record failed lookup history: \(error.localizedDescription)")
+                }
+            }
         })
         let historyViewModel = remote.map {
-            HistoryViewModel(client: LocalHistoryClient(store: store, remote: $0))
+            HistoryViewModel(client: LocalHistoryClient(
+                store: store,
+                remote: $0,
+                isSignedIn: { await accountSession?.accountCredential() != nil }))
         }
         self.init(viewModel: viewModel,
                   historyViewModel: historyViewModel,
@@ -306,15 +320,23 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// request beyond the store read.
     private func refreshAccountState() {
         guard let accountSession else {
-            accountSignedIn = false
-            renderAccountPanel()
+            updateAccountSignedIn(false)
             return
         }
         Task {
             await accountSession.refresh()
-            accountSignedIn = await accountSession.state == .signedIn
-            renderAccountPanel()
+            updateAccountSignedIn(await accountSession.state == .signedIn)
         }
+    }
+
+    /// Publish a new signed-in value, resetting the history list when the
+    /// value actually changes so the next load comes from the other source.
+    private func updateAccountSignedIn(_ value: Bool) {
+        if value != accountSignedIn {
+            accountSignedIn = value
+            historyViewModel?.reset()
+        }
+        renderAccountPanel()
     }
 
     /// Run one sign-in against the account session: the session owner
@@ -354,8 +376,7 @@ final class PanelController: NSObject, NSWindowDelegate {
                 accountFailed = true
             }
             accountInProgress = false
-            accountSignedIn = await accountSession.state == .signedIn
-            renderAccountPanel()
+            updateAccountSignedIn(await accountSession.state == .signedIn)
         }
     }
 
