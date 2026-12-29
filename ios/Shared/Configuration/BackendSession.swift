@@ -34,27 +34,21 @@ final class BackendSession {
     /// This backend's cache and device history, and nothing else's (AC7).
     let store: any CardStore
 
-    /// This backend's account session owner (GH-313): the iOS counterpart of
-    /// Android's `BackendSession.account`, the one place the app reads,
-    /// creates, signs in and drops this backend's session.
-    ///
-    /// Built on first access and kept for this session's lifetime, so a
-    /// reopened Settings screen finds the same owner — the same `isSigningIn`
-    /// guard — and later features have a single owner to ask for the
-    /// credential. Holding a session starts no request and reads nothing:
-    /// lookup and reading work with the owner nil — because it cannot be
-    /// opened — exactly as well as with one.
-    private var accountOwner: IOSAccountSession?
-    private var accountOwnerIsBuilt = false
+    /// The lazy owner of this backend's account session (GH-313, ticket
+    /// #398): the one place the app reads, creates, signs in and drops
+    /// this backend's session. The owner itself is built on first access
+    /// and kept for this session's lifetime, so a reopened Settings
+    /// screen finds the same owner — the same `isSigningIn` guard — and
+    /// later features have a single owner to ask for the credential.
+    /// Holding a session starts no request and reads nothing: lookup
+    /// and reading work with the owner nil — because it cannot be opened
+    /// — exactly as well as with one.
+    private let accountOwner: LazyAccountOwner
 
     /// The account session owner of this backend, built on first access, or
     /// nil when it cannot be opened.
     var account: IOSAccountSession? {
-        if !accountOwnerIsBuilt {
-            accountOwnerIsBuilt = true
-            accountOwner = try? IOSAccountSession.make(backendKey: backendKey)
-        }
-        return accountOwner
+        accountOwner.account
     }
 
     /// Whether this session has been retired by `cancel`.
@@ -108,11 +102,19 @@ final class BackendSession {
     }
     #endif
 
-    init(id: UUID = UUID(), backendKey: String, client: PhraseMatchClient, store: any CardStore) {
+    init(id: UUID = UUID(),
+         backendKey: String,
+         client: PhraseMatchClient,
+         store: any CardStore,
+         accountOwner: LazyAccountOwner? = nil) {
         self.id = id
         self.backendKey = backendKey
         self.client = client
         self.store = store
+        self.accountOwner = accountOwner
+            ?? LazyAccountOwner(backendKey: backendKey,
+                                deviceToken: nil,
+                                accountStore: KeychainAccountSessionStore())
     }
 
     /// The key `rawEndpoint` normalizes to, or nil for no backend.
@@ -154,6 +156,40 @@ final class BackendSession {
                                                          backendKey: key))
     }
 
+    /// Validate `rawEndpoint` and build the app's session on the durable
+    /// job transport (ticket #398): one device token store over `defaults`,
+    /// one lazy account owner carrying that token, and a `.jobs` client
+    /// whose account closures call the owner — so a signed-in writer's
+    /// lookups are submitted with the device-token Bearer and the account
+    /// credential, and a 401 clears the rejected credential.
+    ///
+    /// Like `make`, everything happens before anything is committed and
+    /// nothing here sends a request.
+    static func makeApp(rawEndpoint: String,
+                        databaseURL: URL,
+                        defaults: UserDefaults,
+                        configuration: EndpointConfiguration = productionConfiguration,
+                        session: URLSession? = nil,
+                        accountStore: any IOSAccountSessionStore = KeychainAccountSessionStore())
+        throws -> BackendSession {
+        let validated = try configuration(rawEndpoint)
+        let key = validated.baseURL.absoluteString
+        let tokens = DeviceTokenStore(storage: DefaultsDeviceTokenStorage(defaults: defaults))
+        let owner = LazyAccountOwner(backendKey: key,
+                                     deviceToken: { try tokens.token() },
+                                     accountStore: accountStore)
+        return BackendSession(backendKey: key,
+                              client: try PhraseMatchClient(configuration: validated,
+                                                           session: session,
+                                                           lookupTransport: .jobs,
+                                                           deviceToken: { try tokens.token() },
+                                                           accountCredential: { await owner.accountCredential() },
+                                                           onAccountRejected: { await owner.invalidate(credential: $0) }),
+                              store: try SQLiteCardStore(databaseURL: databaseURL,
+                                                         backendKey: key),
+                              accountOwner: owner)
+    }
+
     /// Register `cancel` to run when this session is retired.
     ///
     /// The owner of an in-flight lookup, a history page, or any other backend operation
@@ -185,4 +221,57 @@ final class BackendSession {
     }
 
     private var cancellations: [@MainActor () -> Void] = []
+}
+
+/// Lazily builds one `IOSAccountSession` for one backend (ticket #398).
+///
+/// The owner is built on first use and kept for the session's lifetime, so
+/// reopened screens find the same owner — and a lookup that asks for the
+/// account credential builds it then, not at launch. Building starts no
+/// request and reads nothing beyond the store read the owner makes once.
+///
+/// `accountCredential()` and `invalidate(credential:)` delegate to that
+/// owner, building it on first use: a 401 on a submit must be able to
+/// clear the stored credential even when nothing else has opened the
+/// owner yet.
+@MainActor
+final class LazyAccountOwner {
+    private let backendKey: String
+    private let deviceToken: DeviceTokenProvider?
+    private let accountStore: any IOSAccountSessionStore
+
+    private var owner: IOSAccountSession?
+    private var ownerIsBuilt = false
+
+    init(backendKey: String,
+         deviceToken: DeviceTokenProvider? = nil,
+         accountStore: any IOSAccountSessionStore = KeychainAccountSessionStore()) {
+        self.backendKey = backendKey
+        self.deviceToken = deviceToken
+        self.accountStore = accountStore
+    }
+
+    /// The account session owner of this backend, built on first access,
+    /// or nil when it cannot be opened.
+    var account: IOSAccountSession? {
+        if !ownerIsBuilt {
+            ownerIsBuilt = true
+            owner = try? IOSAccountSession.make(backendKey: backendKey,
+                                                store: accountStore,
+                                                deviceToken: deviceToken)
+        }
+        return owner
+    }
+
+    /// The live account credential of this backend, or nil (see
+    /// `IOSAccountSession.accountCredential`).
+    func accountCredential() -> String? {
+        account?.accountCredential()
+    }
+
+    /// Drop the stored session when `credential` is the one stored (see
+    /// `IOSAccountSession.invalidate`).
+    func invalidate(credential: String) {
+        account?.invalidate(credential: credential)
+    }
 }

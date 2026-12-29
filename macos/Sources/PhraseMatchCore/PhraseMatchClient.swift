@@ -211,6 +211,18 @@ final class JobIdempotencyKeys: @unchecked Sendable {
     }
 }
 
+/// Supplies the credential of a live *account* session for a job submit
+/// (ticket #398): called once per `.jobs` lookup, and its value — when
+/// non-nil — rides the submit as `X-Session-Credential`. Returning nil
+/// submits anonymously; the provider must make no request and create no
+/// session to answer.
+public typealias AccountCredentialProvider = @Sendable () async -> String?
+
+/// Called with the account credential a job submit presented when the
+/// submit is answered 401: the stored credential is no longer accepted,
+/// so the session owner drops it before the lookup fails.
+public typealias AccountRejectionHandler = @Sendable (String) async -> Void
+
 /// The typed client for the PhraseMatch API (plan §4).
 ///
 /// - Base URL defaults to `http://127.0.0.1:8080` and accepts a validated
@@ -278,6 +290,12 @@ public struct PhraseMatchClient: Sendable {
     /// The installation's device token provider: called once per job
     /// submit and attached as `Authorization: Bearer` on the job calls.
     private let deviceToken: DeviceTokenProvider
+    /// The live account credential provider (ticket #398): called once
+    /// per job lookup, attached as `X-Session-Credential` on the submit
+    /// only when it returns a value.
+    private let accountCredential: AccountCredentialProvider
+    /// Called with a credential whose job submit was answered 401.
+    private let onAccountRejected: AccountRejectionHandler
     /// The retained idempotency keys of the job transport (memory only).
     private let idempotencyKeys = JobIdempotencyKeys()
 
@@ -320,14 +338,18 @@ public struct PhraseMatchClient: Sendable {
     public init(configuration: ClientConfiguration,
                 session: URLSession? = nil,
                 lookupTransport: LookupTransport = .requestStream,
-                deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral) throws {
+                deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral,
+                accountCredential: @escaping AccountCredentialProvider = { nil },
+                onAccountRejected: @escaping AccountRejectionHandler = { _ in }) throws {
         self.init(baseURL: configuration.baseURL,
                   session: session,
                   lookupDeadline: configuration.lookupDeadline,
                   requestDeadline: configuration.requestDeadline,
                   rejectsRedirects: true,
                   lookupTransport: lookupTransport,
-                  deviceToken: deviceToken)
+                  deviceToken: deviceToken,
+                  accountCredential: accountCredential,
+                  onAccountRejected: onAccountRejected)
     }
 
     /// Create a macOS client: the twelve-second resource deadline for every
@@ -347,7 +369,9 @@ public struct PhraseMatchClient: Sendable {
     public init(baseURLString: String? = nil,
                 session: URLSession? = nil,
                 lookupTransport: LookupTransport = .requestStream,
-                deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral) throws {
+                deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral,
+                accountCredential: @escaping AccountCredentialProvider = { nil },
+                onAccountRejected: @escaping AccountRejectionHandler = { _ in }) throws {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
             ?? Self.defaultBaseURLString
@@ -357,7 +381,9 @@ public struct PhraseMatchClient: Sendable {
                   requestDeadline: Self.resourceDeadline,
                   rejectsRedirects: true,
                   lookupTransport: lookupTransport,
-                  deviceToken: deviceToken)
+                  deviceToken: deviceToken,
+                  accountCredential: accountCredential,
+                  onAccountRejected: onAccountRejected)
     }
 
     /// Test-facing initializer: the shortened resource deadline and the
@@ -377,7 +403,9 @@ public struct PhraseMatchClient: Sendable {
          resourceDeadline: TimeInterval = PhraseMatchClient.resourceDeadline,
          rejectsRedirects: Bool = true,
          lookupTransport: LookupTransport = .requestStream,
-         deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral) throws {
+         deviceToken: @escaping DeviceTokenProvider = DeviceToken.ephemeral,
+         accountCredential: @escaping AccountCredentialProvider = { nil },
+         onAccountRejected: @escaping AccountRejectionHandler = { _ in }) throws {
         let raw = baseURLString
             ?? ProcessInfo.processInfo.environment[Self.baseURLEnvironmentKey]
             ?? Self.defaultBaseURLString
@@ -387,7 +415,9 @@ public struct PhraseMatchClient: Sendable {
                   requestDeadline: resourceDeadline,
                   rejectsRedirects: rejectsRedirects,
                   lookupTransport: lookupTransport,
-                  deviceToken: deviceToken)
+                  deviceToken: deviceToken,
+                  accountCredential: accountCredential,
+                  onAccountRejected: onAccountRejected)
     }
 
     /// The one designated initializer: the two deadlines are stored as given,
@@ -398,12 +428,16 @@ public struct PhraseMatchClient: Sendable {
                  requestDeadline: TimeInterval,
                  rejectsRedirects: Bool,
                  lookupTransport: LookupTransport,
-                 deviceToken: @escaping DeviceTokenProvider) {
+                 deviceToken: @escaping DeviceTokenProvider,
+                 accountCredential: @escaping AccountCredentialProvider = { nil },
+                 onAccountRejected: @escaping AccountRejectionHandler = { _ in }) {
         self.baseURL = baseURL
         self.lookupDeadline = lookupDeadline
         self.requestDeadline = requestDeadline
         self.lookupTransport = lookupTransport
         self.deviceToken = deviceToken
+        self.accountCredential = accountCredential
+        self.onAccountRejected = onAccountRejected
         self.redirectRejector = RedirectRejectingDelegate(rejectsRedirects: rejectsRedirects)
         if let session {
             self.session = session
@@ -795,6 +829,9 @@ public struct PhraseMatchClient: Sendable {
         continuation: AsyncThrowingStream<ServerEvent, any Error>.Continuation
     ) async throws {
         let token = try deviceToken()
+        // The account credential rides the submit only (ticket #398): one
+        // read per lookup, whatever the submit's answer.
+        let credential = await accountCredential()
         let idempotencyKey = idempotencyKeys.key(for: phrase)
         let retireKey = {
             self.idempotencyKeys.discard(for: phrase, key: idempotencyKey)
@@ -802,7 +839,8 @@ public struct PhraseMatchClient: Sendable {
         do {
             let jobId = try await submitLookupJob(phrase: phrase,
                                                   deviceToken: token,
-                                                  idempotencyKey: idempotencyKey)
+                                                  idempotencyKey: idempotencyKey,
+                                                  accountCredential: credential)
             // `consumeLookup` returns only on the terminal event, and its
             // terminal callback has retired this attempt's key before the
             // event was delivered.
@@ -827,13 +865,17 @@ public struct PhraseMatchClient: Sendable {
     /// HTTP error carrying the envelope.
     private func submitLookupJob(phrase: String,
                                  deviceToken: String,
-                                 idempotencyKey: String) async throws -> UUID {
+                                 idempotencyKey: String,
+                                 accountCredential: String? = nil) async throws -> UUID {
         var request = URLRequest(url: url(path: "/api/v1/lookup-jobs"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(deviceToken)", forHTTPHeaderField: "Authorization")
         request.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
+        if let accountCredential {
+            request.setValue(accountCredential, forHTTPHeaderField: "X-Session-Credential")
+        }
         request.httpBody = try WireCoding.makeEncoder().encode(LookupRequest(phrase: phrase))
         // The submit runs on the lookup's budget, not the JSON one: one
         // lookup, one deadline.
@@ -849,6 +891,13 @@ public struct PhraseMatchClient: Sendable {
             throw mapLookupFailure(error, streamStarted: false)
         }
         guard http.statusCode == 200 || http.statusCode == 201 else {
+            // A 401 on a submit that presented an account credential means
+            // that credential is no longer accepted: report it (once, for
+            // the value this submit actually sent) before throwing, and
+            // never resubmit. An anonymous 401 has nothing to report.
+            if http.statusCode == 401, let accountCredential {
+                await onAccountRejected(accountCredential)
+            }
             throw httpError(status: http.statusCode, body: data)
         }
         // The status document carries more (status, attempt, timestamps);

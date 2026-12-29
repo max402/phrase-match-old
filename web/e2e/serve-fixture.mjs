@@ -15,6 +15,14 @@ const generated = readFileSync(path.join(fixtures, "generated.sse"));
 const stored = readFileSync(path.join(fixtures, "stored.sse"));
 const errored = readFileSync(path.join(fixtures, "error.sse"));
 
+// The jobs transport (#398) answers the submit with this fixture's jobId
+// and streams the same composed frames from the events route, with the
+// accepted frame naming the job instead of a request.
+const jobSubmit = JSON.parse(
+  readFileSync(path.resolve(here, "..", "..", "contract", "fixtures", "mvp", "job-submit.json"), "utf8")
+);
+const JOB_ID = jobSubmit.jobId;
+
 const webPort = Number(process.env.PM_E2E_PORT || 4199);
 const backendPort = Number(process.env.PM_E2E_BACKEND_PORT || 18099);
 
@@ -54,6 +62,67 @@ function bodyOf(req) {
   });
 }
 
+/** Compose one submission's frames. Only the generated response and the
+ *  dedicated preview-to-error phrase are gated; the ordinary unsupported
+ *  and stored responses stream ungated. */
+function composeParts(phrase) {
+  if (phrase === PREVIEW_TO_ERROR_PHRASE) {
+    return {
+      gated: true,
+      parts: [
+        frameFor(frames(errored), "accepted"),
+        frameFor(frames(generated), "preview"),
+        frameFor(frames(errored), "lookup_error"),
+      ],
+    };
+  }
+  if (/unsupported|нет такой/i.test(phrase)) return { gated: false, parts: frames(errored) };
+  if (/stored/i.test(phrase)) return { gated: false, parts: frames(stored) };
+  return { gated: true, parts: frames(generated) };
+}
+
+/** A gate for one gated response, registered under its phrase before any
+ *  preview byte is written, so a release can never outrun the gate it
+ *  settles. */
+function makeGate(phrase) {
+  let settle;
+  const settled = new Promise((resolve) => {
+    settle = resolve;
+  });
+  const gate = { settle, settled };
+  gates.set(phrase, gate);
+  return gate;
+}
+
+/** Stream composed frames, holding the terminal frame on `gate` when gated. */
+async function streamParts(res, parts, phrase, gate) {
+  res.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  if (gate === null) {
+    for (const part of parts) res.write(part);
+    res.end();
+    return;
+  }
+  let closed = false;
+  res.once("close", () => {
+    closed = true;
+    // Remove only this response's own gate: a newer response for the same
+    // phrase keeps its gate.
+    if (gates.get(phrase) === gate) gates.delete(phrase);
+    gate.settle();
+  });
+  for (const part of parts.slice(0, -1)) res.write(part);
+  await gate.settled;
+  if (closed) return;
+  res.write(parts[parts.length - 1]);
+  res.end();
+}
+
+/** Submitted jobs awaiting their events GET, paired in submission order. */
+const pendingJobs = [];
+
 const backend = createServer(async (req, res) => {
   const route = (req.url || "").split("?")[0];
   if (req.method === "POST" && route === "/__e2e/release") {
@@ -70,6 +139,37 @@ const backend = createServer(async (req, res) => {
     res.end();
     return;
   }
+  if (req.method === "POST" && route === "/api/v1/lookup-jobs") {
+    let phrase = "";
+    try {
+      phrase = JSON.parse(await bodyOf(req)).phrase || "";
+    } catch {
+      phrase = "";
+    }
+    const { parts, gated } = composeParts(phrase);
+    // A jobs accepted frame names the job, not a request.
+    const jobParts = parts.map((part) =>
+      part.includes("event: accepted\n")
+        ? part.replace(/^data: .*$/m, `data: ${JSON.stringify({ jobId: JOB_ID })}`)
+        : part
+    );
+    // Register the gate at submit time, before the events stream exists,
+    // so a release that lands while the client connects still settles it.
+    pendingJobs.push({ phrase, parts: jobParts, gate: gated ? makeGate(phrase) : null });
+    res.writeHead(201, { "content-type": "application/json" });
+    res.end(JSON.stringify(jobSubmit));
+    return;
+  }
+  if (req.method === "GET" && /^\/api\/v1\/lookup-jobs\/[^/]+\/events$/.test(route)) {
+    const job = pendingJobs.shift();
+    if (job === undefined) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end('{"code":"not_found","message":"no submitted job","retryable":false}');
+      return;
+    }
+    await streamParts(res, job.parts, job.phrase, job.gate);
+    return;
+  }
   if (req.method !== "POST" || route !== "/api/v1/lookups") {
     res.writeHead(404, { "content-type": "application/json" });
     res.end('{"code":"not_found","message":"not the lookup route","retryable":false}');
@@ -81,56 +181,8 @@ const backend = createServer(async (req, res) => {
   } catch {
     phrase = "";
   }
-  // Compose this submission's frames. Only the generated response and the
-  // dedicated preview-to-error phrase are gated; the ordinary unsupported
-  // and stored responses stream ungated.
-  let parts;
-  let gated = false;
-  if (phrase === PREVIEW_TO_ERROR_PHRASE) {
-    parts = [
-      frameFor(frames(errored), "accepted"),
-      frameFor(frames(generated), "preview"),
-      frameFor(frames(errored), "lookup_error"),
-    ];
-    gated = true;
-  } else if (/unsupported|нет такой/i.test(phrase)) {
-    parts = frames(errored);
-  } else if (/stored/i.test(phrase)) {
-    parts = frames(stored);
-  } else {
-    parts = frames(generated);
-    gated = true;
-  }
-  res.writeHead(200, {
-    "content-type": "text/event-stream; charset=utf-8",
-    "cache-control": "no-store",
-  });
-  if (!gated) {
-    for (const part of parts) res.write(part);
-    res.end();
-    return;
-  }
-  let settle;
-  const settled = new Promise((resolve) => {
-    settle = resolve;
-  });
-  const gate = { settle };
-  // Registered before any preview byte is written, so a release can never
-  // outrun the gate it settles.
-  gates.set(phrase, gate);
-  let closed = false;
-  res.once("close", () => {
-    closed = true;
-    // Remove only this response's own gate: a newer response for the same
-    // phrase keeps its gate.
-    if (gates.get(phrase) === gate) gates.delete(phrase);
-    settle();
-  });
-  for (const part of parts.slice(0, -1)) res.write(part);
-  await settled;
-  if (closed) return;
-  res.write(parts[parts.length - 1]);
-  res.end();
+  const { parts, gated } = composeParts(phrase);
+  await streamParts(res, parts, phrase, gated ? makeGate(phrase) : null);
 });
 
 await new Promise((resolve, reject) => {

@@ -584,12 +584,38 @@ final class IOSAccountSession {
     ///   means the store or the environment is broken, and the caller treats a
     ///   nil owner as the section's disabled state.
     static func make(backendKey: String,
-                     store: any IOSAccountSessionStore = KeychainAccountSessionStore())
+                     store: any IOSAccountSessionStore = KeychainAccountSessionStore(),
+                     deviceToken: DeviceTokenProvider? = nil)
         throws -> IOSAccountSession {
         let configuration = try BackendSession.productionConfiguration(backendKey)
         return IOSAccountSession(backendKey: backendKey,
-                                 identityClient: try IdentityClient(configuration: configuration),
+                                 identityClient: try IdentityClient(configuration: configuration,
+                                                                     deviceToken: deviceToken),
                                  store: store)
+    }
+
+    /// The credential of a live *account* session, or nil — with no
+    /// anonymous fallback and no request (ticket #398). A stored anonymous
+    /// session and an expired account session both answer nil; a thrown
+    /// store read also answers nil, so a transient Keychain error submits
+    /// the lookup anonymously instead of failing it.
+    func accountCredential() -> String? {
+        guard let stored = try? store.read(backendKey: backendKey) else { return nil }
+        storedSession = stored
+        guard stored.isAccount, isLive(stored) else { return nil }
+        return stored.credential
+    }
+
+    /// Drop the stored session, but only when `credential` is the one
+    /// stored (ticket #398): a 401 on a submit that presented a stale
+    /// credential must not clear a newer session stored since. A matching
+    /// credential clears the store and the in-memory session; any other
+    /// value changes nothing.
+    func invalidate(credential: String) {
+        guard let stored = try? store.read(backendKey: backendKey),
+              stored.credential == credential else { return }
+        try? store.clear(backendKey: backendKey)
+        storedSession = nil
     }
 
     /// The ticket's interface entry point: sign in over the production

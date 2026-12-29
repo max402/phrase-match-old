@@ -3,18 +3,21 @@ package dev.phrasematch.android
 import android.app.Application
 import android.os.Build
 import dev.phrasematch.android.account.AccountSessionManager
+import dev.phrasematch.android.account.KeystoreDeviceTokenStore
 import dev.phrasematch.android.account.KeystoreSessionCredentialStore
-import dev.phrasematch.android.account.OkHttpIdentityClient
 import dev.phrasematch.android.app.AppContainer
+import dev.phrasematch.android.app.identityClient
+import dev.phrasematch.android.app.lookupClient
 import dev.phrasematch.android.configuration.AndroidNetworkMonitor
 import dev.phrasematch.android.configuration.AppSettings
+import dev.phrasematch.android.configuration.BackendEndpoint
 import dev.phrasematch.android.configuration.DataStoreSettingsStore
 import dev.phrasematch.android.configuration.NetworkPolicy
 import dev.phrasematch.android.network.ClientConfiguration
-import dev.phrasematch.android.network.OkHttpPhraseMatchClient
 import dev.phrasematch.android.onboarding.detectDefaultSource
 import dev.phrasematch.android.persistence.PhraseMatchDatabase
 import dev.phrasematch.android.persistence.RoomCardStore
+import java.util.concurrent.ConcurrentHashMap
 
 /** The process home of the application-owned [AppContainer]: one settings
  *  store, one Room database, one network monitor, one Keystore-backed session
@@ -53,22 +56,31 @@ class PhraseMatchApplication : Application() {
             // key, so every backend's session owner reads and writes its own
             // session through the same Keystore-protected store.
             val sessionStore = KeystoreSessionCredentialStore(application)
+            // One device token store for the process, and one session
+            // owner per backend key (ticket #398): the lookup client and
+            // the account factory share the same manager for a backend,
+            // so a job submit reads the credential the sign-in wrote and
+            // a 401 clears the session the lookup actually used.
+            val deviceTokens = KeystoreDeviceTokenStore(application)
+            val managers = ConcurrentHashMap<String, AccountSessionManager>()
+            fun managerFor(endpoint: BackendEndpoint): AccountSessionManager =
+                managers.computeIfAbsent(endpoint.backendKey) { key ->
+                    AccountSessionManager(
+                        backendKey = key,
+                        client = identityClient(ClientConfiguration(endpoint), deviceTokens),
+                        store = sessionStore,
+                    )
+                }
             return AppContainer(
                 settingsStore = DataStoreSettingsStore.createDefault(application, defaults),
                 networkMonitor = AndroidNetworkMonitor(application),
                 networkPolicy = NetworkPolicy.installed(BuildConfig.PM_LOCAL_HTTP_HOSTS),
                 clientFactory = { endpoint ->
-                    OkHttpPhraseMatchClient(ClientConfiguration(endpoint))
+                    lookupClient(ClientConfiguration(endpoint), managerFor(endpoint), deviceTokens)
                 },
                 storeFactory = { database, backendKey -> RoomCardStore(checkNotNull(database), backendKey) },
                 database = PhraseMatchDatabase.open(application),
-                accountFactory = { endpoint ->
-                    AccountSessionManager(
-                        backendKey = endpoint.backendKey,
-                        client = OkHttpIdentityClient(ClientConfiguration(endpoint)),
-                        store = sessionStore,
-                    )
-                },
+                accountFactory = { endpoint -> managerFor(endpoint) },
             )
         }
 

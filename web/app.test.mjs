@@ -247,7 +247,7 @@ function pressEnter(page, extra = {}) {
 
 // --- sign-in page controls (#314) ------------------------------------------------
 
-/** An in-memory double of the Web Storage API sessionStorage implements. */
+/** An in-memory double of the Web Storage API localStorage implements. */
 function memoryStorage() {
   const map = new Map();
   return {
@@ -262,19 +262,19 @@ function memoryStorage() {
 }
 
 /**
- * Bind `run` with `globalThis.sessionStorage` swapped for `storageDouble`,
- * which is what web/session.mjs's store reads at bind time, and restore the
- * previous global afterwards.
+ * Bind `run` with `globalThis.localStorage` swapped for `storageDouble`,
+ * which is what the page's storage resolution reads at bind time, and
+ * restore the previous global afterwards.
  */
-function withSessionStorage(storageDouble, run) {
-  const had = Object.prototype.hasOwnProperty.call(globalThis, "sessionStorage");
-  const previous = globalThis.sessionStorage;
-  globalThis.sessionStorage = storageDouble;
+function withLocalStorage(storageDouble, run) {
+  const had = Object.prototype.hasOwnProperty.call(globalThis, "localStorage");
+  const previous = globalThis.localStorage;
+  globalThis.localStorage = storageDouble;
   try {
     return run();
   } finally {
-    if (had) globalThis.sessionStorage = previous;
-    else delete globalThis.sessionStorage;
+    if (had) globalThis.localStorage = previous;
+    else delete globalThis.localStorage;
   }
 }
 
@@ -413,23 +413,101 @@ function sseStream() {
   };
 }
 
+/** The job id the jobs transport submits with in these tests (#398). */
+const JOB_ID = readJson("mvp/job-submit.json").jobId;
+
+/** True when a responder's answer is an SSE stream, i.e. the events body. */
+function isEventStreamResponse(response) {
+  if (response == null || response.status !== 200) return false;
+  const type = typeof response.headers?.get === "function" ? response.headers.get("content-type") : null;
+  return typeof type === "string" && type.split(";")[0].trim().toLowerCase() === "text/event-stream";
+}
+
+/**
+ * Rename a stream's `accepted` frame to name the submitted job (#398): the
+ * responders answer with the stream-transport frames, whose accepted
+ * carries a requestId, but the jobs transport requires `{jobId}`. Frames
+ * are buffered until their terminating blank line, so a split frame is
+ * rewritten whole and an unterminated tail is left as-is.
+ */
+function withJobIdAccepted(response) {
+  if (response.body == null || typeof response.body.getReader !== "function") return response;
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffered = "";
+  // A frame may carry comment lines before its event line (the fixtures do).
+  const rewrite = (text) =>
+    /^event: accepted$/m.test(text)
+      ? text.replace(/^data: .*$/m, `data: ${JSON.stringify({ jobId: JOB_ID })}`)
+      : text;
+  const piped = response.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, controller) {
+        buffered += decoder.decode(chunk, { stream: true });
+        let index;
+        while ((index = buffered.indexOf("\n\n")) !== -1) {
+          controller.enqueue(encoder.encode(rewrite(buffered.slice(0, index + 2))));
+          buffered = buffered.slice(index + 2);
+        }
+      },
+      flush(controller) {
+        const tail = buffered + decoder.decode();
+        if (tail !== "") controller.enqueue(encoder.encode(rewrite(tail)));
+      },
+    })
+  );
+  return new Response(piped, { status: response.status, headers: response.headers });
+}
+
 /**
  * An injected fetch that records every lookup (method, path, parsed phrase)
- * and answers each with what `respond` returns.
+ * and answers each with what `respond` returns. The page submits jobs
+ * (#398), so one recorded call is the submit; the events GET that follows
+ * is recorded separately in `eventCalls`, answered with the responder's
+ * event stream (its `accepted` renamed to the job), and a responder that
+ * answers the submit with a non-stream response is a failed submit.
  */
 function fetchRecorder(respond) {
   const calls = [];
+  const eventCalls = [];
+  let lastPhrase = null;
+  // The event stream probed for the latest submit, handed to its events
+  // GET: `respond` runs exactly once per submission, as it did for the
+  // single POST, and a responder that pushes frames into its stream does
+  // not push them twice.
+  let probedStream = null;
   const fetchImpl = (url, init) => {
+    if (init?.method === "GET" && /^\/api\/v1\/lookup-jobs\/[^/]+\/events$/.test(url)) {
+      const eventCall = { url, method: "GET", phrase: lastPhrase, headers: init?.headers ?? {}, init };
+      eventCalls.push(eventCall);
+      eventCall.response = probedStream ?? respond(eventCall, eventCalls.length);
+      probedStream = null;
+      return withJobIdAccepted(eventCall.response);
+    }
     const call = {
       url,
       method: init?.method,
-      phrase: JSON.parse(init.body).phrase,
+      phrase: typeof init?.body === "string" ? JSON.parse(init.body).phrase : null,
+      headers: init?.headers ?? {},
+      init,
     };
+    lastPhrase = call.phrase;
     calls.push(call);
+    if (init?.method === "POST" && url === "/api/v1/lookup-jobs") {
+      // The responder's stream belongs to the events GET; probe it and, when
+      // it is a stream, answer the submit with the fixture's 201 instead.
+      const probed = respond(call, calls.length);
+      if (isEventStreamResponse(probed)) {
+        probedStream = probed;
+        return Response.json(readJson("mvp/job-submit.json"), { status: 201 });
+      }
+      call.response = probed;
+      return probed;
+    }
     call.response = respond(call, calls.length);
     return call.response;
   };
-  return { calls, fetchImpl };
+  return { calls, eventCalls, fetchImpl };
 }
 
 /** A clipboard double recording every phrase written to it. */
@@ -480,7 +558,7 @@ describe("example buttons (AC1)", () => {
     assert.equal(recorder.calls.length, 1, "Enter starts exactly one lookup");
     assert.deepEqual(
       recorder.calls.map((call) => [call.method, call.url, call.phrase]),
-      [["POST", "/api/v1/lookups", TIGHTEN_SCREWS]]
+      [["POST", "/api/v1/lookup-jobs", TIGHTEN_SCREWS]]
     );
   });
 });
@@ -1095,7 +1173,7 @@ describe("sign-in controls (#314)", () => {
     const page = addAccountControls(makePage(), { clientId: "" });
     const { calls, fetchImpl } = signInFetch();
     const { tokenFn, requests } = fakeTokenFn();
-    withSessionStorage(memoryStorage(), () => {
+    withLocalStorage(memoryStorage(), () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn });
     });
 
@@ -1124,7 +1202,7 @@ describe("sign-in controls (#314)", () => {
     const { calls, fetchImpl } = signInFetch();
     const { tokenFn, requests } = fakeTokenFn();
 
-    withSessionStorage(storage, () => {
+    withLocalStorage(storage, () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn });
     });
     assert.equal(page.signIn.disabled, false, "a configured client id enables sign-in");
@@ -1167,7 +1245,7 @@ describe("sign-in controls (#314)", () => {
     storage.setItem("phrasematch.session", JSON.stringify(ANONYMOUS_SESSION));
     const { calls, fetchImpl } = signInFetch();
 
-    withSessionStorage(storage, () => {
+    withLocalStorage(storage, () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn: fakeTokenFn().tokenFn });
     });
     assert.notEqual(page.accountStatus.textContent, "Signed in.");
@@ -1183,7 +1261,7 @@ describe("sign-in controls (#314)", () => {
     storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
     const { calls, fetchImpl } = signInFetch();
 
-    withSessionStorage(storage, () => {
+    withLocalStorage(storage, () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn: fakeTokenFn().tokenFn });
     });
     assert.equal(page.accountStatus.textContent, "Signed in.");
@@ -1200,7 +1278,7 @@ describe("sign-in controls (#314)", () => {
     const { calls, fetchImpl } = signInFetch({ nonceFirstStatus: 401 });
     const { tokenFn } = fakeTokenFn();
 
-    withSessionStorage(storage, () => {
+    withLocalStorage(storage, () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn });
     });
     // The stored credential is the anonymous one from a failed exchange, so
@@ -1228,7 +1306,7 @@ describe("sign-in controls (#314)", () => {
     const { calls, fetchImpl } = signInFetch({ exchangeStatus: 409 });
     const { tokenFn } = fakeTokenFn();
 
-    withSessionStorage(storage, () => {
+    withLocalStorage(storage, () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn });
     });
     page.signIn.dispatch("click");
@@ -1255,7 +1333,7 @@ describe("sign-in controls (#314)", () => {
       return Promise.resolve(new Response("", { status: 404 }));
     };
 
-    withSessionStorage(storage, () => {
+    withLocalStorage(storage, () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn: fakeTokenFn().tokenFn });
     });
     page.signIn.dispatch("click");
@@ -1276,7 +1354,7 @@ describe("sign-in controls (#314)", () => {
     });
     const tokenFn = () => gate.then(() => "id-token-for:nonce-1");
 
-    withSessionStorage(storage, () => {
+    withLocalStorage(storage, () => {
       bindLookupPage(page.doc, { fetchImpl, tokenFn });
     });
     page.signIn.dispatch("click");
@@ -1319,7 +1397,7 @@ describe("sign-in controls (#314)", () => {
     };
 
     try {
-      withSessionStorage(storage, () => {
+      withLocalStorage(storage, () => {
         // No tokenFn: the control falls back to its Google Identity
         // Services default token source.
         bindLookupPage(page.doc, { fetchImpl });
@@ -1337,6 +1415,98 @@ describe("sign-in controls (#314)", () => {
     } finally {
       if (hadGoogle) globalThis.google = previousGoogle;
       else delete globalThis.google;
+    }
+  });
+});
+
+describe("signed-in lookups (#398)", () => {
+  /** A page whose single lookup answers with the stored completion. */
+  function storedCardRecorder() {
+    return fetchRecorder(() => {
+      const stream = sseStream();
+      stream.push(frame("accepted", ACCEPTED));
+      stream.push(frame("complete", STORED_COMPLETE));
+      stream.close();
+      return stream.response;
+    });
+  }
+
+  it("a stored live account session submits with its credential, on the submit only (AC30)", async () => {
+    const page = makePage();
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
+    const recorder = storedCardRecorder();
+    bindLookupPage(page.doc, { fetchImpl: recorder.fetchImpl, storage });
+
+    submitOnPage(page, TIGHTEN_SCREWS);
+    await waitFor(() => page.status.textContent === "Lookup complete (stored card).");
+
+    const deviceToken = storage.getItem("phrasematch.deviceToken");
+    assert.match(deviceToken, /^[0-9a-f]{64}$/, "the page kept one 64-hex device token");
+    assert.equal(recorder.calls.length, 1);
+    assert.equal(recorder.calls[0].url, "/api/v1/lookup-jobs");
+    assert.equal(recorder.calls[0].headers["X-Session-Credential"], ACCOUNT_SESSION.credential);
+    assert.equal(recorder.calls[0].headers.Authorization, `Bearer ${deviceToken}`);
+    assert.equal(recorder.eventCalls.length, 1);
+    assert.equal(recorder.eventCalls[0].url, `/api/v1/lookup-jobs/${JOB_ID}/events`);
+    assert.equal(recorder.eventCalls[0].headers["X-Session-Credential"], undefined, "the account header never rides the events call");
+    assert.equal(recorder.eventCalls[0].headers.Authorization, `Bearer ${deviceToken}`);
+    assert.deepEqual(
+      JSON.parse(storage.getItem("phrasematch.session")),
+      { ...ACCOUNT_SESSION, account: true },
+      "a successful signed-in lookup leaves the stored session intact"
+    );
+  });
+
+  it("a stored anonymous session submits without an account credential (AC31)", async () => {
+    const page = makePage();
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.session", JSON.stringify(ANONYMOUS_SESSION));
+    const recorder = storedCardRecorder();
+    bindLookupPage(page.doc, { fetchImpl: recorder.fetchImpl, storage });
+
+    submitOnPage(page, TIGHTEN_SCREWS);
+    await waitFor(() => page.status.textContent === "Lookup complete (stored card).");
+
+    assert.equal(recorder.calls[0].headers["X-Session-Credential"], undefined, "anonymous is never sent");
+    assert.equal(recorder.eventCalls[0].headers["X-Session-Credential"], undefined);
+  });
+
+  it("a 401 job submit clears the stored account session and reports the failure (AC32)", async () => {
+    const page = addAccountControls(makePage(), { clientId: SIGN_IN_CLIENT_ID });
+    const storage = memoryStorage();
+    storage.setItem("phrasematch.session", JSON.stringify({ ...ACCOUNT_SESSION, account: true }));
+    const recorder = fetchRecorder(() =>
+      Response.json({ code: "unauthorized", message: "The session is no longer valid.", retryable: false }, { status: 401 })
+    );
+    bindLookupPage(page.doc, { fetchImpl: recorder.fetchImpl, storage });
+    assert.equal(page.accountStatus.textContent, "Signed in.", "the stored account session is announced first");
+
+    submitOnPage(page, TIGHTEN_SCREWS);
+    await waitFor(() => page.status.textContent.startsWith("Lookup failed: "));
+
+    assert.equal(recorder.calls.length, 1, "the rejected submit is not resubmitted");
+    assert.equal(recorder.calls[0].headers["X-Session-Credential"], ACCOUNT_SESSION.credential);
+    assert.equal(storage.getItem("phrasematch.session"), null, "the rejected credential is cleared");
+    assert.equal(page.accountStatus.textContent, "", "the account status no longer announces the cleared session");
+  });
+
+  it("the Google exchange carries the device token, and no other session route does (AC33)", async () => {
+    const page = addAccountControls(makePage(), { clientId: SIGN_IN_CLIENT_ID });
+    const storage = memoryStorage();
+    const { calls, fetchImpl } = signInFetch();
+    const { tokenFn } = fakeTokenFn();
+
+    bindLookupPage(page.doc, { fetchImpl, tokenFn, storage });
+    page.signIn.dispatch("click");
+    await waitFor(() => page.accountStatus.textContent === "Signed in.");
+
+    const deviceToken = storage.getItem("phrasematch.deviceToken");
+    assert.match(deviceToken, /^[0-9a-f]{64}$/);
+    const exchange = calls.find((call) => call.url === "/api/v1/sessions/google");
+    assert.equal(exchange.headers["x-device-token"], deviceToken, "the exchange carries the stored device token");
+    for (const call of calls.filter((c) => c.url !== "/api/v1/sessions/google")) {
+      assert.equal(call.headers["x-device-token"], undefined, `${call.url} carries no device token`);
     }
   });
 });

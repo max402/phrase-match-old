@@ -139,9 +139,10 @@ final class AppModel {
         configuration: BackendSession.EndpointConfiguration,
         transport: URLSession?
     ) throws -> BackendSession {
-        try BackendSession.make(rawEndpoint: rawEndpoint,
-                                databaseURL: DatabaseLocation.databaseURL(containerURL: storage.containerURL),
-                                configuration: configuration,
-                                session: transport)
+        try BackendSession.makeApp(rawEndpoint: rawEndpoint,
+                                   databaseURL: DatabaseLocation.databaseURL(containerURL: storage.containerURL),
+                                   defaults: storage.defaults,
+                                   configuration: configuration,
+                                   session: transport)
     }
 }

@@ -1,4 +1,4 @@
-// Tests for web/session.mjs (#314): the session store over sessionStorage
+// Tests for web/session.mjs (#314): the session store over Web Storage
 // and the expiry check the sign-in control reads it with. Runs offline on
 // Node 24:
 //
@@ -14,11 +14,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { SESSION_STORAGE_KEY, createSessionStore, isExpired } from "./session.mjs";
+import { SESSION_STORAGE_KEY, accountCredential, createSessionStore, isExpired } from "./session.mjs";
 
 // --- doubles ------------------------------------------------------------------
 
-/** An in-memory double of the Web Storage API sessionStorage implements. */
+/** An in-memory double of the Web Storage API localStorage implements. */
 function memoryStorage() {
   const map = new Map();
   return {
@@ -66,7 +66,7 @@ describe("session store (#314)", () => {
     store.save(issued);
     assert.deepEqual(store.get(), issued, "the credential reads back as the issued session");
     // It is stored in the injected storage under phrasematch.session, as
-    // JSON — the storage is the page's sessionStorage, not a private copy.
+    // JSON — the storage is the injected storage, not a private copy.
     assert.equal(SESSION_STORAGE_KEY, "phrasematch.session");
     assert.equal(storage.getItem("phrasematch.session"), JSON.stringify(issued));
 
@@ -93,7 +93,7 @@ describe("session store (#314)", () => {
     const storage = memoryStorage();
     createSessionStore(storage).save(ANONYMOUS_SESSION);
 
-    // A page reload builds a new store over the same sessionStorage.
+    // A page reload builds a new store over the same storage.
     const reopened = createSessionStore(storage);
     assert.deepEqual(reopened.get(), ANONYMOUS_SESSION);
   });
@@ -143,6 +143,47 @@ describe("session store (#314)", () => {
     assert.deepEqual(store.get(), ANONYMOUS_SESSION);
     store.clear();
     assert.equal(store.get(), null);
+  });
+});
+
+describe("account credential (#398)", () => {
+  const now = Date.parse("2026-12-25T00:00:00Z");
+  const live = "2027-01-01T00:00:00Z";
+  const past = "2026-01-01T00:00:00Z";
+
+  const storedStore = (session) => {
+    const store = createSessionStore(memoryStorage());
+    if (session !== null) store.save(session);
+    return store;
+  };
+
+  it("names the credential only for a live account session", () => {
+    assert.equal(
+      accountCredential(storedStore({ ...ACCOUNT_SESSION, account: true }), now),
+      ACCOUNT_SESSION.credential
+    );
+    assert.equal(accountCredential(storedStore(ANONYMOUS_SESSION), now), null, "anonymous is never sent");
+    assert.equal(
+      accountCredential(storedStore({ ...ACCOUNT_SESSION, account: true, expiresAt: past }), now),
+      null,
+      "an expired account credential is never sent"
+    );
+    assert.equal(
+      accountCredential(storedStore({ ...ACCOUNT_SESSION, account: true, expiresAt: "not a date" }), now),
+      null
+    );
+    assert.equal(
+      accountCredential(storedStore({ ...ACCOUNT_SESSION, account: true, credential: "" }), now),
+      null,
+      "an empty credential is not a credential"
+    );
+    assert.equal(accountCredential(storedStore(null), now), null, "no stored session means anonymous");
+    assert.equal(accountCredential(storedStore({ account: true }), now), null, "no expiry is not live");
+    assert.equal(
+      accountCredential(storedStore({ ...ACCOUNT_SESSION, account: "true" }), now),
+      null,
+      "only the strict account marker names an account session"
+    );
   });
 });
 

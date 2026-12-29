@@ -164,6 +164,57 @@ struct IOSAccountSessionTests {
         #expect(!account.isSignedIn)
     }
 
+    /// AC9 (#398): `accountCredential()` returns the credential only for
+    /// a live account session — nil for a stored anonymous one and for an
+    /// expired account one — and makes no request.
+    @Test("accountCredential names only a live account session")
+    func accountCredentialNamesOnlyALiveAccount() throws {
+        IdentityStubProtocol.reset(answers: [:])
+        let store = InMemoryAccountSessionStore()
+        try store.write(backendKey: Self.backendKey, session: seededAnonymousSession())
+        let account = try makeAccountSession(store: store)
+        #expect(account.accountCredential() == nil)
+
+        try store.write(backendKey: Self.backendKey, session: IOSStoredSession(
+            principalId: "principal-account",
+            credential: "expired-account",
+            expiresAt: Date(timeIntervalSinceNow: -60),
+            isAccount: true))
+        #expect(account.accountCredential() == nil)
+
+        try store.write(backendKey: Self.backendKey, session: IOSStoredSession(
+            principalId: "principal-account",
+            credential: "account-credential",
+            expiresAt: WireDate.parse(Self.futureExpiry)!,
+            isAccount: true))
+        #expect(account.accountCredential() == "account-credential")
+        #expect(IdentityStubProtocol.requests.isEmpty,
+                "accountCredential made a request")
+    }
+
+    /// AC10 (#398): `invalidate(credential:)` clears the stored session
+    /// only when the credential matches.
+    @Test("invalidate clears only the matching credential")
+    func invalidateClearsOnlyTheMatchingCredential() throws {
+        let store = InMemoryAccountSessionStore()
+        let stored = IOSStoredSession(
+            principalId: "principal-account",
+            credential: "acct-1",
+            expiresAt: WireDate.parse(Self.futureExpiry)!,
+            isAccount: true)
+        try store.write(backendKey: Self.backendKey, session: stored)
+        let account = try makeAccountSession(store: store)
+
+        account.invalidate(credential: "acct-2")
+        #expect(try store.read(backendKey: Self.backendKey) == stored)
+        #expect(account.storedSession == stored)
+
+        account.invalidate(credential: "acct-1")
+        #expect(try store.read(backendKey: Self.backendKey) == nil)
+        #expect(account.storedSession == nil)
+        #expect(!account.isSignedIn)
+    }
+
     // MARK: - The stored session is reused
 
     /// A live stored session is reused with no request of its own: the sign-in

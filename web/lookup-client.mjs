@@ -89,6 +89,19 @@ import { SseParser } from "./sse.mjs";
 /** Relative lookup route (poc-plan §4); the browser resolves it against the page. */
 export const LOOKUP_PATH = "/api/v1/lookups";
 
+/** Relative lookup-job submit route (#398); the events route is `${LOOKUP_JOBS_PATH}/{jobId}/events`. */
+export const LOOKUP_JOBS_PATH = "/api/v1/lookup-jobs";
+
+/** The UUID shape a job id and a job `accepted` frame must carry (#398). */
+const UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/**
+ * The default idempotency-key store for the jobs transport (#398), shared
+ * across lookups so a retry of a phrase reuses the key of its unfinished
+ * attempt. Callers may inject their own Map via the `pending` option.
+ */
+const defaultPending = new Map();
+
 /** Client request deadline in milliseconds (poc-plan §6: "Give the client twelve seconds"). */
 export const REQUEST_DEADLINE_MS = 12_000;
 
@@ -246,7 +259,7 @@ function monotonicNow() {
  * compatibility (§4: a name outside the contract must not break a lookup) does
  * not depend on this client recognising every name it may meet.
  */
-function checkKnownEventSequence(seen, event, payload) {
+function checkKnownEventSequence(seen, event, payload, { allowStoredAfterPreview = false } = {}) {
   if (!KNOWN_EVENTS.has(event)) return null;
   if (event === "accepted") {
     if (seen.accepted) {
@@ -265,7 +278,9 @@ function checkKnownEventSequence(seen, event, payload) {
     seen.preview = true;
     return null;
   }
-  if (event === "complete" && payload?.servedFrom === "stored" && seen.preview) {
+  // The jobs transport (#398) is the exception: a stored job previews before
+  // its stored complete, so the rule does not apply there.
+  if (event === "complete" && payload?.servedFrom === "stored" && seen.preview && !allowStoredAfterPreview) {
     return 'A "stored" complete cannot follow a preview: a stored hit sends no preview.';
   }
   return null;
@@ -303,6 +318,27 @@ function cancelResponseBody(response) {
  *   All other frames deliver the payload as parsed.
  * @param {typeof fetch} [options.fetchImpl=globalThis.fetch] Injected fetch
  *   (tests, proxy). Exactly one POST is performed per lookup.
+ * @param {"stream" | "jobs"} [options.transport="stream"] The wire shape.
+ *   "stream" is the single POST to /api/v1/lookups above; "jobs" (#398)
+ *   submits to POST /api/v1/lookup-jobs with an Idempotency-Key and a
+ *   Bearer device token — plus the account credential on the submit only,
+ *   when one is live — then consumes GET /api/v1/lookup-jobs/{jobId}/events
+ *   under the same deadline. The jobs `accepted` frame carries `{jobId}`
+ *   and a stored complete may follow a preview. A 401 on the submit while
+ *   the account header was sent reports the credential to
+ *   `onAccountRejected` once and is not resubmitted.
+ * @param {string} [options.deviceToken] The 64-hex device token, required
+ *   for the jobs transport; sent as `Authorization: Bearer` on both calls.
+ * @param {string|null} [options.accountCredential] The live account
+ *   credential read at submit time; a non-empty string is sent as
+ *   `X-Session-Credential` on the submit only. Anything else — null,
+ *   undefined, an empty string or a non-string — submits anonymously.
+ * @param {(credential: string) => void} [options.onAccountRejected] Called
+ *   once with the credential sent on a submit answered 401.
+ * @param {Map<string, string>} [options.pending] Idempotency-key store for
+ *   the jobs transport, keyed by phrase; defaults to a module-level Map.
+ *   A key is retained while its attempt is unfinished and retired on a
+ *   terminal event or any non-2xx response.
  * @param {number} [options.deadlineMs=REQUEST_DEADLINE_MS] Request deadline;
  *   the default is the contract's twelve seconds.
  * @param {() => number} [options.nowImpl=monotonicNow] Injected monotonic
@@ -319,6 +355,11 @@ export function lookup(phrase, options = {}) {
     fetchImpl = globalThis.fetch,
     deadlineMs = REQUEST_DEADLINE_MS,
     nowImpl = monotonicNow,
+    transport = "stream",
+    deviceToken,
+    accountCredential,
+    onAccountRejected,
+    pending = defaultPending,
   } = options;
 
   if (typeof phrase !== "string" || phrase.trim() === "") {
@@ -330,6 +371,16 @@ export function lookup(phrase, options = {}) {
   if (typeof nowImpl !== "function") {
     return Promise.reject(new TypeError("nowImpl must be a function"));
   }
+  if (transport !== "stream" && transport !== "jobs") {
+    return Promise.reject(new TypeError('transport must be "stream" or "jobs"'));
+  }
+  if (transport === "jobs" && (typeof deviceToken !== "string" || deviceToken === "")) {
+    return Promise.reject(new TypeError("deviceToken must be a non-empty string for the jobs transport"));
+  }
+  if (!(pending instanceof Map)) {
+    return Promise.reject(new TypeError("pending must be a Map"));
+  }
+  const jobs = transport === "jobs";
 
   // Already-cancelled work performs no POST at all ("at most one POST").
   if (signal?.aborted === true) {
@@ -351,6 +402,10 @@ export function lookup(phrase, options = {}) {
   // in handleFrame, before onEvent is invoked, so a caller never sees a frame
   // the sequence had already made impossible (review round 7).
   const seenEvents = { accepted: false, preview: false };
+
+  // The idempotency key of the in-flight jobs attempt, when any; set by the
+  // submit and retired on a terminal event or any non-2xx response (#398).
+  let pendingKey = null;
 
   const parser = new SseParser((frame) => handleFrame(frame));
 
@@ -479,6 +534,19 @@ export function lookup(phrase, options = {}) {
       finish(new ProtocolLookupError("A lookup event carried JSON data that was not one object."));
       return;
     }
+    // A jobs stream's opening frame names the submitted job (#398), not a
+    // request: exactly {jobId} as a UUID. The shared accepted schema also
+    // accepts {requestId}, which is the stream transport's shape, so the
+    // jobs shape is checked here rather than through validateEvent.
+    if (jobs && event === "accepted") {
+      const keys = Object.keys(payload);
+      if (keys.length !== 1 || keys[0] !== "jobId" || typeof payload.jobId !== "string" || !UUID_PATTERN.test(payload.jobId)) {
+        finish(
+          new ProtocolLookupError('A jobs "accepted" event must carry exactly {jobId} as a UUID.')
+        );
+        return;
+      }
+    }
     if (!validateEvent(event, payload)) {
       finish(
         new ProtocolLookupError(
@@ -493,7 +561,9 @@ export function lookup(phrase, options = {}) {
     // second preview would leave a caller holding two candidate renderings. The
     // sequence is checked here, before onEvent, so no caller has to defend
     // against a frame this client already knew was impossible.
-    const sequenceViolation = checkKnownEventSequence(seenEvents, event, payload);
+    const sequenceViolation = checkKnownEventSequence(seenEvents, event, payload, {
+      allowStoredAfterPreview: jobs,
+    });
     if (sequenceViolation !== null) {
       finish(new ProtocolLookupError(sequenceViolation));
       return;
@@ -522,6 +592,11 @@ export function lookup(phrase, options = {}) {
       }
     }
     if (!terminal) return;
+    // A terminal event retires this attempt's idempotency key (#398): the
+    // lookup is finished, so the next submission starts a new attempt.
+    if (pendingKey !== null && pending.get(phrase) === pendingKey) {
+      pending.delete(phrase);
+    }
     if (event === "complete") {
       finish(null, payload);
     } else {
@@ -531,40 +606,38 @@ export function lookup(phrase, options = {}) {
     }
   }
 
-  (async () => {
+  /**
+   * One fetch attempt, shared by the stream POST, the jobs submit and the
+   * jobs events GET. Returns the response, or undefined when the lookup
+   * already settled while the fetch was in flight (abort/timeout: the late
+   * response body is cancelled and dropped) or the fetch failed — by the
+   * budget's answer, a timeout when the budget was spent and a transport
+   * error otherwise (review round 8).
+   */
+  async function fetchOnce(url, init) {
     let response;
     try {
-      response = await fetchImpl(LOOKUP_PATH, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-        body: lookupRequest(phrase),
-        // Single-POST policy: never follow a 307/308 into a second POST
-        // (review round 1). A redirect response is a typed HTTP error.
-        redirect: "manual",
-        signal: controller.signal,
-      });
+      response = await fetchImpl(url, init);
     } catch (cause) {
-      // An abort/timeout that landed while the POST was in flight already
-      // settled; its fetch rejection is expected noise. A POST that instead
+      // An abort/timeout that landed while the fetch was in flight already
+      // settled; its fetch rejection is expected noise. A fetch that instead
       // fails after the budget was spent is the timeout that budget
       // represents, not a transport error: the deadline timer could not have
       // run, because this rejection is what woke the loop (review round 8).
-      if (finished) return;
+      if (finished) return undefined;
       if (deadlineExpired()) {
         finish(new TimeoutLookupError());
-        return;
+        return undefined;
       }
-      finish(
-        new TransportLookupError("The lookup request could not be sent.", { cause })
-      );
-      return;
+      finish(new TransportLookupError("The lookup request could not be sent.", { cause }));
+      return undefined;
     }
     if (finished) {
-      // The lookup already settled (abort/timeout) while the POST was in
+      // The lookup already settled (abort/timeout) while the fetch was in
       // flight: cancel the late response body so it is not left open
       // (review round 2), then drop the response on the floor.
       cancelResponseBody(response);
-      return;
+      return undefined;
     }
     // A response that arrives after the budget was spent is a timed-out
     // lookup, not a response to be interpreted: the timer could not have run
@@ -573,68 +646,141 @@ export function lookup(phrase, options = {}) {
     if (deadlineExpired()) {
       cancelResponseBody(response);
       finish(new TimeoutLookupError());
-      return;
+      return undefined;
     }
+    return response;
+  }
 
-    if (!response.ok) {
-      // Pre-stream errors use the {code, message, retryable} JSON envelope
-      // (poc-plan §4). The error body is read incrementally through the
-      // registered reader, so the shared cleanup in finish() cancels and
-      // releases it on every exit — a stalled 503 body cannot hold the lock
-      // or the stream open past the deadline (review round 2). An
-      // unparseable or failed error body still yields a typed HTTP error.
-      let text = "";
-      const errorBody = response.body;
-      if (errorBody != null && typeof errorBody.getReader === "function") {
-        reader = errorBody.getReader();
-        const errorDecoder = new TextDecoder();
-        for (;;) {
+  /**
+   * Read a non-2xx response's {code, message, retryable} envelope (poc-plan
+   * §4), incrementally through the registered reader so the shared cleanup
+   * in finish() cancels and releases it on every exit — a stalled error body
+   * cannot hold the lock or the stream open past the deadline (review round
+   * 2). An unparseable or failed error body within budget still yields the
+   * typed HTTP error; one that fails after the budget was spent is the
+   * timeout it represents (review round 8). Returns the parsed envelope or
+   * undefined, and leaves `finished` set when it settled instead.
+   */
+  async function readErrorEnvelope(response) {
+    let text = "";
+    const errorBody = response.body;
+    if (errorBody != null && typeof errorBody.getReader === "function") {
+      reader = errorBody.getReader();
+      const errorDecoder = new TextDecoder();
+      for (;;) {
+        if (finished) break;
+        let read;
+        try {
+          read = await reader.read();
+        } catch {
+          // A failing error body within budget still yields a typed HTTP
+          // error; one that fails after the budget was spent is the
+          // timeout it represents (review round 8), and the finished
+          // check below keeps the HTTP fallback from settling over it.
           if (finished) break;
-          let read;
-          try {
-            read = await reader.read();
-          } catch {
-            // A failing error body within budget still yields a typed HTTP
-            // error; one that fails after the budget was spent is the
-            // timeout it represents (review round 8), and the finished
-            // check below keeps the HTTP fallback from settling over it.
-            if (finished) break;
-            if (deadlineExpired()) finish(new TimeoutLookupError());
-            break;
-          }
-          // The budget covers the error body too: a 503 whose body trickles in
-          // past the deadline is a lookup that timed out, not an HTTP error the
-          // caller should still have to parse (review round 7). finish() has
-          // already cancelled and released this reader by then.
-          if (deadlineExpired()) {
-            finish(new TimeoutLookupError());
-            break;
-          }
-          if (read.done) break;
-          text += errorDecoder.decode(read.value, { stream: true });
+          if (deadlineExpired()) finish(new TimeoutLookupError());
+          break;
         }
-        if (finished) return;
-        text += errorDecoder.decode();
+        // The budget covers the error body too: a 503 whose body trickles in
+        // past the deadline is a lookup that timed out, not an HTTP error the
+        // caller should still have to parse (review round 7). finish() has
+        // already cancelled and released this reader by then.
+        if (deadlineExpired()) {
+          finish(new TimeoutLookupError());
+          break;
+        }
+        if (read.done) break;
+        text += errorDecoder.decode(read.value, { stream: true });
       }
-      let envelope;
-      try {
-        envelope = JSON.parse(text);
-      } catch {
-        envelope = undefined;
-      }
-      // finish() cancels and releases the reader registered above on this
-      // exit, so the lock is freed even after a clean end-of-body.
-      finish(
-        new HttpLookupError({
-          status: response.status,
-          code: envelope?.code,
-          message: envelope?.message,
-          retryable: envelope?.retryable,
-        })
-      );
-      return;
+      if (finished) return undefined;
+      text += errorDecoder.decode();
     }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return undefined;
+    }
+  }
 
+  /** Retire this jobs attempt's idempotency key when it is still ours (#398). */
+  function retirePendingKey() {
+    if (pendingKey !== null && pending.get(phrase) === pendingKey) {
+      pending.delete(phrase);
+    }
+    pendingKey = null;
+  }
+
+  /** Settle a non-2xx jobs response as a typed HTTP error, retiring the key. */
+  async function failHttpJobs(response, { reportRejection } = {}) {
+    const envelope = await readErrorEnvelope(response);
+    if (finished) return;
+    if (reportRejection) {
+      // A submit answered 401 while the account header was sent reports the
+      // rejected credential once and is never resubmitted (#398).
+      try {
+        onAccountRejected?.(reportRejection);
+      } catch {
+        // Reporting must not mask the HTTP failure.
+      }
+    }
+    retirePendingKey();
+    finish(
+      new HttpLookupError({
+        status: response.status,
+        code: envelope?.code,
+        message: envelope?.message,
+        retryable: envelope?.retryable,
+      })
+    );
+  }
+
+  /**
+   * Read a 2xx JSON body through the registered reader under the same
+   * deadline rules as the error envelope (#398 job submit). Returns the
+   * parsed body, or undefined when the lookup settled, the body failed
+   * within budget (a transport failure), or the body was not JSON.
+   */
+  async function readJsonBody(response) {
+    let text = "";
+    const body = response.body;
+    if (body != null && typeof body.getReader === "function") {
+      reader = body.getReader();
+      const decoder = new TextDecoder();
+      for (;;) {
+        if (finished) return undefined;
+        let read;
+        try {
+          read = await reader.read();
+        } catch (cause) {
+          if (finished) return undefined;
+          if (deadlineExpired()) finish(new TimeoutLookupError());
+          else finish(new TransportLookupError("The lookup job response could not be read.", { cause }));
+          return undefined;
+        }
+        if (deadlineExpired()) {
+          finish(new TimeoutLookupError());
+          return undefined;
+        }
+        if (read.done) break;
+        text += decoder.decode(read.value, { stream: true });
+      }
+      if (finished) return undefined;
+      text += decoder.decode();
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Consume an SSE response body: the contract's own 200 + text/event-stream
+   * check, then the read loop feeding handleFrame. Shared by the stream
+   * transport's POST and the jobs transport's events GET, so both enforce
+   * the same frame, sequence and deadline rules.
+   */
+  async function consumeStream(response) {
     // An ok response is only this contract's response if it is the response the
     // SSE contract describes: status 200 and media type text/event-stream,
     // parameters such as `charset=utf-8` allowed (review round 7). `response.ok`
@@ -719,6 +865,104 @@ export function lookup(phrase, options = {}) {
       }
       // A terminal event, abort or timeout inside handleFrame ends the loop.
     }
+  }
+
+  /**
+   * The jobs transport (#398): submit once with the phrase's idempotency
+   * key, then consume the job's events stream. The account credential is
+   * taken as the `accountCredential` value itself: only a non-empty string
+   * is sent as the account header, on the submit only — never the events
+   * call. One deadline covers both calls.
+   */
+  async function runJobs() {
+    const credential = typeof accountCredential === "string" && accountCredential !== "" ? accountCredential : null;
+    pendingKey = pending.get(phrase) ?? crypto.randomUUID();
+    pending.set(phrase, pendingKey);
+    const submitHeaders = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      Authorization: `Bearer ${deviceToken}`,
+      "Idempotency-Key": pendingKey,
+    };
+    if (credential !== null) submitHeaders["X-Session-Credential"] = credential;
+    const submit = await fetchOnce(LOOKUP_JOBS_PATH, {
+      method: "POST",
+      headers: submitHeaders,
+      body: lookupRequest(phrase),
+      // Never follow a redirect into a second submit, exactly as the stream
+      // POST is not replayed (review round 1).
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (submit === undefined) return;
+    if (!submit.ok) {
+      await failHttpJobs(submit, {
+        reportRejection: submit.status === 401 && credential !== null ? credential : undefined,
+      });
+      return;
+    }
+    if (submit.status !== 200 && submit.status !== 201) {
+      cancelResponseBody(submit);
+      finish(
+        new ProtocolLookupError(
+          `The lookup job submit answered HTTP ${submit.status}; a new or replayed job answers 200 or 201.`
+        )
+      );
+      return;
+    }
+    const submitted = await readJsonBody(submit);
+    if (finished) return;
+    if (!isJsonObject(submitted) || typeof submitted.jobId !== "string" || !UUID_PATTERN.test(submitted.jobId)) {
+      finish(new ProtocolLookupError("The lookup job submit did not answer a {jobId} as a UUID."));
+      return;
+    }
+    const events = await fetchOnce(`${LOOKUP_JOBS_PATH}/${submitted.jobId}/events`, {
+      method: "GET",
+      headers: { Accept: "text/event-stream", Authorization: `Bearer ${deviceToken}` },
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (events === undefined) return;
+    if (!events.ok) {
+      await failHttpJobs(events);
+      return;
+    }
+    await consumeStream(events);
+  }
+
+  (async () => {
+    if (jobs) {
+      await runJobs();
+      return;
+    }
+    const response = await fetchOnce(LOOKUP_PATH, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: lookupRequest(phrase),
+      // Single-POST policy: never follow a 307/308 into a second POST
+      // (review round 1). A redirect response is a typed HTTP error.
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (response === undefined) return;
+    if (!response.ok) {
+      // Pre-stream errors use the {code, message, retryable} JSON envelope
+      // (poc-plan §4). finish() cancels and releases the reader registered
+      // by readErrorEnvelope on this exit, so the lock is freed even after
+      // a clean end-of-body.
+      const envelope = await readErrorEnvelope(response);
+      if (finished) return;
+      finish(
+        new HttpLookupError({
+          status: response.status,
+          code: envelope?.code,
+          message: envelope?.message,
+          retryable: envelope?.retryable,
+        })
+      );
+      return;
+    }
+    await consumeStream(response);
     // The async wrapper must NOT return `done`: an async function adopts a
     // returned promise, so a rejection would surface twice and the wrapper's
     // own promise would float unhandled.

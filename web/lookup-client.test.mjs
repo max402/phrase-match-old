@@ -75,6 +75,7 @@ import {
   TimeoutLookupError,
   ProtocolLookupError,
   LOOKUP_PATH,
+  LOOKUP_JOBS_PATH,
   REQUEST_DEADLINE_MS,
 } from "./lookup-client.mjs";
 
@@ -2224,5 +2225,242 @@ describe("lookup known-event sequence", () => {
       assert.equal(ctl.locked, false, `${c.label}: the reader lock is released`);
       assert.equal(calls.length, 1, `${c.label}: still exactly one POST`);
     }
+  });
+});
+
+// --- Jobs transport (#398) -------------------------------------------------------
+//
+// The jobs wire shape: POST /api/v1/lookup-jobs answers {jobId} (200/201),
+// then GET /api/v1/lookup-jobs/{jobId}/events streams the same events with a
+// jobId `accepted`. The account credential rides the submit only; a 401 on
+// the submit reports it once and is never resubmitted; the idempotency key
+// is reused only while an attempt is unfinished.
+
+const DEVICE_TOKEN = "d".repeat(64);
+const JOB_ID = readJson("mvp/job-submit.json").jobId;
+
+/** A response streaming the given bytes as one event stream. */
+function bytesStreamResponse(bytes) {
+  const stream = new ReadableStream({
+    start(c) {
+      c.enqueue(bytes);
+      c.close();
+    },
+  });
+  return sseResponse(stream);
+}
+
+/** The `data:` payload of one named frame in a fixture, as text. */
+function fixtureFrameData(fixture, name) {
+  for (const block of decoder.decode(readBytes(fixture)).split("\n\n")) {
+    const lines = block.split("\n").filter((line) => line.trim() !== "" && !line.startsWith(":"));
+    if (lines.some((line) => line === `event: ${name}`)) {
+      const data = lines.find((line) => line.startsWith("data: "));
+      if (data !== undefined) return data.slice("data: ".length);
+    }
+  }
+  throw new Error(`test premise: no ${name} frame in ${fixture}`);
+}
+
+/**
+ * A jobs fetch stub: the submit answers `submitResponse` (default the
+ * fixture's 201) and every events GET streams `eventsFixture`. Calls are
+ * recorded in order.
+ */
+function jobsFetch({ eventsFixture = "mvp/job-generated.sse", submitResponse } = {}) {
+  return fetchStub((url, init) => {
+    if (init.method === "POST" && url === LOOKUP_JOBS_PATH) {
+      return submitResponse ?? Response.json(readJson("mvp/job-submit.json"), { status: 201 });
+    }
+    if (init.method === "GET" && url === `${LOOKUP_JOBS_PATH}/${JOB_ID}/events`) {
+      return bytesStreamResponse(readBytes(eventsFixture));
+    }
+    throw new Error(`unexpected call: ${init.method} ${url}`);
+  });
+}
+
+describe("jobs transport (#398)", () => {
+  it("submits a job then consumes its events, resolving the complete payload (AC23)", async () => {
+    const { fetchImpl, calls } = jobsFetch();
+    const { events, onEvent } = recordedEvents();
+
+    const result = await lookup(PHRASE, { transport: "jobs", deviceToken: DEVICE_TOKEN, onEvent, fetchImpl });
+
+    assert.equal(calls.length, 2, "one submit POST and one events GET");
+    const submit = calls[0];
+    assert.equal(submit.url, LOOKUP_JOBS_PATH);
+    assert.equal(submit.url, "/api/v1/lookup-jobs", "the submit route is relative");
+    assert.equal(submit.init.method, "POST");
+    assert.equal(submit.init.headers["Content-Type"], "application/json");
+    assert.equal(submit.init.headers.Accept, "application/json");
+    assert.equal(submit.init.headers.Authorization, `Bearer ${DEVICE_TOKEN}`);
+    assert.match(submit.init.headers["Idempotency-Key"], /^[0-9a-f-]{36}$/);
+    assert.equal(submit.init.headers["X-Session-Credential"], undefined, "no credential supplied, none sent");
+    assert.equal(submit.init.redirect, "manual");
+    assert.deepEqual(JSON.parse(submit.init.body), readJson("wire/lookup-request.json"));
+
+    const eventsCall = calls[1];
+    assert.equal(eventsCall.url, `${LOOKUP_JOBS_PATH}/${JOB_ID}/events`);
+    assert.equal(eventsCall.init.method, "GET");
+    assert.equal(eventsCall.init.headers.Accept, "text/event-stream");
+    assert.equal(eventsCall.init.headers.Authorization, `Bearer ${DEVICE_TOKEN}`);
+    assert.equal(eventsCall.init.headers["Idempotency-Key"], undefined, "the key rides the submit only");
+    assert.equal(eventsCall.init.headers["X-Session-Credential"], undefined, "the account header rides the submit only");
+    assert.equal(eventsCall.init.body, undefined);
+
+    assert.deepEqual(events[0], ["accepted", { jobId: JOB_ID }], "the jobs accepted names the submitted job");
+    assert.ok(events.some(([name]) => name === "preview"), "the preview is delivered");
+    assert.equal(result.servedFrom, "generated");
+  });
+
+  it("sends the account credential on the submit only (AC24)", async () => {
+    const { fetchImpl, calls } = jobsFetch();
+
+    await lookup(PHRASE, {
+      transport: "jobs",
+      deviceToken: DEVICE_TOKEN,
+      accountCredential: "acct-1",
+      fetchImpl,
+    });
+
+    assert.equal(calls[0].init.headers["X-Session-Credential"], "acct-1");
+    assert.equal(calls[1].init.headers["X-Session-Credential"], undefined);
+  });
+
+  it("omits the account credential when no live credential value is supplied", async () => {
+    // The option is a value, not a reader: only a non-empty string is sent,
+    // so null, undefined, an empty string and even a function are anonymous.
+    for (const accountCredential of [null, undefined, "", () => "acct-1", 42]) {
+      const { fetchImpl, calls } = jobsFetch();
+      await lookup(PHRASE, { transport: "jobs", deviceToken: DEVICE_TOKEN, accountCredential, fetchImpl, pending: new Map() });
+      assert.equal(calls.length, 2, "no live account credential still submits anonymously");
+      assert.equal(calls[0].init.headers["X-Session-Credential"], undefined);
+    }
+  });
+
+  it("a 401 submit reports the rejected credential once and makes exactly one request (AC26)", async () => {
+    const { fetchImpl, calls } = jobsFetch({
+      submitResponse: Response.json({ code: "unauthorized", message: "The session is no longer valid.", retryable: false }, { status: 401 }),
+    });
+    const rejected = [];
+    const pending = new Map();
+
+    await assert.rejects(
+      lookup(PHRASE, {
+        transport: "jobs",
+        deviceToken: DEVICE_TOKEN,
+        accountCredential: "acct-1",
+        onAccountRejected: (credential) => rejected.push(credential),
+        fetchImpl,
+        pending,
+      }),
+      (error) => {
+        assertTyped(error, "http");
+        assert.equal(error.status, 401);
+        return true;
+      }
+    );
+
+    assert.equal(calls.length, 1, "a rejected submit is never resubmitted");
+    assert.deepEqual(rejected, ["acct-1"], "the sent credential is reported exactly once");
+    assert.equal(pending.get(PHRASE), undefined, "a non-2xx submit retires the idempotency key");
+  });
+
+  it("does not report a rejection when no account header was sent", async () => {
+    const { fetchImpl } = jobsFetch({
+      submitResponse: Response.json({ code: "unauthorized", message: "no", retryable: false }, { status: 401 }),
+    });
+    const rejected = [];
+
+    await assert.rejects(
+      lookup(PHRASE, {
+        transport: "jobs",
+        deviceToken: DEVICE_TOKEN,
+        onAccountRejected: (credential) => rejected.push(credential),
+        fetchImpl,
+      }),
+      (error) => {
+        assertTyped(error, "http");
+        return true;
+      }
+    );
+    assert.deepEqual(rejected, [], "only a sent credential can be rejected");
+  });
+
+  it("reuses the idempotency key only for an unfinished attempt (AC27)", async () => {
+    const pending = new Map();
+    const jobOpts = { transport: "jobs", deviceToken: DEVICE_TOKEN, pending };
+
+    // First attempt: the events stream ends before any terminal event, so
+    // the attempt is unfinished and its key is retained.
+    const first = jobsFetch({ eventsFixture: "mvp/job-stored.sse" });
+    const firstFetchImpl = async (url, init) => {
+      if (init.method === "GET") return bytesStreamResponse(new Uint8Array(0));
+      return first.fetchImpl(url, init);
+    };
+    await assert.rejects(lookup(PHRASE, { ...jobOpts, fetchImpl: firstFetchImpl }), (error) => {
+      assertTyped(error, "eof");
+      return true;
+    });
+    const firstKey = first.calls[0].init.headers["Idempotency-Key"];
+    assert.equal(pending.get(PHRASE), firstKey, "an unfinished attempt keeps its key");
+
+    // Retry with the same key: the events stream completes, retiring it.
+    const second = jobsFetch({ eventsFixture: "mvp/job-stored.sse" });
+    await lookup(PHRASE, { ...jobOpts, fetchImpl: second.fetchImpl });
+    assert.equal(second.calls[0].init.headers["Idempotency-Key"], firstKey, "an unfinished attempt keeps its key");
+    assert.equal(pending.get(PHRASE), undefined, "a terminal event retires the key");
+
+    // A fresh attempt after completion starts with a new key.
+    const third = jobsFetch();
+    await lookup(PHRASE, { ...jobOpts, fetchImpl: third.fetchImpl });
+    assert.notEqual(third.calls[0].init.headers["Idempotency-Key"], firstKey);
+  });
+
+  it("allows a stored complete after a preview on the jobs transport", async () => {
+    const frames = [
+      `event: accepted\ndata: ${JSON.stringify({ jobId: JOB_ID })}\n\n`,
+      `event: preview\ndata: ${fixtureFrameData("wire/generated.sse", "preview")}\n\n`,
+      `event: complete\ndata: ${fixtureFrameData("wire/stored.sse", "complete")}\n\n`,
+    ];
+    const { fetchImpl } = fetchStub((url, init) => {
+      if (init.method === "POST") return Response.json(readJson("mvp/job-submit.json"), { status: 201 });
+      return bytesStreamResponse(utf8(frames.join("")));
+    });
+
+    const result = await lookup(PHRASE, { transport: "jobs", deviceToken: DEVICE_TOKEN, fetchImpl });
+    assert.equal(result.servedFrom, "stored");
+  });
+
+  it("rejects a jobs accepted frame that names a requestId instead of the jobId", async () => {
+    const frames = [
+      `event: accepted\ndata: ${JSON.stringify({ requestId: "3f9b1c7d-2a64-4e5f-9c8b-7a0d1e2f3c45" })}\n\n`,
+      `event: complete\ndata: ${fixtureFrameData("wire/stored.sse", "complete")}\n\n`,
+    ];
+    const { fetchImpl } = fetchStub((url, init) => {
+      if (init.method === "POST") return Response.json(readJson("mvp/job-submit.json"), { status: 201 });
+      return bytesStreamResponse(utf8(frames.join("")));
+    });
+
+    await assert.rejects(
+      lookup(PHRASE, { transport: "jobs", deviceToken: DEVICE_TOKEN, fetchImpl }),
+      (error) => {
+        assertTyped(error, "protocol");
+        return true;
+      }
+    );
+  });
+
+  it("rejects a submit that answers a jobId that is not a UUID", async () => {
+    const { fetchImpl } = jobsFetch({
+      submitResponse: Response.json({ jobId: "not-a-uuid" }, { status: 201 }),
+    });
+    await assert.rejects(
+      lookup(PHRASE, { transport: "jobs", deviceToken: DEVICE_TOKEN, fetchImpl }),
+      (error) => {
+        assertTyped(error, "protocol");
+        return true;
+      }
+    );
   });
 });

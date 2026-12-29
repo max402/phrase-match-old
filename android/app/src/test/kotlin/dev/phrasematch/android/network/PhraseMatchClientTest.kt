@@ -117,6 +117,8 @@ class PhraseMatchClientTest {
         requestDeadline: Duration = 15.seconds,
         eventListener: EventListener? = null,
         lookupTransport: LookupTransport = LookupTransport.RequestStream,
+        accountCredential: suspend () -> String? = { null },
+        onAccountRejected: suspend (String) -> Unit = {},
     ): OkHttpPhraseMatchClient {
         val configuration = ClientConfiguration(endpoint, lookupDeadline, requestDeadline)
         val injected = if (eventListener == null) {
@@ -124,7 +126,13 @@ class PhraseMatchClientTest {
         } else {
             OkHttpClient.Builder().eventListenerFactory { eventListener }.build()
         }
-        return OkHttpPhraseMatchClient(configuration, injected, lookupTransport)
+        return OkHttpPhraseMatchClient(
+            configuration,
+            injected,
+            lookupTransport,
+            accountCredential,
+            onAccountRejected,
+        )
     }
 
     /** What one collection of a lookup Flow produced: the events it delivered in
@@ -421,10 +429,14 @@ class PhraseMatchClientTest {
     private fun jobClient(
         lookupDeadline: Duration = 120.seconds,
         eventListener: EventListener? = null,
+        accountCredential: suspend () -> String? = { null },
+        onAccountRejected: suspend (String) -> Unit = {},
     ): OkHttpPhraseMatchClient = client(
         lookupDeadline = lookupDeadline,
         eventListener = eventListener,
         lookupTransport = LookupTransport.Jobs { deviceToken },
+        accountCredential = accountCredential,
+        onAccountRejected = onAccountRejected,
     )
 
     /** The 201 a new-key submit answers with: the mvp fixture's status
@@ -469,6 +481,82 @@ class PhraseMatchClientTest {
         assertEquals("/pm/api/v1/lookup-jobs/$jobId/events", events.url.encodedPath)
         assertEquals("Bearer $deviceToken", events.getHeader("Authorization"))
         assertEquals("text/event-stream", events.getHeader("Accept"))
+    }
+
+    @Test
+    fun signedInSubmitSendsAccountCredential() {
+        // AC14 (#398): a jobs lookup whose supplier returns `acct-1`
+        // sends `X-Session-Credential: acct-1` on the submit and not on
+        // the events request.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-generated.sse")))
+
+        val outcome = drain(jobClient(accountCredential = { "acct-1" }))
+
+        assertNull("the stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(2, server.requestCount)
+        val submit = takeRequest()
+        assertEquals("acct-1", submit.getHeader("X-Session-Credential"))
+        val events = takeRequest()
+        assertNull("the account header rides the submit only",
+            events.getHeader("X-Session-Credential"))
+    }
+
+    @Test
+    fun anonymousSubmitOmitsAccountCredential() {
+        // AC15 (#398): a jobs lookup whose supplier returns null sends
+        // no `X-Session-Credential`.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-generated.sse")))
+
+        val outcome = drain(jobClient(accountCredential = { null }))
+
+        assertNull("the stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(2, server.requestCount)
+        assertNull(takeRequest().getHeader("X-Session-Credential"))
+    }
+
+    @Test
+    fun unauthorizedSubmitInvalidatesTheSentCredentialOnce() {
+        // AC16 (#398): a 401 submit sent with `acct-1` calls
+        // `onAccountRejected("acct-1")` once, makes one request and
+        // fails with ClientFailure.Http status 401 — no resubmit.
+        server.enqueue(
+            errorResponse(
+                401,
+                """{"code":"unauthorized","message":"The session credential is unknown or expired.","retryable":false}""",
+            ),
+        )
+        val rejected = CopyOnWriteArrayList<String>()
+
+        val outcome = drain(
+            jobClient(
+                accountCredential = { "acct-1" },
+                onAccountRejected = { rejected.add(it) },
+            ),
+        )
+
+        assertEquals(emptyList<LookupEvent>(), outcome.events)
+        assertEquals(401, (outcome.typedFailure as ClientFailure.Http).status)
+        assertEquals(1, server.requestCount)
+        assertEquals("acct-1", takeRequest().getHeader("X-Session-Credential"))
+        assertEquals(listOf("acct-1"), rejected)
+    }
+
+    @Test
+    fun unreadableAccountCredentialSubmitsAnonymously() {
+        // AC17 (#398): a supplier that throws IOException still
+        // completes the lookup, submitted without the header.
+        server.enqueue(jobSubmitCreated())
+        server.enqueue(eventStream(streamBody("mvp/job-generated.sse")))
+
+        val outcome = drain(
+            jobClient(accountCredential = { throw java.io.IOException("unreadable") }),
+        )
+
+        assertNull("the stream ended as ${outcome.failure}", outcome.failure)
+        assertEquals(2, server.requestCount)
+        assertNull(takeRequest().getHeader("X-Session-Credential"))
     }
 
     @Test

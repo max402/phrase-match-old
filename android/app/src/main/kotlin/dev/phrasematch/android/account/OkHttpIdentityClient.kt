@@ -43,6 +43,7 @@ import okhttp3.Request
 class OkHttpIdentityClient(
     configuration: ClientConfiguration,
     httpClient: OkHttpClient = newHttpClient(configuration),
+    private val deviceToken: (suspend () -> String)? = null,
 ) : IdentityClient {
 
     // The deadline, cancellation tie, failure ladder and response
@@ -113,12 +114,24 @@ class OkHttpIdentityClient(
         val bytes = WIRE_JSON
             .encodeToString(ExchangeBody.serializer(), ExchangeBody(idToken))
             .toByteArray(Charsets.UTF_8)
-        val request = Request.Builder()
+        // The device token rides the session routes only (ticket #398):
+        // a provider that throws leaves the exchange without it, never
+        // fails the sign-in over a token read; only cancellation propagates.
+        val token = try {
+            deviceToken?.invoke()
+        } catch (cancellation: kotlin.coroutines.cancellation.CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        }
+        val builder = Request.Builder()
             .url(exchange.pathUrl(path))
             .header("Accept", "application/json")
             .header("Authorization", bearer(credential))
-            .post(OneShotJsonBody(bytes))
-            .build()
+        if (token != null) {
+            builder.header("X-Device-Token", token)
+        }
+        val request = builder.post(OneShotJsonBody(bytes)).build()
         return exchange.send(request) { response ->
             response.use {
                 val body = exchange.successBody(it, HTTP_CREATED)

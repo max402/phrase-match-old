@@ -104,8 +104,24 @@ final class PanelController: NSObject, NSWindowDelegate {
         // use and kept in the Keychain, so the same installation keeps
         // ownership of its own jobs across launches.
         let tokens = DeviceTokenStore(storage: KeychainDeviceTokenStorage())
+        // The account session (GH-312): the shared identity client of
+        // the same backend, its session kept in the Keychain under the
+        // backend's normalized endpoint string as the key. The client
+        // may fail to construct for the same reason the lookup client
+        // does; the account controls then fail a sign-in with
+        // `account.error` instead of crashing at launch. Built before
+        // the lookup client (ticket #398) so the job submits can present
+        // its live account credential and report a 401 back to it.
+        let identity = try? IdentityClient(deviceToken: { try tokens.token() })
+        let accountSession = identity.map {
+            MacAccountSession(client: $0,
+                              store: KeychainSessionCredentialStore(),
+                              backendKey: $0.baseURL.absoluteString)
+        }
         let remote = try? PhraseMatchClient(lookupTransport: .jobs,
-                                            deviceToken: { try tokens.token() })
+                                            deviceToken: { try tokens.token() },
+                                            accountCredential: { await accountSession?.accountCredential() ?? nil },
+                                            onAccountRejected: { await accountSession?.invalidate(credential: $0) })
         // The lookup history stays on this Mac (GH-293): completed
         // lookups are recorded into the local store, and the history
         // surface pages through it. Cards are still fetched from the
@@ -129,18 +145,6 @@ final class PanelController: NSObject, NSWindowDelegate {
         })
         let historyViewModel = remote.map {
             HistoryViewModel(client: LocalHistoryClient(store: store, remote: $0))
-        }
-        // The account session (GH-312): the shared identity client of
-        // the same backend, its session kept in the Keychain under the
-        // backend's normalized endpoint string as the key. The client
-        // may fail to construct for the same reason the lookup client
-        // does; the account controls then fail a sign-in with
-        // `account.error` instead of crashing at launch.
-        let identity = try? IdentityClient()
-        let accountSession = identity.map {
-            MacAccountSession(client: $0,
-                              store: KeychainSessionCredentialStore(),
-                              backendKey: $0.baseURL.absoluteString)
         }
         self.init(viewModel: viewModel,
                   historyViewModel: historyViewModel,

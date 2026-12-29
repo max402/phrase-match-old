@@ -262,6 +262,57 @@ struct BackendSessionTests {
         }
     }
 
+    /// AC11 (#398): a session built by `makeApp` with a seeded live
+    /// account session submits `POST /api/v1/lookup-jobs` carrying the
+    /// device-token Bearer and `X-Session-Credential`, and attaches to
+    /// the job's events route with the Bearer and no account header.
+    @Test("A makeApp session submits a signed-in lookup job")
+    func appSessionSubmitsASignedInLookupJob() async throws {
+        JobRecordingProtocol.requests = []
+        let storage = testStorage("app-signed-in-job")
+        let accountStore = InMemoryAccountStore()
+        try accountStore.write(backendKey: "http://127.0.0.1:8080", session: IOSStoredSession(
+            principalId: "principal-account",
+            credential: "acct-1",
+            expiresAt: Date(timeIntervalSinceNow: 86_400),
+            isAccount: true))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [JobRecordingProtocol.self]
+        let transport = URLSession(configuration: configuration)
+        let session = try BackendSession.makeApp(
+            rawEndpoint: "http://127.0.0.1:8080",
+            databaseURL: databaseURL(in: storage),
+            defaults: storage.defaults,
+            session: transport,
+            accountStore: accountStore)
+
+        var events: [ServerEvent] = []
+        for try await event in session.client.lookup(phrase: "делать из мухи слона") {
+            events.append(event)
+        }
+        guard case .complete = events.last else {
+            Issue.record("expected the job lookup to complete, got \(events)")
+            return
+        }
+
+        let requests = JobRecordingProtocol.requests
+        #expect(requests.count == 2, "the job lookup must be submit then events")
+        let submit = try #require(requests.first)
+        #expect(submit.httpMethod == "POST")
+        #expect(submit.url?.path == "/api/v1/lookup-jobs")
+        #expect(submit.value(forHTTPHeaderField: "X-Session-Credential") == "acct-1")
+        let deviceToken = storage.defaults.string(forKey: "phrasematch.deviceToken")
+        #expect(deviceToken?.count == 64)
+        #expect(submit.value(forHTTPHeaderField: "Authorization") == "Bearer \(deviceToken ?? "")")
+        let eventsRequest = try #require(requests.last)
+        #expect(eventsRequest.httpMethod == "GET")
+        #expect(eventsRequest.url?.path.hasSuffix("/events") == true)
+        #expect(eventsRequest.value(forHTTPHeaderField: "Authorization")
+                == "Bearer \(deviceToken ?? "")")
+        #expect(eventsRequest.value(forHTTPHeaderField: "X-Session-Credential") == nil,
+                "the account header rides the submit only")
+    }
+
     /// Every spelling of plain http a device must refuse: the simulator's development default,
     /// the other loopback spelling, a LAN address the Mac's development backend could answer on,
     /// and a public host.
@@ -785,6 +836,75 @@ private final class RecordingProtocol: URLProtocol {
                                        headerFields: ["Content-Type": "text/plain"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data("recorded".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// The in-memory account store for the `makeApp` test: one session per
+/// backend key, without touching the Keychain.
+private final class InMemoryAccountStore: IOSAccountSessionStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [String: IOSStoredSession] = [:]
+
+    func read(backendKey: String) throws -> IOSStoredSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions[backendKey]
+    }
+
+    func write(backendKey: String, session: IOSStoredSession) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        sessions[backendKey] = session
+    }
+
+    func clear(backendKey: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        sessions[backendKey] = nil
+    }
+}
+
+/// A transport that answers the durable job routes from the shared
+/// fixtures — the submit document, then the job's event stream — and
+/// remembers every request, so the `makeApp` test can assert the
+/// headers the signed-in submit carried.
+private final class JobRecordingProtocol: URLProtocol {
+    nonisolated(unsafe) static var requests: [URLRequest] = []
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        let scheme = request.url?.scheme
+        return scheme == "http" || scheme == "https"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        JobRecordingProtocol.requests.append(request)
+        let url = request.url ?? URL(string: "http://127.0.0.1:8080")!
+        let path = url.path
+        let status: Int
+        let headers: [String: String]
+        let body: Data
+        if request.httpMethod == "POST" && path == "/api/v1/lookup-jobs" {
+            status = 201
+            headers = ["Content-Type": "application/json"]
+            body = (try? FixtureLoader.data("mvp/job-submit.json")) ?? Data()
+        } else if request.httpMethod == "GET" && path.hasSuffix("/events") {
+            status = 200
+            headers = ["Content-Type": "text/event-stream"]
+            body = (try? FixtureLoader.data("mvp/job-generated.sse")) ?? Data()
+        } else {
+            status = 599
+            headers = ["Content-Type": "text/plain"]
+            body = Data("recorded".utf8)
+        }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
         client?.urlProtocolDidFinishLoading(self)
     }
 

@@ -4,12 +4,14 @@
 // /api/v1/sessions/anonymous and the Google exchange both answer 201 with
 // {"principalId", "credential", "expiresAt"}, and that response is the
 // credential's one and only appearance on the wire. This module keeps it for
-// the tab: the issued session is stored as JSON in the page's sessionStorage
-// under the key `phrasematch.session`, and read back as the same object.
+// the page: the issued session is stored as JSON in the page's Web Storage
+// (the page uses localStorage, or an in-memory fallback when it is
+// unreachable) under the key `phrasematch.session`, and read back as the
+// same object.
 //
 //   import { createSessionStore } from "./session.mjs";
 //
-//   const store = createSessionStore(globalThis.sessionStorage);
+//   const store = createSessionStore(globalThis.localStorage);
 //   store.save(issuedSession);   // after a 201
 //   store.get();                 // -> the issued session object, or null
 //   store.clear();               // forget the session
@@ -25,7 +27,7 @@
 // stored session's expiry has passed, so callers can treat an expired
 // credential as absent.
 
-/** The sessionStorage key holding the issued session, and nothing else. */
+/** The storage key holding the issued session, and nothing else. */
 export const SESSION_STORAGE_KEY = "phrasematch.session";
 
 /**
@@ -34,8 +36,8 @@ export const SESSION_STORAGE_KEY = "phrasematch.session";
  * @param {{getItem: (key: string) => string|null,
  *   setItem: (key: string, value: string) => void,
  *   removeItem: (key: string) => void} | null | undefined} storage
- *   The page's sessionStorage, or any object with the same three methods;
- *   nullish falls back to process-lifetime memory.
+ *   The page's Web Storage (localStorage on the page), or any object with
+ *   the same three methods; nullish falls back to process-lifetime memory.
  * @returns {{
  *   get: () => object|null,          // the stored session, or null
  *   save: (session: object) => void, // store an issued-session body; a
@@ -79,6 +81,28 @@ export function createSessionStore(storage) {
       }
     },
   };
+}
+
+/**
+ * The credential a signed-in writer's lookups are submitted with (#398),
+ * read at submit time from the stored session: the credential only when
+ * the stored session is a live account session — `account === true`, not
+ * expired and a non-empty string credential — and `null` otherwise, so
+ * anonymous, expired and unreadable sessions submit anonymously and no
+ * request is made to find out. Reading makes no request and creates no
+ * session: the store is the only source.
+ *
+ * @param {ReturnType<typeof createSessionStore>} store The session store.
+ * @param {number} [now=Date.now()] The moment to compare expiry against.
+ * @returns {string|null} The account credential, or null when none is live.
+ */
+export function accountCredential(store, now = Date.now()) {
+  const stored = store.get();
+  if (stored === null || stored === undefined || typeof stored !== "object") return null;
+  if (stored.account !== true) return null;
+  if (typeof stored.credential !== "string" || stored.credential === "") return null;
+  if (isExpired(stored, now)) return null;
+  return stored.credential;
 }
 
 /**

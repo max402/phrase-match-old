@@ -40,6 +40,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  LOOKUP_JOBS_ROUTE,
   LOOKUP_ROUTE,
   MAX_REQUEST_BYTES,
   STATIC_ROUTES,
@@ -54,6 +55,17 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 /** The shared wire fixture the mock upstream replays for its default case. */
 const GENERATED_SSE = readFileSync(
   path.resolve(here, "..", "contract", "fixtures", "wire", "generated.sse"),
+  "utf8"
+);
+
+/** The jobs fixture the mock upstream answers a submit with (#398), and the
+ *  events stream its events route replays, accepted naming that job. */
+const JOB_SUBMIT = JSON.parse(
+  readFileSync(path.resolve(here, "..", "contract", "fixtures", "mvp", "job-submit.json"), "utf8")
+);
+const JOB_ID = JOB_SUBMIT.jobId;
+const JOB_GENERATED_SSE = readFileSync(
+  path.resolve(here, "..", "contract", "fixtures", "mvp", "job-generated.sse"),
   "utf8"
 );
 
@@ -197,6 +209,22 @@ function createMockUpstream({ onRequest, onUpstreamClosed } = {}) {
 
       if (req.method === "GET" && pathname === "/health") {
         json(200, { status: "ok" });
+        return;
+      }
+      // The lookup-job routes (#398): a submit answers the fixture's 201
+      // job, and the events route replays the fixture's generated job
+      // stream, so a forwarded jobs lookup is visible in `requests` with
+      // its headers and resolves end to end through the proxy.
+      if (req.method === "POST" && pathname === LOOKUP_JOBS_ROUTE) {
+        json(201, JOB_SUBMIT);
+        return;
+      }
+      if (req.method === "GET" && new RegExp(`^${LOOKUP_JOBS_ROUTE}/[^/]+/events$`).test(pathname)) {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-store",
+        });
+        res.end(JOB_GENERATED_SSE);
         return;
       }
       // The session routes (#314): any listed session path answers an
@@ -432,10 +460,14 @@ function postWithoutHost(port, body) {
 }
 
 
-/** The real lookup client aimed at a running companion proxy. */
+/** The real lookup client aimed at a running companion proxy, pinned to
+ *  the legacy stream transport the proxy tests exercise (#398): the page
+ *  wiring asks for jobs, but the mock's hold and redirect phrase routing
+ *  is stream-shaped, and these tests are about the proxy, not the page's
+ *  transport. */
 function proxiedLookup(proxyPort) {
   const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init);
-  return (phrase, options) => lookup(phrase, { ...options, fetchImpl });
+  return (phrase, options) => lookup(phrase, { ...options, transport: "stream", fetchImpl });
 }
 
 // --- test doubles for the session and page-wiring tests ------------------------
@@ -867,6 +899,67 @@ if (process.argv.includes("--serve-mock")) {
         assert.equal(mock.requests.length, 1);
         assert.equal(mock.requests[0].headers.authorization, undefined);
         assert.equal(mock.requests[0].headers["x-device-token"], undefined);
+      });
+    });
+  });
+
+  describe("companion proxy: lookup-job routes (#398)", () => {
+    it("forwards a jobs lookup end to end, the account header on the submit only (AC28)", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        const fetchImpl = (url, init) => fetch(`http://127.0.0.1:${proxyPort}${url}`, init);
+        const result = await lookup("делать из мухи слона", {
+          transport: "jobs",
+          deviceToken: "d".repeat(64),
+          accountCredential: "acct-1",
+          fetchImpl,
+        });
+        assert.equal(result.servedFrom, "generated", "the jobs stream resolves through the proxy");
+
+        assert.equal(mock.requests.length, 2, "the submit and the events GET, nothing else");
+        const [submit, events] = mock.requests;
+        assert.deepEqual([submit.method, submit.pathname], ["POST", LOOKUP_JOBS_ROUTE]);
+        assert.equal(submit.headers.authorization, "Bearer " + "d".repeat(64));
+        assert.match(submit.headers["idempotency-key"], /^[0-9a-f-]{36}$/);
+        assert.equal(submit.headers["x-session-credential"], "acct-1", "the account header rides the submit");
+        assert.equal(submit.phrase, "делать из мухи слона");
+        assert.deepEqual([events.method, events.pathname], ["GET", `${LOOKUP_JOBS_ROUTE}/${JOB_ID}/events`]);
+        assert.equal(events.headers.authorization, "Bearer " + "d".repeat(64));
+        assert.equal(events.headers["x-session-credential"], undefined, "the account header never rides the events call");
+        assert.equal(events.headers["idempotency-key"], undefined);
+      });
+    });
+
+    it("refuses wrong methods and non-UUID or status job paths here, never upstream (AC29)", async () => {
+      await withProxy(async ({ mock, proxyPort }) => {
+        assert.equal((await rawRequest(proxyPort, { pathname: LOOKUP_JOBS_ROUTE })).status, 405, "GET the submit route");
+        assert.equal(
+          (await rawRequest(proxyPort, { method: "POST", pathname: `${LOOKUP_JOBS_ROUTE}/${JOB_ID}/events`, body: "{}" })).status,
+          405,
+          "POST the events route"
+        );
+        assert.equal(
+          (await rawRequest(proxyPort, { pathname: `${LOOKUP_JOBS_ROUTE}/not-a-uuid/events` })).status,
+          404,
+          "a non-UUID job id is not an events route"
+        );
+        assert.equal(
+          (await rawRequest(proxyPort, { pathname: `${LOOKUP_JOBS_ROUTE}/${JOB_ID}` })).status,
+          404,
+          "the status route is not forwarded"
+        );
+        assert.equal(
+          (await rawRequest(proxyPort, { pathname: `${LOOKUP_JOBS_ROUTE}/${JOB_ID}/events/extra` })).status,
+          404,
+          "a deeper path is not an events route"
+        );
+        // The device-token module is served statically, for the page's
+        // jobs transport.
+        const deviceToken = await rawRequest(proxyPort, { pathname: "/device-token.mjs" });
+        assert.equal(deviceToken.status, 200);
+        assert.equal(deviceToken.headers["content-type"], "text/javascript; charset=utf-8");
+        assert.ok(deviceToken.body.includes("getDeviceToken"));
+        // None of the above reached the upstream.
+        assert.deepEqual(mock.requests, []);
       });
     });
   });

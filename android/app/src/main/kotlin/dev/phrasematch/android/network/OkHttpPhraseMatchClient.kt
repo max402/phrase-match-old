@@ -90,6 +90,8 @@ class OkHttpPhraseMatchClient(
     private val configuration: ClientConfiguration,
     httpClient: OkHttpClient = OkHttpClient(),
     private val lookupTransport: LookupTransport = LookupTransport.RequestStream,
+    private val accountCredential: suspend () -> String? = { null },
+    private val onAccountRejected: suspend (String) -> Unit = {},
 ) : PhraseMatchClient {
 
     /** The JSON half, on the request budget. [JsonCardTransport] builds its own
@@ -150,16 +152,25 @@ class OkHttpPhraseMatchClient(
      *  token as its Bearer credential and the collection's idempotency key.
      *  The body is pre-encoded, so an invalid phrase threw before this call
      *  existed, exactly as on the request-stream path. */
-    private fun jobSubmitRequest(body: OneShotJsonBody, token: String, key: String): Request {
+    private fun jobSubmitRequest(
+        body: OneShotJsonBody,
+        token: String,
+        key: String,
+        accountCredential: String? = null,
+    ): Request {
         val url = configuration.endpoint.baseUrl.newBuilder()
             .addEncodedPathSegments(LOOKUP_JOBS_PATH)
             .build()
-        return Request.Builder()
+        val builder = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $token")
             .header("Idempotency-Key", key)
-            .post(body)
-            .build()
+        // The live account credential rides the submit only (ticket #398);
+        // the events call proves ownership with the device token alone.
+        if (accountCredential != null) {
+            builder.header("X-Session-Credential", accountCredential)
+        }
+        return builder.post(body).build()
     }
 
     /** The events call of one job (GH-285): the same Bearer credential as the
@@ -243,14 +254,31 @@ class OkHttpPhraseMatchClient(
         currentCall: AtomicReference<Call?>,
     ) {
         val token = jobs.deviceToken()
+        // The live account credential, read once per collection before the
+        // submit's budget is computed (ticket #398). A read that throws
+        // submits anonymously — only cancellation propagates.
+        val credential = try {
+            accountCredential()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        }
 
         val submitRemaining = configuration.lookupDeadline - started.elapsedNow()
         if (submitRemaining <= Duration.ZERO) throw ClientFailure.Timeout
         val submitCall = streamClientFor(submitRemaining)
-            .newCall(jobSubmitRequest(body, token, key))
+            .newCall(jobSubmitRequest(body, token, key, credential))
         currentCall.set(submitCall)
         val jobId = awaitHeaderBlock(submitCall).use { response ->
             if (response.code != 200 && response.code != 201) {
+                // A 401 on a submit that presented an account credential
+                // means that credential is no longer accepted: report it
+                // (once, for the value this submit sent) before throwing,
+                // and never resubmit. An anonymous 401 has nothing to report.
+                if (response.code == 401 && credential != null) {
+                    reportAccountRejection(credential)
+                }
                 // A refusal is the JSON error the contract says it is; for a
                 // 409 lookup_in_progress the envelope's optional jobId member
                 // decodes through WireJson and is dropped with it.
@@ -271,6 +299,19 @@ class OkHttpPhraseMatchClient(
         awaitHeaderBlock(eventsCall).use { response ->
             requireEventStream(response)
             sendEvents(response.body, started)
+        }
+    }
+
+    /** Report a credential the submit was answered 401 for. A failure of
+     *  the report itself — other than cancellation — is ignored: the
+     *  lookup's typed HTTP failure is the verdict either way (ticket #398). */
+    private suspend fun reportAccountRejection(credential: String) {
+        try {
+            onAccountRejected(credential)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // The rejection report is best-effort; the 401 still throws.
         }
     }
 

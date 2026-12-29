@@ -179,13 +179,15 @@ private func encodedPath(of url: URL?) -> String? {
 
 /// An identity client on the suite's stub transport.
 private func makeIdentityClient(baseURLString: String = "http://127.0.0.1:8080",
-                                requestDeadline: TimeInterval = PhraseMatchClient.resourceDeadline
+                                requestDeadline: TimeInterval = PhraseMatchClient.resourceDeadline,
+                                deviceToken: DeviceTokenProvider? = nil
 ) throws -> IdentityClient {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [StubURLProtocol.self]
     return try IdentityClient(baseURLString: baseURLString,
                               session: URLSession(configuration: configuration),
-                              requestDeadline: requestDeadline)
+                              requestDeadline: requestDeadline,
+                              deviceToken: deviceToken)
 }
 
 private let principalId = "11111111-1111-1111-1111-111111111111"
@@ -298,6 +300,38 @@ private let jsonHeaders = ["Content-Type": "application/json"]
         #expect(recorded.value(forHTTPHeaderField: "Content-Type") == "application/json")
         let sentBody = try #require(StubURLProtocol.body(of: recorded))
         #expect(String(data: sentBody, encoding: .utf8) == #"{"idToken":"tok"}"#)
+    }
+
+    /// AC4 (#398): `exchangeGoogle` on a client with device token `dt`
+    /// sends `X-Device-Token: dt`.
+    @Test func exchangeSendsDeviceTokenHeader() async throws {
+        StubURLProtocol.handler = { _, proto in
+            proto.respond(status: 201, headers: jsonHeaders,
+                          body: issuedSessionBody(credential: "cred-account"))
+        }
+        let client = try makeIdentityClient(deviceToken: { "dt" })
+        _ = try await client.exchangeGoogle(credential: "cred-1", idToken: "tok")
+
+        let recorded = try #require(StubURLProtocol.recordedRequests.first)
+        #expect(encodedPath(of: recorded.url) == "/api/v1/sessions/google")
+        #expect(recorded.value(forHTTPHeaderField: "X-Device-Token") == "dt")
+        #expect(StubURLProtocol.recordedRequests.count == 1)
+    }
+
+    /// AC5 (#398): `restoreGoogle` on a client with device token `dt`
+    /// sends `X-Device-Token: dt`.
+    @Test func restoreSendsDeviceTokenHeader() async throws {
+        StubURLProtocol.handler = { _, proto in
+            proto.respond(status: 201, headers: jsonHeaders,
+                          body: issuedSessionBody(credential: "cred-restored"))
+        }
+        let client = try makeIdentityClient(deviceToken: { "dt" })
+        _ = try await client.restoreGoogle(credential: "cred-1", idToken: "tok")
+
+        let recorded = try #require(StubURLProtocol.recordedRequests.first)
+        #expect(encodedPath(of: recorded.url) == "/api/v1/sessions/google/restore")
+        #expect(recorded.value(forHTTPHeaderField: "X-Device-Token") == "dt")
+        #expect(StubURLProtocol.recordedRequests.count == 1)
     }
 
     // MARK: AC3 — the configured prefix survives on the wire
