@@ -20,8 +20,10 @@ import Testing
 @MainActor
 // Serialized: two cases share the process-global `RecordingProtocol.requests` tally, so they
 // must not interleave with each other.
+// `FixtureTestSupport` supplies the bounded `waitUntil`/`settle` the job-route case waits on,
+// the same helpers the streaming and offline suites use.
 @Suite("BackendSession", .serialized)
-struct BackendSessionTests {
+struct BackendSessionTests: FixtureTestSupport {
     /// AC6: one backend answered through different valid spellings is one backend. Host case,
     /// an explicit default port and a trailing slash are spelling, not identity (ADR 0001
     /// item 8), so none of them may split a cache or replace a running session.
@@ -222,44 +224,110 @@ struct BackendSessionTests {
         #expect(ran == ["lookup", "history", "late"])
     }
 
-    /// AC4 (GH-284): the app's behaviour is unchanged — a production session still runs its
-    /// lookup on the request stream. The client under test is the one `BackendSession.make`
-    /// composes, and the only request its lookup performs through a counting transport is
-    /// `POST /api/v1/lookups`: no durable job route is touched, because nothing turns `.jobs`
-    /// on in the app yet.
-    @Test("A production session still runs its lookup on the request stream")
-    func productionSessionStillUsesTheRequestStream() async throws {
-        RecordingProtocol.requests = []
-        let storage = testStorage("request-stream")
-        let transport = URLSession(configuration: Self.recordingConfiguration())
-        let session = try BackendSession.make(rawEndpoint: "https://pilot.example.org",
+    /// AC1 (ticket #359): the configured production session runs its lookup as a durable job.
+    /// The client under test is the one `BackendSession.make` composes, over the Debug fixture
+    /// transport: its lookup performs exactly two requests — the job submit and the job's event
+    /// stream — on the job paths, and it reaches `complete` on the job fixture's terminal frame.
+    @Test("The configured production session looks up on the job routes")
+    func sessionLookupUsesTheJobRoutes() async throws {
+        await FixtureTransportLease.acquire()
+        defer { FixtureTransportLease.release() }
+        try FixtureURLProtocol.install(fixture: "generated")
+        defer { FixtureURLProtocol.reset() }
+
+        let storage = testStorage("job-routes")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FixtureURLProtocol.self]
+        let transport = URLSession(configuration: configuration)
+        let session = try BackendSession.make(rawEndpoint: "https://fixture.invalid",
                                               databaseURL: databaseURL(in: storage),
                                               session: transport)
+        let eventsPath = jobEventsPath(try fixtureJobID())
 
-        var events: [ServerEvent] = []
-        var failure: (any Error)?
-        do {
-            for try await event in session.client.lookup(phrase: "делать из мухи слона") {
-                events.append(event)
+        let collector = LookupEventCollector()
+        let consumer = Task {
+            do {
+                for try await event in session.client.lookup(phrase: "делать из мухи слона") {
+                    collector.append(event)
+                }
+            } catch {
+                collector.fail(error)
             }
-        } catch {
-            failure = error
+            collector.finish()
+        }
+        defer { consumer.cancel() }
+
+        // The submit, the events attach, and the frames their position releases at once.
+        try await waitUntil("the submit and the frames before the preview") {
+            FixtureURLProtocol.trace.count == 6 && collector.all.count == 1
+        }
+        FixtureURLProtocol.releasePreview()
+        FixtureURLProtocol.releaseTerminal()
+        try await waitUntil("the terminal event") { collector.isStopped }
+
+        #expect(collector.lastFailure == nil,
+                "a released job lookup must end without a failure, got \(String(describing: collector.lastFailure))")
+        let delivered = collector.all
+        #expect(delivered.count == 3)
+        guard case .complete = delivered.last else {
+            Issue.record("expected a complete event last, got \(delivered)")
+            return
+        }
+
+        let requests = FixtureURLProtocol.trace.filter { $0.hasPrefix("request ") }
+        #expect(requests.count == 2,
+                "the lookup must be exactly the two job requests, got \(requests)")
+        #expect(FixtureURLProtocol.trace.prefix(4)
+                == [jobSubmitTraceLine, "respond 201",
+                    "request GET \(eventsPath)", "respond 200"],
+                "the session must submit to the job route and attach to the job's events")
+    }
+
+    /// AC3 (ticket #359): two sessions built with `DeviceTokenStore` instances over the same
+    /// defaults suite send the same Bearer device token — the installation owns one token, and
+    /// the first use of either creates it while the second reads it back. The counting
+    /// transport answers 599, so each submit fails as the typed HTTP failure, but the request
+    /// with its Bearer header is on record either way.
+    @Test("Two sessions on one defaults suite send the same device token")
+    func sessionsOnOneSuiteSendTheSameDeviceToken() async throws {
+        RecordingProtocol.requests = []
+        let storage = testStorage("device-token-sessions")
+        let transport = URLSession(configuration: Self.recordingConfiguration())
+
+        // Two stores of their own over the one suite — method references rather than a
+        // local closure, because a closure declared in this `@MainActor` context would
+        // carry the actor into the client's `@Sendable` provider.
+        let firstStore = DeviceTokenStore(
+            storage: DefaultsDeviceTokenStorage(defaults: storage.defaults))
+        let secondStore = DeviceTokenStore(
+            storage: DefaultsDeviceTokenStorage(defaults: storage.defaults))
+        let first = try BackendSession.make(rawEndpoint: "https://pilot.example.org",
+                                            databaseURL: databaseURL(in: storage),
+                                            session: transport,
+                                            deviceToken: firstStore.token)
+        let second = try BackendSession.make(rawEndpoint: "https://pilot.example.org",
+                                             databaseURL: databaseURL(in: storage),
+                                             session: transport,
+                                             deviceToken: secondStore.token)
+
+        for session in [first, second] {
+            do {
+                for try await _ in session.client.lookup(phrase: "делать из мухи слона") {}
+            } catch {
+                // The recorder answers 599: the submit fails, with its token on record.
+            }
         }
 
         let requests = RecordingProtocol.requests
-        #expect(requests.count == 1,
-                "the lookup must be exactly one request, got \(requests.map(\.url?.path))")
-        #expect(requests.first?.httpMethod == "POST")
-        #expect(requests.first?.url?.path == "/api/v1/lookups",
-                "the production session must still send the request-stream lookup, not a job route")
-        // The recorder answers 599, so the stream ends as the typed HTTP failure the request
-        // stream always produced: the lookup fails where it always failed, on the route it
-        // always used.
-        #expect(events.isEmpty)
-        guard case .http(599, _) = failure as? PhraseMatchClientError else {
-            Issue.record("expected the typed 599 failure, got \(String(describing: failure))")
-            return
-        }
+        #expect(requests.count == 2,
+                "each session's lookup must submit once, got \(requests.map(\.url?.path))")
+        #expect(requests.allSatisfy { $0.url?.path == "/api/v1/lookup-jobs" },
+                "the session must submit to the job route, not the old lookup route")
+        let tokens = requests.map { $0.value(forHTTPHeaderField: "Authorization") }
+        #expect(tokens[0] == tokens[1],
+                "two stores over one defaults suite must send the installation's one token")
+        #expect(tokens[0]?.hasPrefix("Bearer ") == true,
+                "the token travels as the contract's Bearer credential")
     }
 
     /// Every spelling of plain http a device must refuse: the simulator's development default,
@@ -759,6 +827,40 @@ private func testCard(id: UUID) -> CardEnvelope {
             ],
             usageNotes: ["About small problems made large."],
             origin: CardOrigin(status: "imagery", note: "From the image of a flea made large.")))
+}
+
+/// Thread-safe collection of what one lookup stream produced, the same shape the fixture
+/// transport's suites collect with — one here so the job-route case can wait for the stream
+/// to end without borrowing another file's private collector.
+private final class LookupEventCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [ServerEvent] = []
+    private var failure: (any Error)?
+    private var stopped = false
+
+    func append(_ event: ServerEvent) {
+        lock.lock(); events.append(event); lock.unlock()
+    }
+
+    func fail(_ error: any Error) {
+        lock.lock(); failure = error; stopped = true; lock.unlock()
+    }
+
+    func finish() {
+        lock.lock(); stopped = true; lock.unlock()
+    }
+
+    var all: [ServerEvent] {
+        lock.lock(); defer { lock.unlock() }; return events
+    }
+
+    var lastFailure: (any Error)? {
+        lock.lock(); defer { lock.unlock() }; return failure
+    }
+
+    var isStopped: Bool {
+        lock.lock(); defer { lock.unlock() }; return stopped
+    }
 }
 
 /// A transport that remembers every request it was asked to perform and answers 599.

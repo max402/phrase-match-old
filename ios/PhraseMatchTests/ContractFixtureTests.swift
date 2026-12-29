@@ -370,7 +370,10 @@ final class DeliveryStateLog: @unchecked Sendable {
     }
 }
 
-/// A real client over a session whose only transport is `ScriptedBackend`.
+/// A real client over a session whose only transport is `ScriptedBackend`, on the
+/// durable job routes (ticket #359): every lookup this suite drives submits
+/// `POST /api/v1/lookup-jobs` and then attaches to the job's event stream, so a
+/// lookup's plans are the submit's answer followed by the stream's.
 @MainActor
 private func scriptedClient(plans: [StreamPlan]) throws -> PhraseMatchClient {
     ScriptedBackend.reset(plans: plans)
@@ -382,7 +385,19 @@ private func scriptedClient(plans: [StreamPlan]) throws -> PhraseMatchClient {
                                            policy: .mobile,
                                            lookupDeadline: 30,
                                            requestDeadline: 10),
-        session: session)
+        session: session,
+        lookupTransport: .jobs)
+}
+
+/// The job submit's staged answer: `201` with the shared `mvp/job-submit.json`
+/// document, whose `jobId` is the id the client then attaches to. Stage one of
+/// these in front of every lookup's stream plan.
+@MainActor
+private func jobSubmitPlan() throws -> StreamPlan {
+    StreamPlan(status: 201,
+               headers: ["Content-Type": "application/json"],
+               chunks: [try FixtureLoader.data("mvp/job-submit.json")],
+               holdTail: false)
 }
 
 // MARK: - The suite
@@ -453,16 +468,19 @@ struct ContractFixtureTests: FixtureTestSupport {
         let snapshot = seeded ? cachedSnapshot() : nil
         if let snapshot { try await store.upsert(snapshot) }
 
+        // On the job routes (ticket #359) every lookup is two requests — the submit's
+        // answer, then the event stream — so each lookup's plans lead with the submit.
+        // The offline run stages nothing: the coordinator refuses before a request.
         var plans: [StreamPlan]
         if offlineRun {
-            plans = [StreamPlan(status: 200, headers: eventStreamHeaders, chunks: [],
-                                holdTail: true)]
+            plans = []
         } else if superseded {
-            plans = [try streamPlan(for: scenario),
+            plans = [try jobSubmitPlan(), try streamPlan(for: scenario),
+                     try jobSubmitPlan(),
                      StreamPlan(status: 200, headers: eventStreamHeaders, chunks: [],
                                 holdTail: true)]
         } else {
-            plans = [try streamPlan(for: scenario)]
+            plans = [try jobSubmitPlan(), try streamPlan(for: scenario)]
         }
 
         let client = try scriptedClient(plans: plans)
@@ -483,8 +501,9 @@ struct ContractFixtureTests: FixtureTestSupport {
                 log.stateNames.last == "idle"
             }
             // The frame a connected stream would still have sent, queued behind
-            // the cancellation: it may change nothing.
-            ScriptedBackend.releaseHeldTail(ofRequest: 0)
+            // the cancellation: it may change nothing. The held tail is the
+            // lookup's events request — the second of its two job requests.
+            ScriptedBackend.releaseHeldTail(ofRequest: 1)
             await settle()
 
         case "supersede-after-preview":
@@ -492,10 +511,10 @@ struct ContractFixtureTests: FixtureTestSupport {
                 log.stateNames.last == "provisional"
             }
             coordinator.submit(phrase: "второй  раз")
-            try await waitUntil("the replacement's request, \(scenario.id)") {
-                ScriptedBackend.requests.count == 2
+            try await waitUntil("the replacement's submit, \(scenario.id)") {
+                ScriptedBackend.requests.count == 3
             }
-            ScriptedBackend.releaseHeldTail(ofRequest: 0)
+            ScriptedBackend.releaseHeldTail(ofRequest: 1)
             await settle()
 
         default:
@@ -519,8 +538,9 @@ struct ContractFixtureTests: FixtureTestSupport {
         #expect(failure.retryable == scenario.retryable,
                 "scenario \(scenario.id) reported retryable \(String(describing: failure.retryable)), wanted \(String(describing: scenario.retryable))")
 
-        // Exactly the requests the vector describes.
-        let wantedRequests = offlineRun ? 0 : (superseded ? 2 : 1)
+        // Exactly the requests the vector describes: the coordinator's one lookup per
+        // press, carried on the job routes as a submit and an events attach each.
+        let wantedRequests = offlineRun ? 0 : (superseded ? 4 : 2)
         #expect(ScriptedBackend.requests.count == wantedRequests,
                 "scenario \(scenario.id) sent \(ScriptedBackend.requests.count) requests, wanted \(wantedRequests)")
 
@@ -657,6 +677,7 @@ struct ContractFixtureTests: FixtureTestSupport {
         let requestFixture = try JSONDecoder().decode(
             RequestFixture.self, from: FixtureLoader.data("wire/lookup-request.json"))
         let client = try scriptedClient(plans: [
+            try jobSubmitPlan(),
             StreamPlan(status: 200, headers: ["Content-Type": "text/event-stream"],
                        chunks: sseFrameChunks(try FixtureLoader.data("wire/stored.sse")),
                        holdTail: false),
@@ -664,8 +685,15 @@ struct ContractFixtureTests: FixtureTestSupport {
         for try await _ in client.lookup(phrase: requestFixture.phrase) {}
         let request = try #require(ScriptedBackend.requests.first, "the lookup sent no request")
         #expect(request.httpMethod == "POST", "the lookup used \(request.httpMethod ?? "none")")
-        #expect(request.url?.path == "/api/v1/lookups",
+        // Ticket #359: the lookup runs on the durable job routes — the submit first,
+        // carrying the contract's request body, then the job's events attach.
+        #expect(request.url?.path == "/api/v1/lookup-jobs",
                 "the lookup went to \(request.url?.path ?? "none")")
+        let eventsRequest = try #require(ScriptedBackend.requests.dropFirst().first,
+                                         "the submit was not followed by an events attach")
+        #expect(eventsRequest.httpMethod == "GET")
+        #expect(eventsRequest.url?.path == jobEventsPath(try fixtureJobID()),
+                "the events attach went to \(eventsRequest.url?.path ?? "none")")
         let body = try JSONDecoder().decode(
             RequestFixture.self, from: try #require(ScriptedBackend.bodies.first))
         #expect(body.phrase == requestFixture.phrase, "the request carried \(body.phrase)")

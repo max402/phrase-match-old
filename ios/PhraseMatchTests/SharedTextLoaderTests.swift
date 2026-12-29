@@ -27,7 +27,10 @@ private enum ShareFixtureMode {
     case offline
 }
 
-/// The contract's stream fixtures, replayed for one host each.
+/// The contract's stream fixtures, replayed for one host each — on the durable job routes
+/// (ticket #359): `POST /api/v1/lookup-jobs` is answered `201` with the shared
+/// `mvp/job-submit.json` document, and the job's `GET /api/v1/lookup-jobs/<id>/events`
+/// attach is answered with the host's stream fixture, gated the way it always was.
 ///
 /// `FixtureURLProtocol`'s fixture, gates and trace are per install and process-wide, which is what a
 /// launched UI-test process needs — and what a second test in the same process must not share,
@@ -49,15 +52,21 @@ private final class ShareFixtureProtocol: URLProtocol, @unchecked Sendable {
         let frames: [Data]
         /// Whether this host answers as a device with no connection.
         let isOffline: Bool
+        /// What `POST /api/v1/lookup-jobs` answers with: the shared submit document, unchanged.
+        let jobSubmit: Data
+        /// The job the submit names, which is the id the events route's path carries.
+        let jobID: UUID
 
         private let lock = NSLock()
         private var released: Set<Stage> = []
         private var response: ShareFixtureProtocol?
         private var lines: [String] = []
 
-        init(frames: [Data], isOffline: Bool) {
+        init(frames: [Data], isOffline: Bool, jobSubmit: Data, jobID: UUID) {
             self.frames = frames
             self.isOffline = isOffline
+            self.jobSubmit = jobSubmit
+            self.jobID = jobID
         }
 
         var trace: [String] {
@@ -125,8 +134,32 @@ private final class ShareFixtureProtocol: URLProtocol, @unchecked Sendable {
         case .generated: try frames(fromFixture: "generated")
         case .lookupError: try frames(fromFixture: "error")
         }
-        registry.install(Run(frames: frames, isOffline: offline), for: host)
+        let jobSubmit = try Data(contentsOf: Self.fixtureFile("mvp/job-submit.json"))
+        struct Submission: Decodable { let jobId: UUID }
+        let jobID = try JSONDecoder().decode(Submission.self, from: jobSubmit).jobId
+        registry.install(Run(frames: frames, isOffline: offline,
+                             jobSubmit: jobSubmit, jobID: jobID), for: host)
         return host
+    }
+
+    /// The installed job's id for one host, which is the id the events route names.
+    static func jobID(for host: String) throws -> UUID {
+        guard let run = registry.run(for: host) else {
+            throw FixtureTransportInstallError(reason: "no share fixture is installed for \(host)")
+        }
+        return run.jobID
+    }
+
+    /// One fixture's bytes out of this build's bundle.
+    private static func fixtureFile(_ relativePath: String) throws -> URL {
+        guard let resources = Bundle.main.resourceURL else {
+            throw FixtureTransportInstallError(reason: "this bundle has no resource directory")
+        }
+        let file = resources.appending(path: "fixtures/\(relativePath)")
+        guard FileManager.default.isReadableFile(atPath: file.path) else {
+            throw FixtureTransportInstallError(reason: "\(relativePath) is not in this build's bundle")
+        }
+        return file
     }
 
     /// Everything this host's transport has answered, oldest first.
@@ -172,6 +205,23 @@ private final class ShareFixtureProtocol: URLProtocol, @unchecked Sendable {
             settled = true
             stateLock.unlock()
             client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        // The durable job's submit (ticket #359): answered `201` with the shared submit
+        // document, unchanged, and finished — the events attach is the next request.
+        if request.httpMethod == "POST",
+           Self.path(of: request).hasSuffix("/api/v1/lookup-jobs") {
+            stateLock.lock()
+            let claimsFinish = !settled
+            if claimsFinish { settled = true }
+            stateLock.unlock()
+            guard claimsFinish else { return }
+            let response = HTTPURLResponse(url: url, statusCode: 201, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Type": "application/json"])!
+            run.log("respond 201")
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: run.jobSubmit)
+            client?.urlProtocolDidFinishLoading(self)
             return
         }
         run.attach(self)
@@ -359,6 +409,14 @@ private struct ShareFixture {
     /// The requests this run sent, which is what "nothing was asked of the backend" is measured by.
     var requests: [String] { trace.filter { $0.hasPrefix("request ") } }
 
+    /// The events route's trace line for this run's job (ticket #359), in the exact shape the
+    /// fixture transport records it. Every `ShareFixture` is made from an installed run, so
+    /// the id is always there to read.
+    var jobEventsTraceLine: String {
+        let id = try! ShareFixtureProtocol.jobID(for: host)
+        return "request GET /api/v1/lookup-jobs/\(id.uuidString.lowercased())/events"
+    }
+
     /// How many of this run's streams the transport reported as stopped.
     var stoppedStreams: Int { trace.filter { $0 == "stop" }.count }
 
@@ -381,8 +439,10 @@ private func installFixture(_ mode: ShareFixtureMode = .generated) throws -> Sha
 /// a request: the endpoint only has to be one the mobile policy accepts on this simulator.
 private let fixtureHost = "https://fixture.invalid"
 
-/// The route a submission goes to, in the exact shape the fixture transport traces it.
-private let lookupTraceLine = "request POST /api/v1/lookups"
+/// The route a submission opens with (ticket #359): the durable job's submit, in the exact
+/// shape the fixture transport traces it. The events attach that follows names the shared
+/// job's id, which ``ShareFixture/jobEventsTraceLine`` reads.
+private let lookupTraceLine = "request POST /api/v1/lookup-jobs"
 
 /// The settings and container one test's run shares, as a pair.
 ///
@@ -609,8 +669,8 @@ private func makeRun(storage: StorageLocations,
 }
 
 /// A run taken to the moment its card is on screen and its completion write is parked inside the
-/// extension's own store: the shared text read, one POST sent, both fixture gates released, the write
-/// claimed and held, and nothing after it.
+/// extension's own store: the shared text read, the job submit and its events attach sent, both
+/// fixture gates released, the write claimed and held, and nothing after it.
 ///
 /// The store handed back is the gate: opening it is what lets a test see which side of the write the
 /// host's act lands on.
@@ -1475,12 +1535,14 @@ struct ShareViewControllerTests {
         let flow = try #require(controller.flow)
 
         submit()
-        try await waitUntil("the stream to be open") {
-            fixture.trace.contains(lookupTraceLine) && fixture.trace.contains("respond 200")
+        try await waitUntil("the events stream to be open") {
+            fixture.trace.contains(fixture.jobEventsTraceLine)
+                && fixture.trace.contains("respond 200")
         }
         #expect(flow.coordinator.state.isRefreshing, "progress is on screen while generation runs")
         await settle(rounds: 60)
-        #expect(fixture.trace == [lookupTraceLine, "respond 200", "deliver accepted"],
+        #expect(fixture.trace == [lookupTraceLine, "respond 201",
+                                  fixture.jobEventsTraceLine, "respond 200", "deliver accepted"],
                 "generation is held back behind the two gates over a bounded quiet window")
 
         fixture.releasePreview()
@@ -1490,8 +1552,9 @@ struct ShareViewControllerTests {
             if case .complete = flow.coordinator.state.lookup { return true }
             return false
         }
-        #expect(fixture.trace == [lookupTraceLine, "respond 200", "deliver accepted",
-                                  "deliver preview", "deliver complete"],
+        #expect(fixture.trace == [lookupTraceLine, "respond 201",
+                                  fixture.jobEventsTraceLine, "respond 200",
+                                  "deliver accepted", "deliver preview", "deliver complete"],
                 "the frames leave in fixture order, each behind its own gate")
         controller.finishWithCompletion()
 

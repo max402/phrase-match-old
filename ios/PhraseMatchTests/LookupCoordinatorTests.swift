@@ -1849,14 +1849,19 @@ struct LookupCoordinatorTests {
     // MARK: - The seam against the real client and the real store
 
     /// The same coordinator over a real `PhraseMatchClient` on a controlled transport
-    /// and a real SQLite store: the request the contract describes, exactly one of them,
-    /// and exactly one device-history row for the text as typed — read back out of the
-    /// database rather than counted in a fake.
-    @Test("One submission over the real client sends the contract POST and one history row")
+    /// and a real SQLite store: the exchange the job contract describes (ticket #359) —
+    /// the submit and the events attach, exactly two requests — and exactly one
+    /// device-history row for the text as typed, read back out of the database rather
+    /// than counted in a fake.
+    @Test("One submission over the real client sends the job exchange and one history row")
     func realClientAndRealStoreRecordOneSubmission() async throws {
         StreamingProtocol.reset()
         let fixtureData = try Data(contentsOf: fixtureFile("fixtures/wire/generated.sse"))
-        StreamingProtocol.response = (200, ["Content-Type": "text/event-stream"], fixtureData)
+        let submitData = try Data(contentsOf: fixtureFile("fixtures/mvp/job-submit.json"))
+        StreamingProtocol.responses = [
+            (201, ["Content-Type": "application/json"], submitData),
+            (200, ["Content-Type": "text/event-stream"], fixtureData),
+        ]
 
         let container = newContainer()
         defer { try? FileManager.default.removeItem(at: container) }
@@ -1865,7 +1870,9 @@ struct LookupCoordinatorTests {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StreamingProtocol.self]
         let session = URLSession(configuration: configuration)
-        let client = try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080", session: session)
+        let client = try PhraseMatchClient(baseURLString: "http://127.0.0.1:8080",
+                                           session: session,
+                                           lookupTransport: .jobs)
         let store = try SQLiteCardStore(databaseURL: databaseURL, backendKey: "http://127.0.0.1:8080")
         let log = LogRecorder()
         let coordinator = LookupCoordinator(client: client, store: store,
@@ -1880,21 +1887,30 @@ struct LookupCoordinatorTests {
         await settle()
 
         let requests = StreamingProtocol.requests
-        #expect(requests.count == 1, "the submission sent \(requests.count) requests")
-        let request = try #require(requests.first)
-        let method = request.httpMethod ?? "none"
-        #expect(method == "POST", "the lookup used \(method)")
-        let path = request.url?.path ?? "none"
-        #expect(path == "/api/v1/lookups", "the lookup went to \(path)")
-        let accept = request.value(forHTTPHeaderField: "Accept") ?? "none"
-        #expect(accept == "text/event-stream", "the lookup asked for \(accept)")
+        #expect(requests.count == 2, "the submission sent \(requests.count) requests")
+        let submit = try #require(requests.first)
+        let submitMethod = submit.httpMethod ?? "none"
+        #expect(submitMethod == "POST", "the job submit used \(submitMethod)")
+        let submitPath = submit.url?.path ?? "none"
+        #expect(submitPath == "/api/v1/lookup-jobs", "the submit went to \(submitPath)")
+        let submitAccept = submit.value(forHTTPHeaderField: "Accept") ?? "none"
+        #expect(submitAccept == "application/json", "the submit asked for \(submitAccept)")
+
+        let eventsRequest = try #require(requests.dropFirst().first)
+        let eventsMethod = eventsRequest.httpMethod ?? "none"
+        #expect(eventsMethod == "GET", "the events attach used \(eventsMethod)")
+        let eventsPath = eventsRequest.url?.path ?? "none"
+        #expect(eventsPath == "/api/v1/lookup-jobs/\(try fixtureJobID().uuidString.lowercased())/events",
+                "the events attach went to \(eventsPath)")
+        let eventsAccept = eventsRequest.value(forHTTPHeaderField: "Accept") ?? "none"
+        #expect(eventsAccept == "text/event-stream", "the events attach asked for \(eventsAccept)")
 
         struct Body: Decodable {
             let phrase: String
             let sourceLanguage: String
             let targetLanguages: [String]
         }
-        let bodyData = try #require(requestBody(of: request), "the lookup carried no body")
+        let bodyData = try #require(requestBody(of: submit), "the job submit carried no body")
         let body = try JSONDecoder().decode(Body.self, from: bodyData)
         #expect(body.phrase == submitted, "the request carried \(body.phrase)")
         #expect(body.sourceLanguage == "ru", "the request carried source \(body.sourceLanguage)")
@@ -1930,15 +1946,17 @@ private func newContainer() -> URL {
     return container
 }
 
-/// A transport that remembers every request it was handed and answers with whatever the
-/// test staged, so the request the contract describes is the request on record.
+/// A transport that remembers every request it was handed and answers each one with
+/// the next answer the test staged — the last one repeating once the staged answers
+/// run out — so the exchange the contract describes is the exchange on record.
 private final class StreamingProtocol: URLProtocol {
     nonisolated(unsafe) static var requests: [URLRequest] = []
-    nonisolated(unsafe) static var response: (status: Int, headers: [String: String], body: Data)?
+    nonisolated(unsafe) static var responses: [(status: Int, headers: [String: String],
+                                                body: Data)] = []
 
     static func reset() {
         requests = []
-        response = nil
+        responses = []
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
@@ -1950,8 +1968,12 @@ private final class StreamingProtocol: URLProtocol {
 
     override func startLoading() {
         StreamingProtocol.requests.append(request)
-        let staged = StreamingProtocol.response
-            ?? (204, ["Content-Type": "text/plain"], Data())
+        let index = min(StreamingProtocol.requests.count - 1,
+                        StreamingProtocol.responses.count > 0 ? StreamingProtocol.responses.count - 1 : 0)
+        let staged: (status: Int, headers: [String: String], body: Data) =
+            StreamingProtocol.responses.indices.contains(index)
+            ? StreamingProtocol.responses[index]
+            : (status: 204, headers: ["Content-Type": "text/plain"], body: Data())
         let url = request.url ?? URL(string: "http://127.0.0.1:8080")!
         let response = HTTPURLResponse(url: url, statusCode: staged.status,
                                        httpVersion: "HTTP/1.1", headerFields: staged.headers)!

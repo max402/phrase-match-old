@@ -163,12 +163,20 @@ enum ShareFlowFactory {
             throw .sharedStorageUnavailable
         }
 
+        // The installation's device token (ticket #359): one `DeviceTokenStore` over
+        // `DefaultsDeviceTokenStorage` on the shared defaults suite, which is what the app
+        // resolves too — the extension and the app send the one Bearer token, and the first
+        // use of either process creates it.
+        let deviceToken = DeviceTokenStore(
+            storage: DefaultsDeviceTokenStorage(defaults: storage.defaults)).token
+
         let session: BackendSession
         do {
             let built = try BackendSession.make(rawEndpoint: rawEndpoint,
                                                 databaseURL: databaseURL,
                                                 configuration: configuration,
-                                                session: transport)
+                                                session: transport,
+                                                deviceToken: deviceToken)
             // An injected store replaces the session's own, so the run's coordinator and the
             // session agree on which store this run writes through.
             if let store {
